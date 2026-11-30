@@ -1,16 +1,35 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from "vue";
-import { api } from "../api.js";
+import { api, portal as portalApi, viewAs, copyText } from "../api.js";
 import { when, applymentStates, stateTone } from "../utils.js";
 import { WX_REGIONS, findRegionByCode, isProvinceOnlyCode, formatRegionLabel } from "../regions.js";
 import Field from "../components/Field.vue";
 
-const DRAFT_KEY = "svc_pay_applyment_draft_v1";
+// merchant = 商户中心里的「开通收款」：同一套表单，接口走 /portal/applyments（后端只让商户碰自己自助填写的申请单），
+// 没有审核、同步渠道这些运营动作，也看不到费率与优惠费率活动（价格由平台定）。
+const props = defineProps({ merchant: { type: Boolean, default: false } });
+const isPortal = props.merchant;
+// 本地草稿按场景分开存：运营台的、商户自己的、运营代看某个商户时的，互不串。
+const DRAFT_KEY = isPortal ? `svc_pay_portal_applyment_draft_v1:${viewAs.value || "self"}` : "svc_pay_applyment_draft_v1";
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+
+// 运营台走 /admin/applyments*；商户中心走 /portal/applyments*。
+function call(method, path, body) {
+  return isPortal ? portalApi(method, "/applyments" + path, body) : api(method, "/admin/applyments" + path, body);
+}
+// 给 <img> / <a> 用的同源地址。浏览器直接 GET，拿不到 portalApi() 自动加的 ?mchNo=，运营代看时要自己带上。
+function assetUrl(path) {
+  if (!isPortal) return `/api/pay/admin${path}`;
+  const q = viewAs.value ? "?mchNo=" + encodeURIComponent(viewAs.value) : "";
+  return `/api/pay/portal${path}${q}`;
+}
 
 const err = ref("");
 const msg = ref("");
 const items = ref([]);
+const channels = ref([]); // 商户中心：每个渠道现在能不能开始办理
+const canWrite = ref(true); // 商户中心：商户被停用后不能新建、修改、提交
+const saving = ref(false);
 const merchants = ref([]);
 const filter = ref("");
 const current = ref(null); // { applyment, media }
@@ -87,8 +106,8 @@ const imageKinds = computed(() => {
   if (types.includes("app")) {
     kinds.push(["app_pic", "APP 首页截图", true], ["app_pic_2", "APP 尾页截图", false], ["app_pic_3", "APP 应用内截图", false], ["app_pic_4", "APP 支付页截图", false]);
   }
-  // 参加优惠费率活动时的补充材料：选填，最多 5 张，按活动要求准备。
-  if (f.activity?.id) {
+  // 参加优惠费率活动时的补充材料：选填，最多 5 张，按活动要求准备。商户自助填写时不显示：活动由平台定，材料由平台传。
+  if (f.activity?.id && !isPortal) {
     for (let i = 1; i <= 5; i++) kinds.push([i === 1 ? "activity_add" : `activity_add_${i}`, `优惠费率活动补充材料 ${i}`, false]);
   }
   return kinds;
@@ -143,6 +162,22 @@ const stateGuide = {
   rejected: "被驳回（内部审核员或微信驳回，原因见上面）。点「修改资料重提」按原因改好后保存，再重新「提交审核」。",
   canceled: "已取消，不能再操作。需要的话为这个商户重新「新建进件」。",
 };
+
+// 商户中心里的同一份提示：说的是商户自己该做什么、什么时候该等。
+const portalStateGuide = {
+  draft: "草稿已保存，平台还看不到。检查无误后点「提交审核」；要改资料点「修改资料」。",
+  reviewing: "已提交，等待平台审核。审核期间不能改资料；发现填错了，点「撤回修改」改好再提交。",
+  approved: "平台已审核通过，正在提交给微信，不需要你做什么。如果长时间停在这里，请联系平台。",
+  submitted: "已提交给微信，等待微信开始审核，不需要你做什么。",
+  channel_auditing: "微信审核中，通常 1–2 个工作日，不需要你做什么。有结果这里会自动更新。",
+  need_verify: "微信要求验证账户：请把下面的链接发给你填的「联系人」，由他本人用微信打开，按页面指引完成验证（通常是往指定账户汇一笔小额款，或法人扫码确认）。完成后这里会自动更新。",
+  need_sign: "微信审核通过，等待签约：请把下面的链接发给你填的「联系人」，由他本人用微信打开并确认签约。签完后这里会自动变成「完成」。",
+  finished: "开通完成：微信分配的子商户号已经绑定到你的商户。下一步由平台为你配置收款通道（应用和支付方式），配好后在「概览·接入凭据」页能看到；有问题请联系平台。",
+  rejected: "被驳回（平台或微信不通过，原因见上面）。点「修改资料重提」按原因改好，再重新「提交审核」。",
+  canceled: "已取消，不能再操作。",
+};
+const guide = isPortal ? portalStateGuide : stateGuide;
+const portalChannelNames = { wxpay_partner: "微信支付" };
 
 // 后端校验信息里是 JSON 字段路径，换成表单上的名称。长路径排前面，避免被短路径抢先替换。
 const pathLabels = [
@@ -215,7 +250,7 @@ function cleanStorageUrl(rawUrl) {
 }
 
 function mediaUrl(applymentId, kind) {
-  return `/api/pay/admin/applyments/${encodeURIComponent(applymentId)}/media/${encodeURIComponent(kind)}`;
+  return assetUrl(`/applyments/${encodeURIComponent(applymentId)}/media/${encodeURIComponent(kind)}`);
 }
 
 function setFileInput(kind, el) {
@@ -247,7 +282,7 @@ function previewSrc(kind) {
     const hit = (current.value.media || []).find((m) => m.kind === kind && String(m.fileId) === id);
     if (hit) return mediaUrl(current.value.applyment.applymentId, kind);
   }
-  return `/api/pay/admin/applyment-files/${encodeURIComponent(id)}`;
+  return assetUrl(`/applyment-files/${encodeURIComponent(id)}`);
 }
 
 function onThumbError(kind) {
@@ -287,6 +322,11 @@ function clearLocalDraft() {
 
 function restoreLocalDraft() {
   try {
+    // 商户中心：现在已经不能再新建（已提交、已开通、被停用…）时，留着的旧草稿没有用，丢掉免得误导。
+    if (isPortal && !channels.value.some((ch) => ch.canStart)) {
+      clearLocalDraft();
+      return false;
+    }
     const raw = sessionStorage.getItem(DRAFT_KEY);
     if (!raw) return false;
     const saved = JSON.parse(raw);
@@ -625,6 +665,14 @@ function toggleScene(key, on) {
 async function load() {
   err.value = "";
   try {
+    if (isPortal) {
+      const r = await portalApi("GET", "/applyments");
+      items.value = r.items || [];
+      channels.value = r.channels || [];
+      canWrite.value = r.canWrite !== false;
+      form.value.mchNo = r.merchant?.mchNo || "";
+      return;
+    }
     const q = filter.value ? "?state=" + filter.value : "";
     const [a, m] = await Promise.all([api("GET", "/admin/applyments" + q), api("GET", "/admin/merchants")]);
     items.value = a.items || [];
@@ -637,7 +685,7 @@ async function load() {
 async function open(id) {
   err.value = "";
   try {
-    current.value = await api("GET", "/admin/applyments/" + id);
+    current.value = await call("GET", "/" + id);
     revokeAllUploads();
     editing.value = false;
   } catch (e) {
@@ -650,7 +698,7 @@ async function act(action, body) {
   err.value = "";
   msg.value = "";
   try {
-    const r = await api("POST", `/admin/applyments/${current.value.applyment.applymentId}/${action}`, body);
+    const r = await call("POST", `/${current.value.applyment.applymentId}/${action}`, body);
     if (r.channelError) msg.value = "审核已通过，但提交渠道失败：" + humanize(r.channelError);
     await open(r.applyment.applymentId);
     await load();
@@ -660,9 +708,21 @@ async function act(action, body) {
 }
 
 function reject() {
-  const reason = window.prompt("驳回原因（会展示给录入资料的操作员，请写清楚哪一项要怎么改）");
+  const toMerchant = current.value?.applyment?.source === "merchant";
+  const reason = window.prompt(
+    toMerchant
+      ? "驳回原因（这份资料是商户自己填的，商户本人会在商户中心看到这段话，请写清楚哪一项要怎么改）"
+      : "驳回原因（会展示给录入资料的操作员，请写清楚哪一项要怎么改）",
+  );
   if (reason && reason.trim()) act("reject", { reason: reason.trim() });
 }
+
+// 商户中心：取消后不能恢复，先确认。
+async function cancelApplication() {
+  const sure = await pfConfirm("取消后这份申请不能恢复，要重新办理就得重新填写资料。确定取消？", { danger: true });
+  if (sure) act("cancel");
+}
+const can = (action) => !!current.value?.applyment?.actions?.includes(action);
 
 function begin(payload) {
   fields.value = fill(payload);
@@ -674,17 +734,17 @@ function begin(payload) {
   writeJson();
 }
 
-function startNew() {
+function startNew(ifCode) {
   if (restoreLocalDraft()) return;
-  resetNewDraft();
+  resetNewDraft(ifCode);
 }
 
-function resetNewDraft() {
+function resetNewDraft(ifCode) {
   clearLocalDraft();
   revokeAllUploads();
-  // 默认选第一个能进件的商户（已挂服务商）。
+  // 默认选第一个能进件的商户（已挂服务商）。商户中心里商户就是自己，由后端按登录账号定。
   const first = merchants.value.find((m) => m.isvNo) || merchants.value[0];
-  form.value = { mchNo: first?.mchNo || "", ifCode: "wxpay_partner", payloadText: "" };
+  form.value = { mchNo: isPortal ? form.value.mchNo : first?.mchNo || "", ifCode: ifCode || form.value.ifCode || "wxpay_partner", payloadText: "" };
   current.value = null;
   savedMask.value = { id_no: "", account_no: "", wx_contact_id_no: "" };
   begin(blank());
@@ -775,7 +835,7 @@ async function upload(kind, ev) {
   err.value = "";
   uploads.value = { ...uploads.value, [kind]: { ...(uploads.value[kind] || {}), error: "" } };
   try {
-    const r = await api("POST", "/admin/applyments/upload-url", { filename: file.name, mime: file.type || "image/jpeg", size: file.size });
+    const r = await call("POST", "/upload-url", { filename: file.name, mime: file.type || "image/jpeg", size: file.size });
     const put = await fetch(r.uploadUrl, { method: "PUT", body: file, headers: { "Content-Type": file.type || "application/octet-stream" } });
     if (!put.ok) throw new Error("上传到对象存储失败 HTTP " + put.status);
     const fileId = String(r.fileId);
@@ -818,14 +878,16 @@ async function save() {
       return;
     }
   }
+  if (saving.value) return;
   err.value = "";
   msg.value = "";
+  saving.value = true;
   try {
     let r;
     if (current.value) {
-      r = await api("PUT", "/admin/applyments/" + current.value.applyment.applymentId, { payload });
+      r = await call("PUT", "/" + current.value.applyment.applymentId, { payload });
     } else {
-      r = await api("POST", "/admin/applyments", { mchNo: form.value.mchNo, ifCode: form.value.ifCode, payload });
+      r = await call("POST", "", { mchNo: form.value.mchNo, ifCode: form.value.ifCode, payload });
     }
     clearLocalDraft();
     revokeAllUploads();
@@ -834,6 +896,8 @@ async function save() {
     await load();
   } catch (e) {
     fail(e);
+  } finally {
+    saving.value = false;
   }
 }
 
@@ -849,7 +913,19 @@ onUnmounted(revokeAllUploads);
     <pf-alert v-if="err" :key="'top-' + err" tone="danger">{{ err }}</pf-alert>
     <pf-alert v-if="msg" :key="'msg-' + msg" tone="warn">{{ msg }}</pf-alert>
 
-    <div class="pf-card flex flex-col gap-2">
+    <div v-if="isPortal" class="pf-card flex flex-col gap-2">
+      <h2 class="m-0 text-[16px] font-semibold">开通收款：自己提交进件资料</h2>
+      <p class="pf-muted m-0">
+        开通 = 把你的营业执照、法人身份证、结算银行卡等资料交给微信审核，通过并签约后，微信给你开一个「特约商户号」，之后才能用它收款。
+        流程：① 填写资料并保存草稿 → ② 点「提交审核」，平台先过目一遍 → ③ 平台通过后提交给微信 → ④ 微信审核（通常 1–2 个工作日）→
+        ⑤ 你填的「联系人」用自己的微信完成账户验证和签约 → ⑥ 完成，特约商户号绑定到你的商户。
+      </p>
+      <p class="pf-muted m-0">
+        手边准备好：营业执照、法人身份证正反面、结算银行卡信息，线下门店还要门头照和店内照。资料会原样报给微信，请照证件原件一字一字填。
+        手续费按微信的标准费率执行，需要优惠费率请联系平台。
+      </p>
+    </div>
+    <div v-else class="pf-card flex flex-col gap-2">
       <h2 class="m-0 text-[16px] font-semibold">进件是什么、怎么走</h2>
       <p class="pf-muted m-0">
         进件 = 把商家的营业执照、法人、银行卡等资料报给微信，由微信审核后给它开一个「特约商户号」，之后才能替它收款。
@@ -860,35 +936,50 @@ onUnmounted(revokeAllUploads);
         开始前请确认：商户已在「商户」页建好并挂了服务商；服务商的微信渠道参数已在「应用·通道」页配齐（否则第 ③ 步提交微信会失败）。
         手边准备好：营业执照、法人身份证正反面、结算银行卡信息，线下门店还要门头照和店内照。
       </p>
+      <p class="pf-muted m-0">
+        商户也可以在「商户中心」自己填资料并提交（列表里「来源」是「商户自助」）：这类申请单只需要你审核——核对资料与证照原图是否一致，通过或驳回；
+        驳回原因商户本人看得到，请写清楚哪一项要怎么改。自助填写的资料不带费率和优惠费率活动，要给商户活动费率，驳回后由运营改资料再提交。
+      </p>
     </div>
 
-    <div class="flex gap-2 items-center">
+    <div v-if="isPortal" class="pf-card flex flex-col gap-2">
+      <h2 class="m-0 text-[16px] font-semibold">可以开通的收款渠道</h2>
+      <div v-for="ch in channels" :key="ch.ifCode" class="flex items-center gap-3 flex-wrap">
+        <b>{{ ch.name }}</b>
+        <pf-button size="sm" variant="primary" :disabled="!ch.canStart || !canWrite" @click="startNew(ch.ifCode)">开始填写资料</pf-button>
+        <span v-if="!ch.canStart" class="pf-muted">{{ ch.reason }}</span>
+      </div>
+      <span v-if="!channels.length" class="pf-muted">目前没有可以自助开通的渠道，请联系平台。</span>
+    </div>
+    <div v-else class="flex gap-2 items-center">
       <select v-model="filter" class="pf-input" @change="load">
         <option value="">全部状态</option>
         <option v-for="(label, key) in applymentStates" :key="key" :value="key">{{ label }}</option>
       </select>
-      <pf-button size="sm" variant="primary" @click="startNew">新建进件</pf-button>
+      <pf-button size="sm" variant="primary" @click="startNew()">新建进件</pf-button>
       <span class="pf-muted">左边的下拉框按状态筛选下面的列表；点某一行的「查看」看详情和下一步该做什么。</span>
     </div>
 
     <div class="pf-card">
       <table class="pf-table">
         <thead>
-          <tr><th>申请单</th><th>商户</th><th>渠道</th><th>状态</th><th>渠道状态</th><th>审核员</th><th>更新时间</th><th></th></tr>
+          <tr v-if="isPortal"><th>申请单</th><th>渠道</th><th>状态</th><th>更新时间</th><th></th></tr>
+          <tr v-else><th>申请单</th><th>商户</th><th>来源</th><th>渠道</th><th>状态</th><th>渠道状态</th><th>审核员</th><th>更新时间</th><th></th></tr>
         </thead>
         <tbody>
           <tr v-for="a in items" :key="a.applymentId">
             <td><span class="pf-code">{{ a.applymentId }}</span></td>
-            <td><span class="pf-code">{{ a.mchNo }}</span></td>
-            <td>{{ a.ifCode }}</td>
+            <td v-if="!isPortal"><span class="pf-code">{{ a.mchNo }}</span></td>
+            <td v-if="!isPortal">{{ a.source === "merchant" ? "商户自助" : "运营录入" }}</td>
+            <td>{{ isPortal ? portalChannelNames[a.ifCode] || a.ifCode : a.ifCode }}</td>
             <td><span class="pf-dot" :data-tone="stateTone(a.state)">{{ applymentStates[a.state] || a.state }}</span></td>
-            <td><span class="pf-muted">{{ a.channelState || "—" }}</span></td>
-            <td>{{ a.reviewer || "—" }}</td>
+            <td v-if="!isPortal"><span class="pf-muted">{{ a.channelState || "—" }}</span></td>
+            <td v-if="!isPortal">{{ a.reviewer || "—" }}</td>
             <td>{{ when(a.updatedAt) }}</td>
             <td><pf-button size="sm" variant="ghost" @click="open(a.applymentId)">查看</pf-button></td>
           </tr>
           <tr v-if="!items.length">
-            <td colspan="8"><span class="pf-muted">暂无进件申请。点上面的「新建进件」开始。</span></td>
+            <td :colspan="isPortal ? 5 : 9"><span class="pf-muted">{{ isPortal ? "还没有提交过。点上面的「开始填写资料」办理。" : "暂无进件申请。点上面的「新建进件」开始。" }}</span></td>
           </tr>
         </tbody>
       </table>
@@ -904,7 +995,8 @@ onUnmounted(revokeAllUploads);
         带 <span class="text-danger">*</span> 的必填。这里填的内容会原样报给微信审核，请照着证件原件一字一字填，不要凭印象写。
         点最下面的「保存草稿」时系统会先检查一遍，缺什么、哪里格式不对会用红色提示逐条列出来。
       </p>
-      <div v-if="!current" class="grid grid-cols-2 gap-3">
+      <p v-if="isPortal && !current" class="m-0">办理渠道：<b>{{ portalChannelNames[form.ifCode] || form.ifCode }}</b></p>
+      <div v-if="!current && !isPortal" class="grid grid-cols-2 gap-3">
         <Field label="商户" required hint="给哪个商户进件。列表来自「商户」页；只有挂了服务商的商户才能进件，没挂的保存时会提示「商户未挂服务商」，先去「商户」页编辑它。保存后不能换商户。">
           <select :value="form.mchNo" class="pf-input" @change="form.mchNo = $event.target.value; saveLocalDraft()">
             <option v-for="m in merchants" :key="m.mchNo" :value="m.mchNo">{{ m.mchName }}（{{ m.mchNo }}）{{ m.isvNo ? "" : " · 未挂服务商" }}</option>
@@ -1147,6 +1239,7 @@ onUnmounted(revokeAllUploads);
         </Field>
       </div>
 
+      <template v-if="!isPortal">
       <h3 class="m-0 text-[14px] font-semibold">六、费率与优惠费率活动</h3>
       <p class="pf-muted m-0">
         商户的标准费率由上面选的「结算规则」决定（现在是 {{ bpsToPct(standardBps) }}%），微信进件不接受自定义费率。
@@ -1195,8 +1288,9 @@ onUnmounted(revokeAllUploads);
           </select>
         </Field>
       </div>
+      </template>
 
-      <h3 class="m-0 text-[14px] font-semibold">七、证照（照片）</h3>
+      <h3 class="m-0 text-[14px] font-semibold">{{ isPortal ? "六" : "七" }}、证照（照片）</h3>
       <p class="pf-muted m-0">
         只接受 JPG / PNG，每张不超过 2MB（超过的先压缩再传）。要用彩色原件拍照或扫描，四角完整、文字清晰、没有反光和遮挡，不要用复印件和截图（截图类材料除外）。
         点「选择图片」后立即上传，上传成功后卡片会保留缩略图、文件名、文件编号和存储地址；传错了点「重新上传」即可覆盖。需要哪些照片会随上面的主体类型、联系人身份、经营场景自动增减。
@@ -1246,18 +1340,24 @@ onUnmounted(revokeAllUploads);
         </Field>
       </div>
 
-      <div class="flex gap-2 items-center">
-        <pf-button :key="String(showJson)" size="sm" variant="ghost" @click="showJson = !showJson">{{ showJson ? "收起 JSON" : "查看 / 编辑 JSON" }}</pf-button>
-        <span v-if="jsonError" class="text-danger">{{ jsonError }}</span>
-      </div>
-      <textarea v-if="showJson" v-model="form.payloadText" class="pf-input font-mono text-[12px]" rows="18" spellcheck="false" @input="readJson"></textarea>
-      <p class="pf-muted m-0">
-        「查看 / 编辑 JSON」是给技术人员批量粘贴资料用的，和上面的表单双向同步，普通录入不用管它（JSON 里的 images 各字段填的是上传生成的数字编号，不要粘贴图片 URL）。
-        「保存草稿」只是把资料存到本系统，<b>不会</b>发给微信；保存成功后在详情里点「提交审核」，审核员通过后才会提交给微信。
+      <template v-if="!isPortal">
+        <div class="flex gap-2 items-center">
+          <pf-button :key="String(showJson)" size="sm" variant="ghost" @click="showJson = !showJson">{{ showJson ? "收起 JSON" : "查看 / 编辑 JSON" }}</pf-button>
+          <span v-if="jsonError" class="text-danger">{{ jsonError }}</span>
+        </div>
+        <textarea v-if="showJson" v-model="form.payloadText" class="pf-input font-mono text-[12px]" rows="18" spellcheck="false" @input="readJson"></textarea>
+        <p class="pf-muted m-0">
+          「查看 / 编辑 JSON」是给技术人员批量粘贴资料用的，和上面的表单双向同步，普通录入不用管它（JSON 里的 images 各字段填的是上传生成的数字编号，不要粘贴图片 URL）。
+          「保存草稿」只是把资料存到本系统，<b>不会</b>发给微信；保存成功后在详情里点「提交审核」，审核员通过后才会提交给微信。
+        </p>
+      </template>
+      <p v-else class="pf-muted m-0">
+        「保存草稿」只是把资料存到平台，<b>不会</b>发给微信，平台也还看不到；保存成功后在下一页点「提交审核」，平台审核通过后才会提交给微信。
+        没填完可以先去看别的页签，再回来时已经填的内容还在（只保存在当前这个浏览器页面里，关掉页面就没了，要重新填）。
       </p>
       <pf-alert v-if="err" :key="'btm-' + err" tone="danger">{{ err }}</pf-alert>
       <div class="flex gap-2">
-        <pf-button variant="primary" size="sm" :disabled="!!uploading" @click="save">保存草稿</pf-button>
+        <pf-button variant="primary" size="sm" :loading="saving" :disabled="!!uploading || saving" @click="save">保存草稿</pf-button>
         <pf-button size="sm" @click="cancelEdit">取消</pf-button>
       </div>
     </div>
@@ -1267,21 +1367,33 @@ onUnmounted(revokeAllUploads);
       <div class="flex items-center gap-2">
         <h2 class="m-0 text-[16px] font-semibold">{{ current.applyment.applymentId }}</h2>
         <span class="pf-dot" :data-tone="stateTone(current.applyment.state)">{{ applymentStates[current.applyment.state] }}</span>
-        <span class="pf-muted">{{ current.applyment.ifCode }} · {{ current.applyment.mchNo }}</span>
+        <span v-if="!isPortal" class="pf-muted">{{ current.applyment.ifCode }} · {{ current.applyment.mchNo }}</span>
+        <span v-else class="pf-muted">{{ portalChannelNames[current.applyment.ifCode] || current.applyment.ifCode }}</span>
+        <span v-if="!isPortal && current.applyment.source === 'merchant'" class="pf-dot" data-tone="info">商户自助填写</span>
       </div>
-      <pf-alert v-if="stateGuide[current.applyment.state]" tone="info">下一步：{{ stateGuide[current.applyment.state] }}</pf-alert>
+      <pf-alert v-if="guide[current.applyment.state]" tone="info">下一步：{{ guide[current.applyment.state] }}</pf-alert>
       <pf-alert v-if="current.applyment.rejectReason" tone="danger">驳回原因：{{ current.applyment.rejectReason }}</pf-alert>
-      <pf-alert v-if="current.applyment.channelMsg" tone="warn">渠道：{{ current.applyment.channelState }} {{ current.applyment.channelMsg }}</pf-alert>
+      <pf-alert v-if="current.applyment.channelMsg" tone="warn">{{ isPortal ? "微信的审核意见：" : "渠道：" + current.applyment.channelState + " " }}{{ current.applyment.channelMsg }}</pf-alert>
       <p v-if="current.applyment.signUrl" class="m-0">签约链接：<a :href="current.applyment.signUrl" target="_blank" rel="noopener">{{ current.applyment.signUrl }}</a>
-        <span class="pf-muted">　把它发给联系人（超级管理员），用他本人的微信打开。</span></p>
+        <pf-button v-if="isPortal" size="sm" variant="ghost" @click="copyText(current.applyment.signUrl, '链接')">复制</pf-button>
+        <span class="pf-muted">{{ isPortal ? "　必须由你填的「联系人」本人用他自己的微信打开（复制后发到他的微信里即可），别人代签不行。" : "　把它发给联系人（超级管理员），用他本人的微信打开。" }}</span></p>
       <p v-if="current.applyment.subMchid" class="m-0">子商户号：<span class="pf-code">{{ current.applyment.subMchid }}</span>
-        <span class="pf-muted">　微信分配的特约商户号，已自动写入该商户的渠道参数。</span></p>
-      <p v-if="current.applyment.payload?.activity?.id" class="m-0">优惠费率活动：<span class="pf-code">{{ current.applyment.payload.activity.id }}</span>　借记卡 {{ bpsToPct(current.applyment.payload.activity.debit_bps) }}% · 信用卡 {{ bpsToPct(current.applyment.payload.activity.credit_bps) }}%
-        <span class="pf-muted">　这些费率会随进件发给微信，最终以微信审核结果为准。</span></p>
-      <p v-else-if="current.applyment.payload" class="m-0 pf-muted">优惠费率活动：未参加，商户按结算规则 {{ current.applyment.payload.subject?.mcc }} 的标准费率。</p>
-      <p v-if="current.applyment.unexpressed" class="m-0 pf-muted">渠道未表达字段：{{ current.applyment.unexpressed }}（这些内容渠道不接收，只在本系统留档。不参加优惠费率活动时 rates 出现在这里是正常的：商户费率由结算规则决定；参加活动后活动费率会发给微信，rates 就不再出现）</p>
+        <span class="pf-muted">{{ isPortal ? "　微信分配的特约商户号，已绑定到你的商户。" : "　微信分配的特约商户号，已自动写入该商户的渠道参数。" }}</span></p>
+      <template v-if="!isPortal">
+        <p v-if="current.applyment.payload?.activity?.id" class="m-0">优惠费率活动：<span class="pf-code">{{ current.applyment.payload.activity.id }}</span>　借记卡 {{ bpsToPct(current.applyment.payload.activity.debit_bps) }}% · 信用卡 {{ bpsToPct(current.applyment.payload.activity.credit_bps) }}%
+          <span class="pf-muted">　这些费率会随进件发给微信，最终以微信审核结果为准。</span></p>
+        <p v-else-if="current.applyment.payload" class="m-0 pf-muted">优惠费率活动：未参加，商户按结算规则 {{ current.applyment.payload.subject?.mcc }} 的标准费率。</p>
+        <p v-if="current.applyment.unexpressed" class="m-0 pf-muted">渠道未表达字段：{{ current.applyment.unexpressed }}（这些内容渠道不接收，只在本系统留档。不参加优惠费率活动时 rates 出现在这里是正常的：商户费率由结算规则决定；参加活动后活动费率会发给微信，rates 就不再出现）</p>
+      </template>
 
-      <div class="flex flex-wrap gap-2">
+      <div v-if="isPortal" class="flex flex-wrap gap-2">
+        <pf-button v-if="can('submit-review')" size="sm" variant="primary" @click="act('submit-review')">提交审核</pf-button>
+        <pf-button v-if="can('edit')" size="sm" @click="startEdit">{{ current.applyment.state === "rejected" ? "修改资料重提" : "修改资料" }}</pf-button>
+        <pf-button v-if="can('withdraw')" size="sm" @click="act('withdraw')">撤回修改</pf-button>
+        <pf-button v-if="can('cancel')" size="sm" variant="ghost" @click="cancelApplication">取消申请</pf-button>
+        <pf-button size="sm" variant="ghost" @click="open(current.applyment.applymentId)">刷新状态</pf-button>
+      </div>
+      <div v-else class="flex flex-wrap gap-2">
         <template v-if="current.applyment.state === 'draft'">
           <pf-button size="sm" variant="primary" @click="act('submit-review')">提交审核</pf-button>
           <pf-button size="sm" @click="startEdit">修改资料</pf-button>
@@ -1306,7 +1418,7 @@ onUnmounted(revokeAllUploads);
       </div>
 
       <table class="pf-table">
-        <thead><tr><th>预览</th><th>证照项</th><th>文件</th><th>大小</th><th>渠道 media_id</th></tr></thead>
+        <thead><tr><th>预览</th><th>证照项</th><th>文件</th><th>大小</th><th v-if="!isPortal">渠道 media_id</th></tr></thead>
         <tbody>
           <tr v-for="m in current.media" :key="m.kind">
             <td>
@@ -1320,15 +1432,21 @@ onUnmounted(revokeAllUploads);
               <span class="pf-muted"> · #{{ m.fileId }}</span>
             </td>
             <td>{{ formatBytes(m.size) }}</td>
-            <td><span class="pf-code">{{ m.mediaId || "—" }}</span></td>
+            <td v-if="!isPortal"><span class="pf-code">{{ m.mediaId || "—" }}</span></td>
           </tr>
           <tr v-if="!current.media?.length">
-            <td colspan="5"><span class="pf-muted">暂无已保存的证照图片。</span></td>
+            <td :colspan="isPortal ? 4 : 5"><span class="pf-muted">暂无已保存的证照图片。</span></td>
           </tr>
         </tbody>
       </table>
-      <p class="pf-muted m-0">「渠道 media_id」在提交微信时才会生成，草稿和审核阶段显示为 — 是正常的。下面是这张申请单的完整资料（证件号、银行账号已打码）。</p>
-      <pre class="pf-log">{{ JSON.stringify(current.applyment.payload, null, 2) }}</pre>
+      <details v-if="isPortal">
+        <summary>查看已保存的资料明细（证件号、银行账号已打码）</summary>
+        <pre class="pf-log">{{ JSON.stringify(current.applyment.payload, null, 2) }}</pre>
+      </details>
+      <template v-else>
+        <p class="pf-muted m-0">「渠道 media_id」在提交微信时才会生成，草稿和审核阶段显示为 — 是正常的。下面是这张申请单的完整资料（证件号、银行账号已打码）。</p>
+        <pre class="pf-log">{{ JSON.stringify(current.applyment.payload, null, 2) }}</pre>
+      </template>
     </div>
   </div>
 </template>

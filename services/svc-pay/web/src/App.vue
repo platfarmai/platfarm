@@ -10,12 +10,13 @@ import Withdrawals from "./views/Withdrawals.vue";
 import Recon from "./views/Recon.vue";
 import Agents from "./views/Agents.vue";
 import PortalHome from "./views/PortalHome.vue";
+import PortalApplyments from "./views/PortalApplyments.vue";
 import PortalOrders from "./views/PortalOrders.vue";
 import Playground from "./views/Playground.vue";
 
 // hash 路由（docs/ui-frameworks.md：不用 browser history）
 // 运营：#orders | #merchants | #agents | #apps | #applyments | #divisions | #withdrawals | #recon
-// 商户：#home | #my-orders | #playground
+// 商户：#home | #onboarding | #my-orders | #playground
 const operatorTabs = [
   { key: "orders", label: "订单", comp: Orders },
   { key: "merchants", label: "商户", comp: Merchants },
@@ -28,6 +29,7 @@ const operatorTabs = [
 ];
 const merchantTabs = [
   { key: "home", label: "概览·接入凭据", comp: PortalHome },
+  { key: "onboarding", label: "开通收款", comp: PortalApplyments },
   { key: "my-orders", label: "订单", comp: PortalOrders },
   { key: "playground", label: "接口调试", comp: Playground },
 ];
@@ -36,7 +38,14 @@ const merchantTabs = [
 // loading → operator | merchant | disabled（商户登录被停用）
 const mode = ref("loading");
 const asMerchant = computed(() => mode.value === "merchant" || !!viewAs.value);
-const tabs = computed(() => (asMerchant.value ? merchantTabs : operatorTabs));
+// 待审核的进件数：商户自助提交后，运营台的页签上能看到，不至于没人发现。
+const pendingReview = ref(0);
+const tabs = computed(() => {
+  if (asMerchant.value) return merchantTabs;
+  return operatorTabs.map((t) =>
+    t.key === "applyments" && pendingReview.value ? { ...t, label: `${t.label}（${pendingReview.value}）` } : t,
+  );
+});
 const hashKey = () => location.hash.replace(/^#/, "");
 const tab = ref(hashKey());
 const current = computed(() => tabs.value.find((t) => t.key === tab.value) || tabs.value[0]);
@@ -66,14 +75,27 @@ async function loadMe() {
     username.value = "";
   }
 }
+async function loadPending() {
+  try {
+    const r = await api("GET", "/admin/applyments?state=reviewing");
+    pendingReview.value = (r.items || []).length;
+  } catch {
+    pendingReview.value = 0; // 没有 operator 角色等：不提示
+  }
+}
 async function detectMode() {
   try {
     await api("GET", "/portal/me");
     mode.value = "merchant";
   } catch (e) {
     mode.value = e.code === "portal_disabled" ? "disabled" : "operator";
+    if (mode.value === "operator") loadPending();
   }
 }
+// 点「刷新」或切页签时重新数一次。
+watch([reloadKey, tab], () => {
+  if (mode.value === "operator" && !viewAs.value) loadPending();
+});
 function leaveViewAs() {
   viewAs.value = "";
   show("merchants");

@@ -46,18 +46,26 @@ type ApplymentRow struct {
 	TenantID           int             `json:"tenantId"`
 	CreatedAt          time.Time       `json:"createdAt"`
 	UpdatedAt          time.Time       `json:"updatedAt"`
+	// Source 谁录入的：operator（运营在控制台）| merchant（商户在商户中心自助填写，specs/032）。
+	Source string `json:"source"`
 }
+
+// 申请单来源。
+const (
+	applymentSourceOperator = "operator"
+	applymentSourceMerchant = "merchant"
+)
 
 const applymentCols = `applyment_id, isv_no, mch_no, if_code, business_code, payload, state, reject_reason, reviewer,
 	reviewed_at, channel_applyment_id, channel_state, channel_msg, sign_url, sub_mchid, unexpressed, poll_count,
-	next_poll_at, created_by, edited_by, tenant_id, created_at, updated_at`
+	next_poll_at, created_by, edited_by, tenant_id, created_at, updated_at, source`
 
 func scanApplyment(row pgx.Row) (ApplymentRow, error) {
 	var a ApplymentRow
 	err := row.Scan(&a.ApplymentID, &a.IsvNo, &a.MchNo, &a.IfCode, &a.BusinessCode, &a.Payload, &a.State,
 		&a.RejectReason, &a.Reviewer, &a.ReviewedAt, &a.ChannelApplymentID, &a.ChannelState, &a.ChannelMsg,
 		&a.SignURL, &a.SubMchID, &a.Unexpressed, &a.PollCount, &a.NextPollAt, &a.CreatedBy, &a.EditedBy, &a.TenantID,
-		&a.CreatedAt, &a.UpdatedAt)
+		&a.CreatedAt, &a.UpdatedAt, &a.Source)
 	return a, err
 }
 
@@ -852,6 +860,11 @@ func handleApplymentUploadURL(c *gin.Context) {
 	if _, ok := requireRole(c, roleOperator); !ok {
 		return
 	}
+	proxyApplymentUpload(c)
+}
+
+// proxyApplymentUpload 控制台与商户中心共用：用调用者自己的 token 向 svc-file 申请上传链接（文件归属调用者）。
+func proxyApplymentUpload(c *gin.Context) {
 	var in struct {
 		Filename string `json:"filename"`
 		Mime     string `json:"mime"`
@@ -900,12 +913,17 @@ func handleGetApplymentMedia(c *gin.Context) {
 	if !ok {
 		return
 	}
+	writeApplymentMedia(c, a.ApplymentID)
+}
+
+// writeApplymentMedia 回显申请单里已落库的证照原图（自动解封）。调用方已确认调用者有权看这张申请单。
+func writeApplymentMedia(c *gin.Context, applymentID string) {
 	var mime string
 	var content []byte
 	var sealed bool
 	err := db.QueryRow(c.Request.Context(),
 		`SELECT mime, content, content_sealed FROM pay_applyment_media WHERE applyment_id=$1 AND kind=$2`,
-		a.ApplymentID, c.Param("kind")).Scan(&mime, &content, &sealed)
+		applymentID, c.Param("kind")).Scan(&mime, &content, &sealed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "图片不存在"})
 		return
@@ -928,6 +946,11 @@ func handleGetApplymentFile(c *gin.Context) {
 	if _, ok := requireRole(c, roleOperator); !ok {
 		return
 	}
+	previewUploadedFile(c)
+}
+
+// previewUploadedFile 保存前预览刚上传的图片：用调用者自己的 token 从 svc-file 取，归属判定在 svc-file。
+func previewUploadedFile(c *gin.Context) {
 	fileID := c.Param("fileId")
 	if !channel.IsFileID(fileID) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的文件编号"})

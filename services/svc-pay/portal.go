@@ -1,7 +1,8 @@
 // 商户自助门户（商户中心）。
 //
 // 运营侧（/admin/merchants/:mchNo/portal*）：一键为商户开通登录账号 + 开放平台 appKey，重置密码 / 密钥，启停登录。
-// 商户侧（/portal/*）：只读自己的商户资料、应用与通道、订单，自助换发签名密钥，以及调试工具（playground.go）。
+// 商户侧（/portal/*）：只读自己的商户资料、应用与通道、订单，自助换发签名密钥，调试工具（playground.go），
+// 以及自助填写进件资料、提交审核、跟进进度（portal_applyment.go，specs/032）。
 //
 // 授权模型：pay_merchant_portal 里有 active 行的登录账号 = 该商户的门户用户，数据范围就是那一个 mch_no。
 // 它不是 svc-grants 里的业务角色——角色说不清“是哪一个商户”，而绑定行可以。
@@ -385,6 +386,18 @@ func registerPortalRoutes(g *gin.RouterGroup) {
 	g.POST("/apps/:appId/secret", handlePortalRotateSecret)
 	g.GET("/orders", handlePortalOrders)
 	g.POST("/playground", handlePlayground)
+
+	// 自助进件（specs/032）：只能碰本商户自助填写的申请单。
+	g.GET("/applyments", handlePortalListApplyments)
+	g.POST("/applyments", handlePortalCreateApplyment)
+	g.POST("/applyments/upload-url", handlePortalApplymentUploadURL)
+	g.GET("/applyments/:id", handlePortalGetApplyment)
+	g.PUT("/applyments/:id", handlePortalUpdateApplyment)
+	g.POST("/applyments/:id/submit-review", handlePortalSubmitReview)
+	g.POST("/applyments/:id/withdraw", handlePortalWithdraw)
+	g.POST("/applyments/:id/cancel", handlePortalCancel)
+	g.GET("/applyments/:id/media/:kind", handlePortalApplymentMedia)
+	g.GET("/applyment-files/:fileId", handlePortalApplymentFile)
 }
 
 // portalCaller 解析“这次请求代表哪个商户”。失败已写响应。

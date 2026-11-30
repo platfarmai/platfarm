@@ -118,7 +118,7 @@ onMounted(load);
           <dd>
             <div class="flex flex-col gap-1">
               <span v-for="s in me.subAccounts" :key="s.ifCode"><span class="pf-code">{{ s.subMchid }}</span><span class="pf-muted">　{{ channelShort[s.ifCode] || s.ifCode }}</span></span>
-              <span v-if="!me.subAccounts.length" class="pf-muted">还没有开通。服务商为你完成进件、渠道签约后这里会出现微信 / 支付宝分配的商户号，在那之前不能用真实渠道收款。</span>
+              <span v-if="!me.subAccounts.length" class="pf-muted">还没有开通。到上方「<a class="pf-link" href="#onboarding">开通收款</a>」页自己提交进件资料（微信审核并签约后这里会出现分配的商户号），或联系服务商代为办理；在那之前不能用真实渠道收款。</span>
             </div>
           </dd>
           <dt>联系人</dt>
