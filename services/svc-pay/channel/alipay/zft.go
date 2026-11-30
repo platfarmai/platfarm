@@ -630,11 +630,25 @@ func (z *zft) UploadMedia(ctx context.Context, filename string, data []byte, pro
 	return out.ImageID, nil
 }
 
+var _ channel.ApplymentChecker = (*zft)(nil)
+
+// ApplymentProblems 直付通进件的渠道专属校验。优惠费率活动是微信的东西：这里不会把它发给支付宝，
+// 所以带着活动信息的申请单要明确拒绝，而不是悄悄丢掉、让人以为费率已经生效。
+func (z *zft) ApplymentProblems(a channel.Applyment) []string {
+	if a.Activity.ID != "" || a.Activity.DebitBps != 0 || a.Activity.CreditBps != 0 {
+		return []string{"activity（优惠费率活动）只适用微信支付进件，支付宝直付通不支持，请清空"}
+	}
+	return nil
+}
+
 // SubmitApplyment ant.merchant.expand.indirect.zft.create。
 // 签约 / 结算支付宝账号必须显式给出（extra.alipay_logon_id）：联系人手机号不一定是二级商户本人的支付宝账号，
 // 用它兜底可能把签约和结算绑到别人的账户上。
 func (z *zft) SubmitApplyment(ctx context.Context, in channel.ApplymentIn) (channel.ApplymentResult, error) {
 	a := in.Payload
+	if probs := z.ApplymentProblems(a); len(probs) > 0 {
+		return channel.ApplymentResult{}, fmt.Errorf("资料不满足直付通进件要求：%s", strings.Join(probs, "；"))
+	}
 	logonID := a.Extra["alipay_logon_id"]
 	if logonID == "" {
 		return channel.ApplymentResult{}, fmt.Errorf("直付通进件需要 extra.alipay_logon_id（二级商户签约与结算用的支付宝账号）")

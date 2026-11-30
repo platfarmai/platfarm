@@ -62,6 +62,10 @@ const (
 	refundSuccess    = "success"
 	refundFailed     = "failed"
 
+	// 退款来源（pay_refund.source）。
+	refundSourceAPI   = "api"
+	refundSourceAdmin = "admin"
+
 	stateActive   = "active"
 	stateDisabled = "disabled"
 )
@@ -100,8 +104,10 @@ type Order struct {
 	TenantID       int        `json:"tenantId"`
 	CreatedAt      time.Time  `json:"createdAt"`
 	DivisionState  string     `json:"divisionState"` // none|pending|done（M3）
-	RebateRateBps  int        `json:"rebateRateBps"` // 服务商返佣费率快照（M3）
-	RebateAmount   int64      `json:"rebateAmount"`
+	// 服务商返佣费率与金额快照（M3）。这是服务商的收入，Order 会原样返回给开放 API 的商户，
+	// 所以不进 JSON；管理端用 adminOrder 另行带出（与代理商分润的做法一致）。
+	RebateRateBps int   `json:"-"`
+	RebateAmount  int64 `json:"-"`
 	SettleState    string     `json:"settleState"` // none|pending|done（M4 归集结算确认）
 	// 代理商分润快照（agents.go）。Order 会原样返回给开放 API 的商户，
 	// 服务商给代理商让了多少利不是商户该看到的，所以不进 JSON；管理端用 adminOrder 另行带出。
@@ -131,6 +137,11 @@ type Refund struct {
 	SuccessAt      *time.Time `json:"successAt"`
 	TenantID       int        `json:"tenantId"`
 	CreatedAt      time.Time  `json:"createdAt"`
+	// Source 退款从哪来：api = 商户系统调开放 API；admin = 平台管理员在控制台代商户发起（specs/031）。
+	Source string `json:"source"`
+	// CreatedBy 平台操作人用户名（仅 admin 来源）。不进开放 API 的响应：管理端用 adminRefund 另行带出，
+	// 与 Order 里代理商分润的做法一致。
+	CreatedBy string `json:"-"`
 }
 
 // Merchant 商户。
@@ -145,6 +156,9 @@ type Merchant struct {
 	ContactPhone string `json:"contactPhone"`
 	State        string `json:"state"`
 	TenantID     int    `json:"tenantId"`
+	// RebateRateBps 这个商户单独的返佣费率（万分位）；nil = 跟随服务商。这是服务商的收入，不对商户展示：
+	// 不进 JSON，管理端的商户列表用 merchantItem.Rebate 另行带出。
+	RebateRateBps *int `json:"-"`
 }
 
 // App 商户应用。
@@ -294,13 +308,13 @@ func logOrder(id, from, to, note string) {
 
 const refundCols = `refund_order_id, pay_order_id, mch_no, isv_no, app_id, mch_refund_no, if_code, way_code,
 	pay_amount, refund_amount, state, reason, channel_order_no, err_code, err_msg, notify_url, success_at,
-	tenant_id, created_at`
+	tenant_id, created_at, source, created_by`
 
 func scanRefund(row pgx.Row) (Refund, error) {
 	var r Refund
 	err := row.Scan(&r.RefundOrderID, &r.PayOrderID, &r.MchNo, &r.IsvNo, &r.AppID, &r.MchRefundNo,
 		&r.IfCode, &r.WayCode, &r.PayAmount, &r.RefundAmount, &r.State, &r.Reason, &r.ChannelOrderNo,
-		&r.ErrCode, &r.ErrMsg, &r.NotifyURL, &r.SuccessAt, &r.TenantID, &r.CreatedAt)
+		&r.ErrCode, &r.ErrMsg, &r.NotifyURL, &r.SuccessAt, &r.TenantID, &r.CreatedAt, &r.Source, &r.CreatedBy)
 	return r, err
 }
 
@@ -350,12 +364,15 @@ func createRefund(ctx context.Context, r Refund) (Refund, error) {
 		WHERE pay_order_id=$1`, r.PayOrderID, r.RefundAmount); err != nil {
 		return Refund{}, err
 	}
+	if r.Source == "" {
+		r.Source = refundSourceAPI
+	}
 	row := tx.QueryRow(ctx, `INSERT INTO pay_refund
 		(refund_order_id, pay_order_id, mch_no, isv_no, app_id, mch_refund_no, if_code, way_code,
-		 pay_amount, refund_amount, reason, notify_url, tenant_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING `+refundCols,
+		 pay_amount, refund_amount, reason, notify_url, tenant_id, source, created_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING `+refundCols,
 		r.RefundOrderID, r.PayOrderID, r.MchNo, r.IsvNo, r.AppID, r.MchRefundNo, r.IfCode, r.WayCode,
-		payAmount, r.RefundAmount, r.Reason, r.NotifyURL, r.TenantID)
+		payAmount, r.RefundAmount, r.Reason, r.NotifyURL, r.TenantID, r.Source, r.CreatedBy)
 	saved, err := scanRefund(row)
 	if isUniqueViolation(err) {
 		return Refund{}, fmt.Errorf("商户退款单号已存在")
@@ -424,12 +441,12 @@ func rollupRefund(ctx context.Context, q querier, payOrderID string, amount int6
 
 // ── 商户 / 应用 / 路由 / 渠道参数 ──────────────────────────
 
-const merchantCols = `mch_no, mch_name, mch_short_name, mch_type, isv_no, agent_no, contact_name, contact_phone, state, tenant_id`
+const merchantCols = `mch_no, mch_name, mch_short_name, mch_type, isv_no, agent_no, contact_name, contact_phone, state, tenant_id, rebate_rate_bps`
 
 // scanDest 与 merchantCols 一一对应的 Scan 目标。
 func (m *Merchant) scanDest() []any {
 	return []any{&m.MchNo, &m.MchName, &m.MchShortName, &m.MchType, &m.IsvNo, &m.AgentNo,
-		&m.ContactName, &m.ContactPhone, &m.State, &m.TenantID}
+		&m.ContactName, &m.ContactPhone, &m.State, &m.TenantID, &m.RebateRateBps}
 }
 
 func loadMerchant(ctx context.Context, mchNo string) (Merchant, error) {

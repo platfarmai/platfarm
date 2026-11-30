@@ -19,12 +19,34 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"platfarm/svc-pay/channel"
 )
+
+// knownActivities 已知的优惠费率活动及其费率区间（万分位）。来源：微信支付《优惠费率活动对照表》
+// （页面更新于 2024.12.26）。活动 ID 不在表里时不做区间校验，交给微信审核：活动会增减，
+// 不能把本地表当成唯一真相。
+var knownActivities = map[string]struct {
+	Name           string
+	MinBps, MaxBps int
+}{
+	"20191030111cff5b5e": {"泛行业活动（服务商帮子商户申请优惠费率活动）", 20, 60},
+}
+
+var activityIDRe = regexp.MustCompile(`^[0-9A-Za-z]{1,32}$`)
+
+// bpsText 万分位费率的展示：38 → "0.38%"。
+func bpsText(bps int) string { return fmt.Sprintf("%.2f%%", float64(bps)/100) }
+
+// activityRate 万分位费率转成微信要的百分数字符串，最多两位小数：38 → "0.38"，60 → "0.6"，100 → "1"。
+func activityRate(bps int) string {
+	s := strings.TrimRight(fmt.Sprintf("%d.%02d", bps/100, bps%100), "0")
+	return strings.TrimSuffix(s, ".")
+}
 
 // 编译期保证 partner 实现了进件接口。
 var (
@@ -61,6 +83,23 @@ func (p *partner) ApplymentProblems(a channel.Applyment) []string {
 		need(channel.ValidPeriod(a.Extra["wx_contact_id_valid"]), "extra.wx_contact_id_valid（经办人证件有效期）格式须为 YYYY-MM-DD,YYYY-MM-DD 或 YYYY-MM-DD,长期")
 		need(a.Images["contact_id_front"] != "", "images.contact_id_front（经办人身份证人像面）必填")
 		need(a.Images["contact_id_back"] != "", "images.contact_id_back（经办人身份证国徽面）必填")
+	}
+	if id := strings.TrimSpace(a.Activity.ID); id != "" {
+		need(activityIDRe.MatchString(id), "activity.id（优惠费率活动 ID）只能是 1–32 位字母或数字")
+		need(a.Activity.DebitBps > 0 && a.Activity.CreditBps > 0,
+			"参加优惠费率活动时，activity.debit_bps（借记卡）与 activity.credit_bps（信用卡）费率都必填")
+		if k, ok := knownActivities[id]; ok {
+			for _, r := range []struct {
+				label string
+				bps   int
+			}{{"借记卡", a.Activity.DebitBps}, {"信用卡", a.Activity.CreditBps}} {
+				need(r.bps == 0 || (r.bps >= k.MinBps && r.bps <= k.MaxBps),
+					fmt.Sprintf("%s费率 %s 不在「%s」的区间 %s～%s 内", r.label, bpsText(r.bps), k.Name, bpsText(k.MinBps), bpsText(k.MaxBps)))
+			}
+		}
+	} else {
+		need(a.Activity.DebitBps == 0 && a.Activity.CreditBps == 0,
+			"没有选优惠费率活动（activity.id 为空）时，activity 的借记卡／信用卡费率必须留空：它们不会发给微信")
 	}
 	if code := strings.TrimSpace(a.Business.Address.Code); code != "" {
 		need(IsValidRegionCode(code), "business.address.code（省市编码）不在微信省市区编号对照表中，请通过省市区下拉选择（不要填邮政编码）")
@@ -196,7 +235,9 @@ func mimeOf(filename string) string {
 	}
 }
 
-// SubmitApplyment 把归一资料映射成 applyment4sub 请求。微信不接受自定义费率，rates 永远报为无法表达。
+// SubmitApplyment 把归一资料映射成 applyment4sub 请求。
+// 商户的标准费率由结算规则（settlement_id）决定，申请单里的 rates 只是本地记录，报为无法表达；
+// 参加优惠费率活动时，活动费率（借记卡／信用卡）才会真的发给微信。
 func (p *partner) SubmitApplyment(ctx context.Context, in channel.ApplymentIn) (channel.ApplymentResult, error) {
 	a := in.Payload
 	if d := strings.TrimSpace(a.Extra["web_domain"]); d != "" {
@@ -326,9 +367,19 @@ func (p *partner) SubmitApplyment(ctx context.Context, in channel.ApplymentIn) (
 	body["business_info"] = map[string]any{
 		"merchant_shortname": a.Subject.ShortName, "service_phone": a.Business.ServicePhone, "sales_info": sales,
 	}
-	body["settlement_info"] = map[string]any{
-		"settlement_id": a.Subject.MCC, "qualification_type": a.Extra["wx_qualification_type"],
+	settlement := map[string]any{"settlement_id": a.Subject.MCC, "qualification_type": a.Extra["wx_qualification_type"]}
+	if id := strings.TrimSpace(a.Activity.ID); id != "" {
+		// 优惠费率活动：借记卡（非信用卡）与信用卡费率分别给，且都在活动区间内；
+		// 2023-09-18 起微信不再接受只给一个活动费率。费率这次是真的发给微信，不再算“表达不了”。
+		settlement["activities_id"] = id
+		settlement["debit_activities_rate"] = activityRate(a.Activity.DebitBps)
+		settlement["credit_activities_rate"] = activityRate(a.Activity.CreditBps)
+		if adds := pics(in.Media, "activity_add"); len(adds) > 0 {
+			settlement["activities_additions"] = adds
+		}
+		unexpressed = nil
 	}
+	body["settlement_info"] = settlement
 
 	acctName, _ := enc(a.SettlementAccount.AccountName)
 	acctNo, _ := enc(a.SettlementAccount.AccountNo)

@@ -254,6 +254,12 @@ async function enablePassage(a, p) {
 }
 
 const passEditing = (a) => a.passages.find((p) => p.wayCode === passForm.value.wayCode);
+// 这个应用的返佣费率（万分位）：商户单独设了就用它，否则是服务商的。真实渠道的手续费率不能低于它，沙箱不受限。
+const rebateFloor = (a) => {
+  const m = merchants.value.find((x) => x.mchNo === a.mchNo);
+  if (m?.rebateRateBps != null) return m.rebateRateBps;
+  return isvs.value.find((i) => i.isvNo === m?.isvNo)?.rebateRateBps || 0;
+};
 const subMchid = (mchNo, ifCode) =>
   (merchants.value.find((m) => m.mchNo === mchNo)?.subAccounts || []).find((s) => s.ifCode === ifCode)?.subMchid || "";
 const subAccounts = (mchNo) => merchants.value.find((m) => m.mchNo === mchNo)?.subAccounts || [];
@@ -447,7 +453,7 @@ onMounted(load);
                         <option v-for="w in passWays" :key="w" :value="w">{{ wayLabel(w) }}</option>
                       </select>
                     </Field>
-                    <Field label="手续费率（%）" required hint="填百分数：0.60 表示 0.60%，也就是每收 100 元记 0.60 元手续费。请填这个商户在渠道实际签约的费率（微信常见 0.60%，以进件时选的结算规则为准）。它不会改变渠道真实扣的钱，只决定本系统在订单和台账上记多少手续费；填得和实际不一致，对账与可提现余额会对不上。范围 0–100，最多两位小数。">
+                    <Field label="手续费率（%）" required hint="填百分数：0.60 表示 0.60%，也就是每收 100 元记 0.60 元手续费。请填这个商户在渠道实际签约的费率（微信常见 0.60%，以进件时选的结算规则为准）。它不会改变渠道真实扣的钱，只决定本系统在订单和台账上记多少手续费；填得和实际不一致，对账与可提现余额会对不上。范围 0–100，最多两位小数。手续费率也不能低于服务商的返佣费率（渠道的返佣出自这笔手续费），低于的会被拒绝。">
                       <input v-model="passForm.ratePct" class="pf-input" type="number" min="0" max="100" step="0.01">
                     </Field>
                   </div>
@@ -456,6 +462,9 @@ onMounted(load);
                     <span v-if="passEditing(a)" class="pf-dot" data-tone="warn">{{ passForm.wayCode }} 已有一条通道，保存会覆盖它{{ passEditing(a).state === "active" ? "" : "并重新启用" }}</span>
                   </div>
                   <span class="pf-muted">同一种支付方式只能有一条通道，再次保存即覆盖原来那条（已停用的会重新启用）。改费率只影响之后新建的订单，已有订单不变。</span>
+                  <span v-if="rebateFloor(a) && passForm.ifCode !== SANDBOX" class="pf-dot" data-tone="warn">
+                    手续费率不能低于这个商户适用的返佣费率（现在是 {{ pct(rebateFloor(a)) }}，在「商户」页设置）：渠道返给服务商的钱出自它向商户收的手续费。
+                  </span>
                   <table v-if="a.passages.length" class="pf-table">
                     <thead>
                       <tr><th>支付方式</th><th>渠道</th><th>费率</th><th>渠道子商户号</th><th>状态</th><th></th></tr>

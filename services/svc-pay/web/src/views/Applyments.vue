@@ -40,6 +40,11 @@ const imageNames = {
   app_pic_2: "APP 尾页截图",
   app_pic_3: "APP 应用内截图",
   app_pic_4: "APP 支付页截图",
+  activity_add: "优惠费率活动补充材料 1",
+  activity_add_2: "优惠费率活动补充材料 2",
+  activity_add_3: "优惠费率活动补充材料 3",
+  activity_add_4: "优惠费率活动补充材料 4",
+  activity_add_5: "优惠费率活动补充材料 5",
 };
 
 // 每种证照拍什么、有什么要求。
@@ -57,6 +62,11 @@ const imageHints = {
   app_pic_2: "选填。APP 最后一屏 / 底部的截图。",
   app_pic_3: "选填。APP 里展示商品 / 服务的页面截图。",
   app_pic_4: "选填。APP 里的支付（收银台）页面截图。",
+  activity_add: "选填。优惠费率活动要求的补充材料（例如行业资质证明）。具体要求以微信为准：登录微信服务商平台，看《服务商代理特约商户申请费率指引》。",
+  activity_add_2: "选填。活动补充材料，最多 5 张。",
+  activity_add_3: "选填。活动补充材料，最多 5 张。",
+  activity_add_4: "选填。活动补充材料，最多 5 张。",
+  activity_add_5: "选填。活动补充材料，最多 5 张。",
 };
 
 // 证照槽位随主体 / 联系人身份 / 经营场景变化，只列微信要求的。
@@ -76,6 +86,10 @@ const imageKinds = computed(() => {
   if (types.includes("mini_program")) kinds.push(["mini_program_pic", "小程序截图（未上线时提供）", false]);
   if (types.includes("app")) {
     kinds.push(["app_pic", "APP 首页截图", true], ["app_pic_2", "APP 尾页截图", false], ["app_pic_3", "APP 应用内截图", false], ["app_pic_4", "APP 支付页截图", false]);
+  }
+  // 参加优惠费率活动时的补充材料：选填，最多 5 张，按活动要求准备。
+  if (f.activity?.id) {
+    for (let i = 1; i <= 5; i++) kinds.push([i === 1 ? "activity_add" : `activity_add_${i}`, `优惠费率活动补充材料 ${i}`, false]);
   }
   return kinds;
 });
@@ -162,6 +176,9 @@ const pathLabels = [
   ["extra.wx_contact_id_valid", "联系人·经办人证件有效期"],
   ["extra.wx_contact_id_no", "联系人·经办人身份证号"],
   ["extra.web_domain", "经营·网站域名"],
+  ["activity.debit_bps", "优惠费率活动·借记卡费率"],
+  ["activity.credit_bps", "优惠费率活动·信用卡费率"],
+  ["activity.id", "优惠费率活动·活动 ID"],
   ["account_name", "户名"],
 ];
 function humanize(text) {
@@ -310,6 +327,7 @@ function blank() {
     },
     settlement_account: { type: "corporate", bank: "", branch: "", account_name: "", account_no: "", address_code: "" },
     rates: [{ way_code: "WX_JSAPI", fee_rate_bps: 60, settle_cycle: "T1" }],
+    activity: { id: "", debit_bps: 0, credit_bps: 0 },
     images: {},
     extra: { wx_qualification_type: "零售", wx_contact_type: "LEGAL", wx_id_card_address: "", web_domain: "" },
   };
@@ -367,7 +385,57 @@ const bankCityEntry = computed(() => bankCities.value.find(([c]) => c === bankCi
 const bankDistricts = computed(() => (bankCityEntry.value ? bankCityEntry.value[2] : []));
 const bankDistCode = computed(() => bankRegionHit.value?.distCode || "");
 const personWord = computed(() => (fields.value.subject.type === "individual" ? "经营者" : "法定代表人"));
-const feePct = computed(() => (Number(fields.value.rates[0].fee_rate_bps || 0) / 100).toFixed(2));
+
+// ── 优惠费率活动（微信 settlement_info.activities_*）──
+// 商户的标准费率由结算规则决定，进件接口不接受自定义费率；想更低只能参加优惠费率活动，活动费率会真的发给微信。
+const KNOWN_ACTIVITY = "20191030111cff5b5e";
+const KNOWN_ACTIVITY_RANGE = [20, 60]; // 万分位。来源：微信《优惠费率活动对照表》（页面更新于 2024.12.26）
+// 结算规则的标准费率（万分位）：只用于展示和记账默认值，微信实际费率以结算规则为准。
+const ruleRateBps = { 716: 60, 719: 60, 725: 60, 711: 100, 746: 100 };
+const activityMode = ref(""); // "" 不参加 | "known" 泛行业活动 | "custom" 其他活动（手填 ID）
+const bpsToPct = (bps) => (Number(bps || 0) / 100).toFixed(2);
+const standardBps = computed(() => ruleRateBps[fields.value.subject.mcc] ?? 60);
+// 记账用的费率跟随实际生效的费率：参加活动时取借记卡 / 信用卡里高的（偏保守），否则是结算规则的标准费率。
+const effectiveBps = computed(() => {
+  const a = fields.value.activity;
+  return a.id ? Math.max(a.debit_bps || 0, a.credit_bps || 0) : standardBps.value;
+});
+// 申请单里的 rates 只是本地记录：让它永远等于实际会生效的费率，不再有人手填一个不会发给微信的数字。
+function syncRates() {
+  const a = fields.value.activity;
+  if (!a.id) {
+    a.debit_bps = 0;
+    a.credit_bps = 0;
+  }
+  for (const r of fields.value.rates) r.fee_rate_bps = effectiveBps.value;
+}
+function onActivityMode(ev) {
+  const mode = ev.target.value;
+  activityMode.value = mode;
+  const a = fields.value.activity;
+  if (mode === "") {
+    a.id = "";
+    for (const kind of Object.keys(fields.value.images)) if (kind.startsWith("activity_add")) clearImage(kind);
+  } else {
+    if (mode === "known") a.id = KNOWN_ACTIVITY;
+    else if (a.id === KNOWN_ACTIVITY) a.id = "";
+    if (!a.debit_bps) a.debit_bps = standardBps.value;
+    if (!a.credit_bps) a.credit_bps = standardBps.value;
+  }
+  writeJson();
+}
+// 用 change（失焦 / 回车）而不是 input 提交：边输入边改写会把 "0." 变回 "0.00"。
+function setActivityRate(key, ev) {
+  fields.value.activity[key] = Math.round(Number(ev.target.value) * 100) || 0;
+  writeJson();
+}
+const activityRangeNote = computed(() => {
+  const a = fields.value.activity;
+  if (a.id !== KNOWN_ACTIVITY) return "";
+  const [min, max] = KNOWN_ACTIVITY_RANGE;
+  const out = [a.debit_bps, a.credit_bps].some((b) => b && (b < min || b > max));
+  return out ? `这个活动的费率区间是 ${bpsToPct(min)}%～${bpsToPct(max)}%，现在填的超出了区间，微信会驳回。` : "";
+});
 
 // 旧资料的地区编码可能只到省级或没填，而省/市/区是手写文字：能按名称对上对照表的，把编码补到最细一级。
 // 编码本身无效（如邮政编码）时不动它，由界面提示重新选择。
@@ -425,12 +493,19 @@ function fill(payload) {
   base.rates = Array.isArray(src.rates) && src.rates.length
     ? src.rates.map((r) => ({ way_code: r.way_code || "", fee_rate_bps: Number(r.fee_rate_bps) || 0, settle_cycle: r.settle_cycle || "T1" }))
     : base.rates;
+  base.activity = {
+    id: String(src.activity?.id || ""),
+    debit_bps: Number(src.activity?.debit_bps) || 0,
+    credit_bps: Number(src.activity?.credit_bps) || 0,
+  };
+  activityMode.value = !base.activity.id ? "" : base.activity.id === KNOWN_ACTIVITY ? "known" : "custom";
   base.images = { ...(src.images || {}) };
   return base;
 }
 
 function writeJson() {
   writing = true;
+  syncRates();
   form.value.payloadText = JSON.stringify(fields.value, null, 2);
   jsonError.value = "";
   saveLocalDraft();
@@ -1072,19 +1147,45 @@ onUnmounted(revokeAllUploads);
         </Field>
       </div>
 
-      <h3 class="m-0 text-[14px] font-semibold">六、费率（仅本系统留档）</h3>
+      <h3 class="m-0 text-[14px] font-semibold">六、费率与优惠费率活动</h3>
       <p class="pf-muted m-0">
-        微信进件不接受自定义费率：商户实际的手续费和到账周期由上面选的「结算规则」决定。这一组只是在申请单上留个记录，不会发给微信，保持默认即可。
-        真正用于订单记账的费率，在进件完成后到「应用·通道 → 配通道」里填。
+        商户的标准费率由上面选的「结算规则」决定（现在是 {{ bpsToPct(standardBps) }}%），微信进件不接受自定义费率。
+        想给商户更低的费率，只能参加微信的「优惠费率活动」：在下面选活动、填借记卡和信用卡费率，这些会随进件一起发给微信，最终由微信审核——只有活动指定的行业、材料齐全的商户才能通过。
       </p>
+      <div class="grid grid-cols-2 gap-3">
+        <Field label="优惠费率活动" hint="不参加就按标准费率，最稳妥。泛行业活动是微信官方《优惠费率活动对照表》里列出的活动，费率区间 0.2%～0.6%，只适用「指定行业的特约商户」；哪些行业、要什么补充材料，要登录微信服务商平台看《服务商代理特约商户申请费率指引》。活动会增减，列表里没有的选「其他活动」手填活动 ID。">
+          <select class="pf-input" :value="activityMode" @change="onActivityMode">
+            <option value="">不参加（标准费率 {{ bpsToPct(standardBps) }}%）</option>
+            <option value="known">泛行业活动（{{ KNOWN_ACTIVITY }}，0.2%～0.6%）</option>
+            <option value="custom">其他活动（手填活动 ID）</option>
+          </select>
+        </Field>
+        <Field v-if="activityMode === 'custom'" label="活动 ID" required hint="微信《优惠费率活动对照表》里的活动 ID，1–32 位字母或数字。">
+          <input class="pf-input" :value="fields.activity.id" placeholder="例如 20191030111cff5b5e" @input="onInput('activity.id', $event)">
+        </Field>
+      </div>
+      <template v-if="activityMode">
+        <div class="grid grid-cols-2 gap-3">
+          <Field label="借记卡（非信用卡）费率 %" required hint="用借记卡、零钱付款时的费率，单位是百分数，最多两位小数，例如 0.38。必须在活动规定的区间内。输入完按回车或点别处生效。">
+            <input class="pf-input" type="number" min="0.01" max="10" step="0.01" :value="bpsToPct(fields.activity.debit_bps)" @change="setActivityRate('debit_bps', $event)">
+          </Field>
+          <Field label="信用卡费率 %" required hint="用信用卡付款时的费率，规则同上。2023-09-18 起微信要求借记卡和信用卡费率分别填写。">
+            <input class="pf-input" type="number" min="0.01" max="10" step="0.01" :value="bpsToPct(fields.activity.credit_bps)" @change="setActivityRate('credit_bps', $event)">
+          </Field>
+        </div>
+        <pf-alert v-if="activityRangeNote" tone="warn">{{ activityRangeNote }}</pf-alert>
+        <pf-alert tone="info">
+          参加优惠费率活动后，补充材料（活动要求的话）在下面「证照」里上传，最多 5 张。费率是否生效以微信审核结果为准；审核通过后，请到「应用·通道」把这个商户的通道费率改成实际生效的费率，并按需给它单独设置返佣。
+        </pf-alert>
+      </template>
       <div class="grid grid-cols-3 gap-3">
         <Field label="支付方式" required hint="留档用。JSAPI / 小程序 = 在微信里付款；Native = 顾客扫二维码付款。">
           <select class="pf-input" :value="fields.rates[0].way_code" @change="fields.rates[0].way_code = $event.target.value; writeJson()">
             <option v-for="[code, label] in ways" :key="code" :value="code">{{ label }}</option>
           </select>
         </Field>
-        <Field label="费率（万分位）" required :hint="`单位是万分之一：填 60 = 0.60%，填 100 = 1%。当前填的是 ${feePct}%。范围 0–1000，建议和上面结算规则里的费率写成一样。`">
-          <input class="pf-input" type="number" min="0" max="1000" :value="fields.rates[0].fee_rate_bps" @input="fields.rates[0].fee_rate_bps = Number($event.target.value); writeJson()">
+        <Field label="记账用费率（自动）" hint="跟随上面实际生效的费率，不用填：不参加活动 = 结算规则的标准费率；参加活动 = 借记卡与信用卡里高的那个（偏保守）。这一栏只是申请单上的记录；真正用于订单记账的费率，在进件完成后到「应用·通道 → 配通道」里填。">
+          <input class="pf-input" :value="bpsToPct(effectiveBps) + '%'" disabled>
         </Field>
         <Field label="结算周期" required hint="留档用。T1 = 下一个工作日到账（微信默认）；D1 = 下一个自然日到账；D0 = 当天到账。">
           <select class="pf-input" :value="fields.rates[0].settle_cycle" @change="fields.rates[0].settle_cycle = $event.target.value; writeJson()">
@@ -1175,7 +1276,10 @@ onUnmounted(revokeAllUploads);
         <span class="pf-muted">　把它发给联系人（超级管理员），用他本人的微信打开。</span></p>
       <p v-if="current.applyment.subMchid" class="m-0">子商户号：<span class="pf-code">{{ current.applyment.subMchid }}</span>
         <span class="pf-muted">　微信分配的特约商户号，已自动写入该商户的渠道参数。</span></p>
-      <p v-if="current.applyment.unexpressed" class="m-0 pf-muted">渠道未表达字段：{{ current.applyment.unexpressed }}（这些内容渠道不接收，只在本系统留档；rates 出现在这里是正常的）</p>
+      <p v-if="current.applyment.payload?.activity?.id" class="m-0">优惠费率活动：<span class="pf-code">{{ current.applyment.payload.activity.id }}</span>　借记卡 {{ bpsToPct(current.applyment.payload.activity.debit_bps) }}% · 信用卡 {{ bpsToPct(current.applyment.payload.activity.credit_bps) }}%
+        <span class="pf-muted">　这些费率会随进件发给微信，最终以微信审核结果为准。</span></p>
+      <p v-else-if="current.applyment.payload" class="m-0 pf-muted">优惠费率活动：未参加，商户按结算规则 {{ current.applyment.payload.subject?.mcc }} 的标准费率。</p>
+      <p v-if="current.applyment.unexpressed" class="m-0 pf-muted">渠道未表达字段：{{ current.applyment.unexpressed }}（这些内容渠道不接收，只在本系统留档。不参加优惠费率活动时 rates 出现在这里是正常的：商户费率由结算规则决定；参加活动后活动费率会发给微信，rates 就不再出现）</p>
 
       <div class="flex flex-wrap gap-2">
         <template v-if="current.applyment.state === 'draft'">

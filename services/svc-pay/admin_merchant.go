@@ -4,6 +4,7 @@ package main
 import (
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -100,10 +101,14 @@ func handleUpdateMerchant(c *gin.Context) {
 		next.State = *in.State
 	}
 
+	// 新服务商的返佣费率：换服务商时用它检查商户已有通道的手续费率（rebate_rules.go）。
+	var newIsvRebate int
 	if next.IsvNo != mch.IsvNo || next.MchType != mch.MchType {
 		if next.IsvNo != "" && next.IsvNo != mch.IsvNo {
 			var isvTenant int
-			err := tx.QueryRow(ctx, `SELECT tenant_id FROM pay_isv WHERE isv_no=$1`, next.IsvNo).Scan(&isvTenant)
+			// 共享锁：与改返佣费率（排他锁）互斥，检查到写入之间返佣费率不会被改高。
+			err := tx.QueryRow(ctx, `SELECT tenant_id, rebate_rate_bps FROM pay_isv WHERE isv_no=$1 FOR SHARE`, next.IsvNo).
+				Scan(&isvTenant, &newIsvRebate)
 			if notFound(err) {
 				c.JSON(http.StatusNotFound, gin.H{"error": "服务商不存在"})
 				return
@@ -140,6 +145,19 @@ func handleUpdateMerchant(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": "该商户" + strings.Join(blockers, "、") + "，不能再更换服务商或类型；名称、联系人和启停不受影响"})
 			return
 		}
+		// 换到返佣费率更高的服务商前，商户已有通道的手续费率不能低于它。
+		// 商户有单独设置的返佣费率时，换服务商不影响它，不需要再比新服务商的返佣。
+		if next.IsvNo != "" && next.IsvNo != mch.IsvNo && newIsvRebate > 0 && mch.RebateRateBps == nil {
+			conflict, err := merchantPassageConflict(ctx, tx, mch.MchNo, newIsvRebate)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "查询失败"})
+				return
+			}
+			if conflict != nil {
+				c.JSON(http.StatusConflict, gin.H{"error": merchantMoveMsg(next.IsvNo, newIsvRebate, conflict), "code": "rebate_exceeds_fee"})
+				return
+			}
+		}
 	}
 
 	if _, err := tx.Exec(ctx, `UPDATE pay_merchant SET mch_name=$2, mch_short_name=$3, mch_type=$4, isv_no=$5,
@@ -157,4 +175,103 @@ func handleUpdateMerchant(c *gin.Context) {
 			mch.MchNo, mch.IsvNo, next.IsvNo, mch.MchType, next.MchType, mch.State, next.State, claims.Username)
 	}
 	c.JSON(http.StatusOK, gin.H{"merchant": next})
+}
+
+func nullableBps(p *int) string {
+	if p == nil {
+		return "null"
+	}
+	return strconv.Itoa(*p)
+}
+
+// handleSetMerchantRebate PUT /admin/merchants/:mchNo/rebate {rebateRateBps} 或 {inherit:true}
+//
+// 商户单独的返佣费率：参加微信优惠费率活动的商户，价差和服务商统一的返佣不同，要单独设置。
+// 它是服务商的收入，所以和「归属代理商」一样由服务商所在租户决定，而不是商户所在租户。
+// 约束同样是返佣 ≤ 手续费（rebate_rules.go）：设置时不能高于该商户任何一条真实渠道通道的手续费率；
+// 改回跟随服务商时，服务商的返佣也不能高于它们。只影响之后的新订单。
+func handleSetMerchantRebate(c *gin.Context) {
+	claims, ok := requireOperator(c)
+	if !ok {
+		return
+	}
+	var in struct {
+		RebateRateBps *int `json:"rebateRateBps"`
+		Inherit       bool `json:"inherit"`
+	}
+	if c.ShouldBindJSON(&in) != nil || in.Inherit == (in.RebateRateBps != nil) ||
+		(in.RebateRateBps != nil && (*in.RebateRateBps < 0 || *in.RebateRateBps > 1000)) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "二选一：rebateRateBps（0..1000，万分位）设置这个商户单独的返佣费率，或 inherit:true 改回跟随服务商"})
+		return
+	}
+	ctx := c.Request.Context()
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存失败"})
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var mch Merchant
+	err = tx.QueryRow(ctx, `SELECT `+merchantCols+` FROM pay_merchant WHERE mch_no=$1 FOR UPDATE`, c.Param("mchNo")).
+		Scan(mch.scanDest()...)
+	if notFound(err) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "商户不存在"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "查询失败"})
+		return
+	}
+	if mch.IsvNo == "" {
+		// 没挂服务商的商户没有返佣可设；这里按商户自己的租户把门。
+		if denyOtherTenant(c, claims, mch.TenantID, "商户") {
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": "商户没有挂服务商，没有返佣可设"})
+		return
+	}
+	// 共享锁：与改服务商返佣费率（排他锁）互斥，检查到写入之间服务商的返佣不会被改高。
+	var isvTenant, isvRebate int
+	err = tx.QueryRow(ctx, `SELECT tenant_id, rebate_rate_bps FROM pay_isv WHERE isv_no=$1 FOR SHARE`, mch.IsvNo).
+		Scan(&isvTenant, &isvRebate)
+	if notFound(err) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "服务商不存在"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "查询失败"})
+		return
+	}
+	if denyOtherTenant(c, claims, isvTenant, "商户所属服务商") {
+		return
+	}
+	// 设置之后适用的返佣费率：单独设置的值，或改回跟随后的服务商返佣。
+	target := isvRebate
+	if in.RebateRateBps != nil {
+		target = *in.RebateRateBps
+	}
+	if target > 0 {
+		conflict, cerr := merchantPassageConflict(ctx, tx, mch.MchNo, target)
+		if cerr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "查询失败"})
+			return
+		}
+		if conflict != nil {
+			c.JSON(http.StatusConflict, gin.H{"error": merchantOwnRebateTooHighMsg(mch.MchNo, target, conflict), "code": "rebate_exceeds_fee"})
+			return
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE pay_merchant SET rebate_rate_bps=$2, updated_at=now() WHERE mch_no=$1`,
+		mch.MchNo, in.RebateRateBps); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存失败"})
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存失败"})
+		return
+	}
+	log.Printf(`{"event":"merchant_rebate","mchNo":%q,"from":%s,"to":%s,"by":%q}`,
+		mch.MchNo, nullableBps(mch.RebateRateBps), nullableBps(in.RebateRateBps), claims.Username)
+	c.JSON(http.StatusOK, gin.H{"mchNo": mch.MchNo, "rebateRateBps": in.RebateRateBps, "effectiveRebateBps": target})
 }

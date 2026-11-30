@@ -21,6 +21,13 @@ const isvName = (no) => isvs.value.find((i) => i.isvNo === no)?.isvName || "";
 const channelShort = { wxpay_partner: "微信特约", wxpay_ecommerce: "微信收付通", alipay_zft: "支付宝直付通" };
 const rebatePct = computed(() => (Number(isvForm.value.rebateRateBps || 0) / 100).toFixed(2));
 
+// ── 商户单独的返佣费率（默认跟随服务商）──
+const rebateInput = ref("");
+const bps2pct = (bps) => (Number(bps || 0) / 100).toFixed(2);
+const isvRebatePct = (no) => bps2pct(isvs.value.find((i) => i.isvNo === no)?.rebateRateBps);
+const rebateText = (m) => (m.rebateRateBps == null ? `跟随服务商 ${isvRebatePct(m.isvNo)}%` : `单独设置 ${bps2pct(m.rebateRateBps)}%`);
+const editingMerchant = computed(() => merchants.value.find((m) => m.mchNo === editing.value?.mchNo));
+
 function reset() {
   err.value = "";
   msg.value = "";
@@ -93,9 +100,39 @@ function startEdit(m) {
     contactName: m.contactName || "",
     contactPhone: m.contactPhone || "",
   };
+  rebateInput.value = m.rebateRateBps == null ? "" : String(m.rebateRateBps);
   showMch.value = false;
   showISV.value = false;
   portalOf.value = null;
+}
+
+// 返佣是服务商的收入，约束和服务商级的一样：不能高于这个商户任何一条通道的手续费率（超了后端会拒绝并点名那条通道）。
+async function saveRebate() {
+  reset();
+  const e = editing.value;
+  if (rebateInput.value === "") return fail(new Error("请填返佣费率（万分位），或点「改回跟随服务商」"));
+  const bps = Number(rebateInput.value);
+  if (!Number.isInteger(bps) || bps < 0 || bps > 1000) return fail(new Error("返佣费率须是 0–1000 的整数（万分位）"));
+  try {
+    await api("PUT", "/admin/merchants/" + encodeURIComponent(e.mchNo) + "/rebate", { rebateRateBps: bps });
+    msg.value = `商户 ${e.mchNo} 的返佣费率已单独设为 ${bps2pct(bps)}%，只影响之后的新订单。`;
+    await load();
+  } catch (ex) {
+    fail(ex);
+  }
+}
+
+async function inheritRebate() {
+  reset();
+  const e = editing.value;
+  try {
+    await api("PUT", "/admin/merchants/" + encodeURIComponent(e.mchNo) + "/rebate", { inherit: true });
+    rebateInput.value = "";
+    msg.value = `商户 ${e.mchNo} 的返佣费率已改回跟随服务商，只影响之后的新订单。`;
+    await load();
+  } catch (ex) {
+    fail(ex);
+  }
 }
 
 async function saveEdit() {
@@ -300,6 +337,7 @@ onMounted(load);
           <template #hint>
             微信按交易额返给你（服务商）的技术服务费比例，单位是万分之一：填 20 = 0.20%，填 100 = 1%。当前填的是 {{ rebatePct }}%。
             系统用它在每笔订单上估算你的返佣收入，代理商分润也从这里面分；没有返佣或不清楚就填 0，以后可以改，只影响之后的新订单。
+            <b>返佣出自微信向商户收的手续费，所以不能高于你名下任何一条通道的手续费率</b>（在「应用·通道」里设置），高于的会被拒绝；每笔订单实际记的返佣 = 这个比例与该通道手续费率中较小的那个。
           </template>
         </Field>
       </div>
@@ -389,6 +427,23 @@ onMounted(load);
         <pf-button variant="primary" size="sm" @click="saveEdit">保存修改</pf-button>
         <pf-button size="sm" @click="editing = null">取消</pf-button>
       </div>
+
+      <template v-if="editing.isvNo && editingMerchant">
+        <h3 class="m-0 text-[14px] font-semibold">返佣费率</h3>
+        <p class="pf-muted m-0">
+          默认跟随服务商。参加微信优惠费率活动的商户，价差和统一的返佣不一样，可以在这里单独设置。
+          返佣出自微信向商户收的手续费，<b>不能高于这个商户任何一条通道的手续费率</b>（在「应用·通道」里设置），超过会被拒绝。这是你的收入，商户看不到；只影响之后的新订单。
+        </p>
+        <div class="grid grid-cols-2 gap-3">
+          <Field label="单独设置的返佣费率（万分位，0–1000）" :hint="`填 20 = 0.20%。现在：${rebateText(editingMerchant)}。填 0 表示这个商户不记返佣。`">
+            <input v-model="rebateInput" class="pf-input" type="number" min="0" max="1000" placeholder="例如 18">
+          </Field>
+        </div>
+        <div class="flex gap-2">
+          <pf-button size="sm" variant="primary" @click="saveRebate">保存返佣</pf-button>
+          <pf-button size="sm" :disabled="editingMerchant.rebateRateBps == null" @click="inheritRebate">改回跟随服务商</pf-button>
+        </div>
+      </template>
     </div>
 
     <div v-if="portalOf && portalMch" class="pf-card flex flex-col gap-3">
@@ -494,6 +549,7 @@ onMounted(load);
               <td>
                 <div class="flex flex-col gap-1">
                   <span>{{ m.isvNo ? (isvName(m.isvNo) || m.isvNo) : "—" }}</span>
+                  <span v-if="m.isvNo" class="pf-muted whitespace-nowrap">返佣 {{ rebateText(m) }}</span>
                   <span v-if="m.agentNo" class="pf-muted whitespace-nowrap">代理 {{ m.agentNo }}</span>
                 </div>
               </td>

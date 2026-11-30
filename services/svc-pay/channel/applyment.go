@@ -80,6 +80,15 @@ type Applyment struct {
 		FeeRateBps  int    `json:"fee_rate_bps"`
 		SettleCycle string `json:"settle_cycle"` // T1|D1|D0
 	} `json:"rates"`
+	// Activity 微信「优惠费率活动」（applyment4sub 的 settlement_info.activities_*）。ID 为空 = 不参加，
+	// 商户按结算规则（subject.mcc）的标准费率。费率单位万分位；借记卡（非信用卡）与信用卡分开给。
+	// 补充材料图片用 images.activity_add、activity_add_2 … activity_add_5。只有微信进件用得到：
+	// 其他渠道收到非空的 Activity 要在校验里明确拒绝，不能悄悄丢掉。
+	Activity struct {
+		ID        string `json:"id"`
+		DebitBps  int    `json:"debit_bps"`
+		CreditBps int    `json:"credit_bps"`
+	} `json:"activity"`
 	Images map[string]string `json:"images"` // kind → svc-file 文件 id
 	// Extra 渠道专属补充项（不入列，由渠道的 ApplymentProblems 校验），如微信 wx_qualification_type /
 	// wx_contact_type / wx_id_card_address、web 场景 web_domain。wx_contact_id_no 是证件号，业务层密封。

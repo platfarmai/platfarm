@@ -104,15 +104,7 @@ func ownedMerchant(c *gin.Context, claims *Claims, mchNo string) (Merchant, bool
 
 // requirePortalAdmin 开账号、重置密码、换发 appSecret 都要经 auth 的管理接口，auth 只认平台管理员代持。
 func requirePortalAdmin(c *gin.Context) (*Claims, bool) {
-	claims, ok := requireOperator(c)
-	if !ok {
-		return nil, false
-	}
-	if !isPlatformAdmin(claims) {
-		c.JSON(http.StatusForbidden, gin.H{"error": "这一步要在账号服务里建 / 改登录账号，只有平台管理员可以操作"})
-		return nil, false
-	}
-	return claims, true
+	return requirePlatformAdmin(c, "这一步要在账号服务里建 / 改登录账号，只有平台管理员可以操作")
 }
 
 // authFailed 把 auth 的非预期响应折成给操作员看的错误。已写响应。

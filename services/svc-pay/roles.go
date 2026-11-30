@@ -90,6 +90,20 @@ func requireRole(c *gin.Context, role string) (*Claims, bool) {
 	return claims, true
 }
 
+// requirePlatformAdmin 只有平台管理员（role=admin）可以操作；deniedMsg 是给其他人看的原因。失败已写响应。
+// 动钱、改账号这类操作用它，而不是 operator 角色。
+func requirePlatformAdmin(c *gin.Context, deniedMsg string) (*Claims, bool) {
+	claims, ok := requireOperator(c)
+	if !ok {
+		return nil, false
+	}
+	if !isPlatformAdmin(claims) {
+		c.JSON(http.StatusForbidden, gin.H{"error": deniedMsg})
+		return nil, false
+	}
+	return claims, true
+}
+
 func grantsHasRole(ctx context.Context, bearer string, userID int, role string) (bool, error) {
 	key := fmt.Sprintf("%d:%s", userID, role)
 	roleMu.Lock()

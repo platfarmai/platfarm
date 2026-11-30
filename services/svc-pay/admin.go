@@ -109,8 +109,39 @@ func handleCreateISV(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "rebateRateBps 须在 0..1000"})
 		return
 	}
+	ctx := c.Request.Context()
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "创建失败"})
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// 已存在的服务商：锁住它的行，先确认归属，再检查返佣费率不高于它名下任何一条真实渠道通道的手续费率
+	// （rebate_rules.go）。这把排他锁与设置通道时的共享锁互斥，检查与写入之间不会插进一条更低的通道。
+	var curTenant int
+	switch err := tx.QueryRow(ctx, `SELECT tenant_id FROM pay_isv WHERE isv_no=$1 FOR UPDATE`, in.IsvNo).Scan(&curTenant); {
+	case err == nil:
+		if !inTenant(claims, curTenant) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "服务商不属于当前租户"})
+			return
+		}
+		if in.RebateRateBps > 0 {
+			conflict, cerr := isvPassageConflict(ctx, tx, in.IsvNo, in.RebateRateBps)
+			if cerr != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "查询失败"})
+				return
+			}
+			if conflict != nil {
+				c.JSON(http.StatusConflict, gin.H{"error": rebateTooHighMsg(claims, in.RebateRateBps, conflict), "code": "rebate_exceeds_fee"})
+				return
+			}
+		}
+	case !notFound(err):
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "创建失败"})
+		return
+	}
 	// 已存在的服务商只能由其所属租户（或平台管理员）修改；归属租户不随更新改变。
-	tag, err := db.Exec(c.Request.Context(), `INSERT INTO pay_isv (isv_no, isv_name, fund_mode, rebate_rate_bps, tenant_id)
+	tag, err := tx.Exec(ctx, `INSERT INTO pay_isv (isv_no, isv_name, fund_mode, rebate_rate_bps, tenant_id)
 		VALUES ($1,$2,$3,$4,$5)
 		ON CONFLICT (isv_no) DO UPDATE SET isv_name=$2, fund_mode=$3, rebate_rate_bps=$4, updated_at=now()
 		WHERE pay_isv.tenant_id=$6 OR $7::bool`,
@@ -121,6 +152,10 @@ func handleCreateISV(c *gin.Context) {
 	}
 	if tag.RowsAffected() == 0 {
 		c.JSON(http.StatusForbidden, gin.H{"error": "服务商不属于当前租户"})
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "创建失败"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"isvNo": in.IsvNo, "fundMode": in.FundMode})
@@ -250,6 +285,7 @@ func handleListMerchants(c *gin.Context) {
 	for rows.Next() {
 		m := &merchantItem{SubAccounts: []subAccount{}}
 		if rows.Scan(m.scanDest()...) == nil {
+			m.Rebate = m.RebateRateBps
 			items = append(items, m)
 			byNo[m.MchNo] = m
 			nos = append(nos, m.MchNo)
@@ -321,6 +357,8 @@ type subAccount struct {
 // merchantItem 商户列表行：台账字段 + 各渠道的子商户号 + 商户登录开通情况。子商户号不是密钥，可以回显。
 type merchantItem struct {
 	Merchant
+	// Rebate 商户单独的返佣费率（万分位），null = 跟随服务商。服务商的收入，只在管理端出现。
+	Rebate      *int         `json:"rebateRateBps"`
 	SubAccounts []subAccount `json:"subAccounts"`
 	Portal      *portalView  `json:"portal,omitempty"` // nil = 还没开通商户登录
 }
@@ -496,11 +534,40 @@ func handlePutPassage(c *gin.Context) {
 	if denyOtherTenant(c, claims, app.TenantID, "应用") {
 		return
 	}
-	_, err = db.Exec(c.Request.Context(), `INSERT INTO pay_passage (app_id, mch_no, if_code, way_code, rate_bps, tenant_id)
+	// 手续费率不能低于服务商的返佣费率（rebate_rules.go）。服务商行拿共享锁：与改返佣费率（排他锁）互斥，
+	// 检查与写入之间返佣费率不会被改高。启用已停用的通道也走这里，同样重新检查。
+	ctx := c.Request.Context()
+	mch, err := loadMerchant(ctx, app.MchNo)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "查询失败"})
+		return
+	}
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存失败"})
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if mch.IsvNo != "" && !channel.Simulated(in.IfCode) {
+		var isvBps int
+		if err := tx.QueryRow(ctx, `SELECT rebate_rate_bps FROM pay_isv WHERE isv_no=$1 FOR SHARE`, mch.IsvNo).
+			Scan(&isvBps); err != nil && !notFound(err) {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "查询失败"})
+			return
+		}
+		if msg := passageRateConflict(mch, isvBps, in.IfCode, in.RateBps); msg != "" {
+			c.JSON(http.StatusConflict, gin.H{"error": msg, "code": "fee_below_rebate"})
+			return
+		}
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO pay_passage (app_id, mch_no, if_code, way_code, rate_bps, tenant_id)
 		VALUES ($1,$2,$3,$4,$5,$6)
 		ON CONFLICT (app_id, way_code) DO UPDATE SET if_code=$3, rate_bps=$5, state='active', updated_at=now()`,
-		in.AppID, app.MchNo, in.IfCode, in.WayCode, in.RateBps, app.TenantID)
-	if err != nil {
+		in.AppID, app.MchNo, in.IfCode, in.WayCode, in.RateBps, app.TenantID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存失败"})
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存失败"})
 		return
 	}
@@ -528,19 +595,23 @@ func handleListOrders(c *gin.Context) {
 		if serr != nil {
 			continue
 		}
-		it := adminOrder{Order: o}
+		it := adminOrder{Order: o, RebateRate: o.RebateRateBps, RebateAmt: o.RebateAmount}
 		// 分润是服务商与代理商之间的账：只给服务商所在租户看（代理商的租户就是服务商的租户）。
 		if len(o.AgentShares) > 0 && inTenant(claims, o.AgentShares[0].TenantID) {
 			it.AgentNo, it.AgentAmount, it.AgentShares = o.AgentNo, o.AgentAmount, o.AgentShares
 		}
 		items = append(items, it)
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items})
+	// canRefund：控制台据此决定要不要显示「退款」按钮（协助退款只有平台管理员能用）。
+	c.JSON(http.StatusOK, gin.H{"items": items, "canRefund": isPlatformAdmin(claims)})
 }
 
-// adminOrder 管理端的订单视图：比开放 API 返回的 Order 多带代理商分润快照。
+// adminOrder 管理端的订单视图：比开放 API 返回的 Order 多带服务商返佣与代理商分润快照
+// （都是服务商的收入或账，商户看不到）。
 type adminOrder struct {
 	Order
+	RebateRate  int          `json:"rebateRateBps"`
+	RebateAmt   int64        `json:"rebateAmount"`
 	AgentNo     string       `json:"agentNo,omitempty"`
 	AgentAmount int64        `json:"agentAmount,omitempty"`
 	AgentShares []AgentShare `json:"agentShares,omitempty"`

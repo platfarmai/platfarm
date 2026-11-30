@@ -277,6 +277,118 @@ func TestApplyment_SubmitEncryptsSensitiveFieldsAndSetsSerial(t *testing.T) {
 	}
 }
 
+// submitCaptureResult 与 submitCapture 一样接住申请单，另外返回提交结果（看 Unexpressed 用）。
+func submitCaptureResult(t *testing.T, a channel.Applyment, media map[string]string) (map[string]any, channel.ApplymentResult) {
+	t.Helper()
+	merchantPriv, wxPub, _ := testKeys(t)
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &got)
+		_, _ = w.Write([]byte(`{"applyment_id":1}`))
+	}))
+	defer srv.Close()
+	t.Setenv("WXPAY_API_BASE", srv.URL)
+	res, err := (&partner{}).SubmitApplyment(context.Background(), channel.ApplymentIn{
+		BusinessCode: "BC-1", Payload: a, Media: media,
+		Provider: map[string]string{"sp_mchid": "1900000109", "mch_serial_no": "ABC", "private_key": merchantPriv,
+			"wx_platform_cert": wxPub, "wx_platform_cert_serial": "544AB49A"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got, res
+}
+
+// 优惠费率活动：活动费率真的发给微信（借记卡 / 信用卡各一个），补充材料一并带上，rates 不再算“表达不了”。
+func TestApplyment_ActivityRatesAreSentToWeChat(t *testing.T) {
+	a := sampleApplyment()
+	a.Activity.ID, a.Activity.DebitBps, a.Activity.CreditBps = "20191030111cff5b5e", 30, 38
+	media := map[string]string{}
+	for k, v := range sampleMedia {
+		media[k] = v
+	}
+	media["activity_add"], media["activity_add_2"] = "MA1", "MA2"
+
+	body, res := submitCaptureResult(t, a, media)
+	s := body["settlement_info"].(map[string]any)
+	if s["settlement_id"] != "719" || s["activities_id"] != "20191030111cff5b5e" ||
+		s["debit_activities_rate"] != "0.3" || s["credit_activities_rate"] != "0.38" {
+		t.Fatalf("settlement_info = %v", s)
+	}
+	if adds, _ := json.Marshal(s["activities_additions"]); string(adds) != `["MA1","MA2"]` {
+		t.Errorf("activities_additions = %s", adds)
+	}
+	if _, has := s["activities_rate"]; has {
+		t.Error("2023-09-18 起不再发单个 activities_rate")
+	}
+	if len(res.Unexpressed) != 0 {
+		t.Errorf("参加活动后费率是真的发了，unexpressed = %v", res.Unexpressed)
+	}
+}
+
+// 不参加活动：不带任何 activities_*，本地 rates 仍然报为“没发给微信”。
+func TestApplyment_WithoutActivitySendsNoActivityFields(t *testing.T) {
+	body, res := submitCaptureResult(t, sampleApplyment(), sampleMedia)
+	s := body["settlement_info"].(map[string]any)
+	for _, k := range []string{"activities_id", "activities_rate", "debit_activities_rate", "credit_activities_rate", "activities_additions"} {
+		if _, has := s[k]; has {
+			t.Errorf("settlement_info 不该带 %s: %v", k, s)
+		}
+	}
+	if len(res.Unexpressed) != 1 || res.Unexpressed[0] != "rates" {
+		t.Errorf("unexpressed = %v", res.Unexpressed)
+	}
+}
+
+func TestApplymentProblems_ActivityRules(t *testing.T) {
+	with := func(id string, debit, credit int) []string {
+		a := sampleApplyment()
+		a.Activity.ID, a.Activity.DebitBps, a.Activity.CreditBps = id, debit, credit
+		return (&partner{}).ApplymentProblems(a)
+	}
+	if p := with("20191030111cff5b5e", 20, 60); len(p) != 0 {
+		t.Errorf("区间两端都应通过: %v", p)
+	}
+	if p := with("NEWACT01", 10, 10); len(p) != 0 {
+		t.Errorf("不认识的活动不做区间校验，交给微信: %v", p)
+	}
+	for name, c := range map[string]struct {
+		id            string
+		debit, credit int
+		want          string
+	}{
+		"借记卡低于下限":   {"20191030111cff5b5e", 19, 30, "借记卡费率 0.19%"},
+		"信用卡高于上限":   {"20191030111cff5b5e", 30, 61, "信用卡费率 0.61%"},
+		"缺信用卡费率":    {"20191030111cff5b5e", 30, 0, "都必填"},
+		"缺借记卡费率":    {"20191030111cff5b5e", 0, 30, "都必填"},
+		"活动 ID 含非法字符": {"bad id!", 30, 30, "activity.id"},
+		"没选活动却填了费率": {"", 30, 30, "不会发给微信"},
+	} {
+		if p := strings.Join(with(c.id, c.debit, c.credit), "\n"); !strings.Contains(p, c.want) {
+			t.Errorf("%s: want %q in:\n%s", name, c.want, p)
+		}
+	}
+	// 资料有问题时，提交渠道前就会被拦下，不会把半截活动信息发给微信。
+	a := sampleApplyment()
+	a.Activity.ID, a.Activity.DebitBps = "20191030111cff5b5e", 30
+	if _, err := (&partner{}).SubmitApplyment(context.Background(), channel.ApplymentIn{BusinessCode: "BC-1", Payload: a}); err == nil ||
+		!strings.Contains(err.Error(), "资料不满足微信进件要求") {
+		t.Fatalf("expected preflight error, got %v", err)
+	}
+}
+
+func TestActivityRate(t *testing.T) {
+	for bps, want := range map[int]string{5: "0.05", 10: "0.1", 20: "0.2", 30: "0.3", 38: "0.38", 60: "0.6", 100: "1", 1000: "10", 125: "1.25"} {
+		if got := activityRate(bps); got != want {
+			t.Errorf("activityRate(%d) = %q, want %q", bps, got, want)
+		}
+	}
+	if bpsText(38) != "0.38%" || bpsText(100) != "1.00%" {
+		t.Errorf("bpsText: %s %s", bpsText(38), bpsText(100))
+	}
+}
+
 func TestApplyment_SubmitRequiresEncryptKey(t *testing.T) {
 	merchantPriv, _, _ := testKeys(t)
 	_, err := (&partner{}).SubmitApplyment(context.Background(), channel.ApplymentIn{

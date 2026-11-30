@@ -186,7 +186,13 @@ func handleCreateOrder(c *gin.Context) {
 	simulated := channel.Simulated(passage.IfCode)
 	rebateBps := 0
 	if !simulated {
-		rebateBps = isvRebateRate(ctx, mch.IsvNo)
+		baseBps := merchantRebateRate(ctx, mch) // 商户单独设了就用它，否则跟随服务商
+		// 渠道返佣出自它收的手续费，不会比这条通道的手续费率还高（rebate_rules.go）：配置时有检查，
+		// 这里再封一次，历史数据或绕过检查的修改也不会记出多余的返佣，代理商分润也从封顶后的返佣里分。
+		if rebateBps = capRebateBps(baseBps, passage.RateBps); rebateBps != baseBps {
+			log.Printf(`{"event":"rebate_capped","mchNo":%q,"isvNo":%q,"appId":%q,"wayCode":%q,"rebateBps":%d,"feeRateBps":%d}`,
+				mch.MchNo, mch.IsvNo, app.AppID, in.WayCode, baseBps, passage.RateBps)
+		}
 	}
 	order := Order{
 		PayOrderID: newOrderID("P"), MchNo: mch.MchNo, IsvNo: mch.IsvNo, AppID: app.AppID,
@@ -563,26 +569,57 @@ func handleCreateRefund(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "订单不属于该应用"})
 		return
 	}
-	ch, err := channel.Get(order.IfCode)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	provider, sub, err := resolveParams(ctx, mch, order.IfCode)
-	if err != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "渠道参数未配置"})
-		return
-	}
 	refund := Refund{
 		RefundOrderID: newOrderID("R"), PayOrderID: order.PayOrderID, MchNo: mch.MchNo,
 		IsvNo: mch.IsvNo, AppID: app.AppID, MchRefundNo: in.MchRefundNo, IfCode: order.IfCode,
 		WayCode: order.WayCode, RefundAmount: in.RefundAmount, Reason: in.Reason,
-		NotifyURL: in.NotifyURL, TenantID: mch.TenantID,
+		NotifyURL: in.NotifyURL, TenantID: mch.TenantID, Source: refundSourceAPI,
+	}
+	saved, pending, err := submitRefund(ctx, mch, order, refund)
+	if err != nil {
+		writeRefundErr(c, err)
+		return
+	}
+	if pending {
+		c.JSON(http.StatusOK, gin.H{"refund": saved, "pending": true})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"refund": saved})
+}
+
+// refundErr 提交退款过程中带 HTTP 状态的业务错误。开放 API 退款与平台协助退款共用 submitRefund，
+// 各自把它写成响应。
+type refundErr struct {
+	status int
+	msg    string
+}
+
+func (e *refundErr) Error() string { return e.msg }
+
+func writeRefundErr(c *gin.Context, err error) {
+	var re *refundErr
+	if errors.As(err, &re) {
+		c.JSON(re.status, gin.H{"error": re.msg})
+		return
+	}
+	c.JSON(http.StatusInternalServerError, gin.H{"error": "退款失败"})
+}
+
+// submitRefund 退款的共用核心：占额度落退款单 → 调渠道 → 按渠道结果推进。开放 API 退款与平台协助退款都走它，
+// 额度、幂等、手续费／返佣／代理商冲回、渠道调用与恢复 worker 因此只有一份实现（specs/031）。
+// refund 由调用方填好（含 Source、CreatedBy、NotifyURL）；pending=true 表示渠道结果未知，由 refundWorker 继续推进。
+func submitRefund(ctx context.Context, mch Merchant, order Order, refund Refund) (Refund, bool, error) {
+	ch, err := channel.Get(order.IfCode)
+	if err != nil {
+		return Refund{}, false, &refundErr{http.StatusBadRequest, err.Error()}
+	}
+	provider, sub, err := resolveParams(ctx, mch, order.IfCode)
+	if err != nil {
+		return Refund{}, false, &refundErr{http.StatusConflict, "渠道参数未配置"}
 	}
 	saved, err := createRefund(ctx, refund)
 	if err != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
-		return
+		return Refund{}, false, &refundErr{http.StatusConflict, err.Error()}
 	}
 	res, err := ch.Refund(ctx, channel.RefundIn{
 		RefundOrderID: saved.RefundOrderID, PayOrderID: order.PayOrderID,
@@ -592,19 +629,13 @@ func handleCreateRefund(c *gin.Context) {
 	if err != nil {
 		// 适配器在发出请求前就拒绝了（参数或能力问题）：渠道侧没有这笔退款，确定失败并退回额度。
 		_, _ = finishRefund(ctx, saved.RefundOrderID, refundCreated, refundFailed, "", "SYS", trunc(err.Error(), 500))
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-		return
+		return Refund{}, false, &refundErr{http.StatusBadGateway, err.Error()}
 	}
 	saved, err = applyRefundResult(ctx, saved, res)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "更新退款单失败"})
-		return
+		return Refund{}, false, &refundErr{http.StatusInternalServerError, "更新退款单失败"}
 	}
-	if foldRefundState(res) == "" {
-		c.JSON(http.StatusOK, gin.H{"refund": saved, "pending": true})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"refund": saved})
+	return saved, foldRefundState(res) == "", nil
 }
 
 // foldOrderState 渠道四态 → 支付单状态。UNKNOWN 返回空，调用方不得推进。

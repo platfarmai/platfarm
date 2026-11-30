@@ -155,6 +155,7 @@ type stubChannel struct {
 	notify       *channel.Notify // ParseNotify 的返回；nil 表示验签失败
 	lastProvider map[string]string
 	refundRes    *channel.Result // Refund 的返回；nil 表示成功
+	refundErr    error           // Refund 返回错误：适配器在发出请求前就拒绝了
 	refundCalls  []string
 	// 恢复
 	shareNos      []string
@@ -319,6 +320,9 @@ func (s *stubChannel) Refund(_ context.Context, in channel.RefundIn) (channel.Re
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refundCalls = append(s.refundCalls, in.RefundOrderID)
+	if s.refundErr != nil {
+		return channel.Result{}, s.refundErr
+	}
 	if s.refundRes != nil {
 		return *s.refundRes, nil
 	}
@@ -340,6 +344,7 @@ func (s *stubChannel) resetLifecycle() {
 	defer s.mu.Unlock()
 	s.queryResult, s.payResult = channel.Result{}, channel.Result{}
 	s.closeErr, s.closeCalls, s.notify, s.lastProvider, s.refundRes, s.refundCalls = nil, 0, nil, nil, nil, nil
+	s.refundErr = nil
 	s.shareNos, s.queryRefund, s.refundQueries = nil, channel.Result{}, nil
 }
 func (s *stubChannel) UploadMedia(_ context.Context, filename string, data []byte, _ map[string]string) (string, error) {
