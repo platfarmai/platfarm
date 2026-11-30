@@ -49,7 +49,7 @@ const shares = (o) => (o.agentShares || []).map((s) => `${s.level} 级 ${s.agent
 
 // ── 协助退款（平台管理员代商户退款）──
 const refunding = ref(""); // 展开了退款面板的支付单号
-const refundInfo = ref(null); // GET /admin/orders/:id/refunds：{ items, refundable, notifyUrlSet, merchantState, appState, settleState }
+const refundInfo = ref(null); // GET /admin/orders/:id/refunds：{ items, refundable, notifyUrlSet, notifyEnabled, merchantState, appState, settleState }
 const refundForm = ref({ requestId: "", amountYuan: "", reason: "", confirmYuan: "" });
 const refundBusy = ref(false);
 const refundMsg = ref("");
@@ -144,7 +144,8 @@ async function submitRefund(o) {
       : state === "success"
         ? `已退款 ¥${money}。`
         : `退款已提交 ¥${money}，渠道处理中，下面的记录会自动更新。`;
-    if (r.merchantNotify === "none") refundMsg.value += " 注意：这笔订单没有通知地址，商户的系统收不到退款通知，请线下告知商户。";
+    if (r.merchantNotify === "off") refundMsg.value += " 注意：协助退款目前不会通知商户，商户的订单系统不会知道钱已经退了，请线下告知商户。";
+    else if (r.merchantNotify === "none") refundMsg.value += " 注意：这笔订单没有通知地址，商户的系统收不到退款通知，请线下告知商户。";
     refundForm.value = { requestId: newRequestId(), amountYuan: "", reason: "", confirmYuan: "" };
     await loadRefundInfo(o);
     refundForm.value.amountYuan = yuan(refundInfo.value.refundable);
@@ -233,7 +234,10 @@ onUnmounted(stopPoll);
                       商户或应用已被停用，商户自己的系统退不了款；平台仍可以代退，不受停用影响。
                     </p>
                     <pf-alert v-if="refundInfo.settleState === 'pending'" tone="warn">订单正在确认结算，结算完成后才能退款，请稍后再来。</pf-alert>
-                    <pf-alert v-if="canRefund && refundInfo.refundable > 0 && !refundInfo.notifyUrlSet" tone="warn">
+                    <pf-alert v-if="canRefund && refundInfo.refundable > 0 && refundInfo.notifyEnabled === false" tone="warn">
+                      协助退款目前<b>不会通知商户</b>：退款成功后商户的订单系统不会知道钱已经退了，会一直显示「已支付」。退完请线下告知商户。
+                    </pf-alert>
+                    <pf-alert v-else-if="canRefund && refundInfo.refundable > 0 && !refundInfo.notifyUrlSet" tone="warn">
                       这笔订单没有通知地址：退款成功后商户的系统<b>收不到退款通知</b>，它的订单系统会一直显示「已支付」。退完请线下告知商户。
                     </pf-alert>
 

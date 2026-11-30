@@ -413,7 +413,9 @@ const list = await payCall("GET", "/api/pay/v1/bills/transactions?startDate=2026
 
 退款通知的 `orderType` 是 `refund`，`orderId` 是平台退款单号，`mchOrderNo` 是你的 `mchRefundNo`，另带 `payOrderId`。
 
-**平台协助退款也会通知你。** 商户没有开发能力、被停用或遗失密钥时，平台管理员可以代商户退款。这类退款到终态时，同样会向**原订单的 `notifyUrl`** 推送一条退款通知，其中 `mchOrderNo` 以 `ADM` 开头——这是平台生成的退款单号，**你的系统没有发起过它**。请按通知里的 `payOrderId` 找到原订单并标记退款，不要因为查不到这个退款单号就丢弃通知。也可以用 `GET /api/pay/v1/refunds/{mchRefundNo}` 按这个单号查到它，返回的 `source` 为 `admin` 表示平台代退（商户自己调接口发起的是 `api`）。
+**平台协助退款目前不会通知你。** 商户没有开发能力、被停用或遗失密钥时，平台管理员可以代商户退款。这类退款到终态时**不会**向你推送退款通知（平台暂时关闭了这项）：请用订单查询里的 `refundState`／`refundAmount`，或交易流水明细来核对。协助退款的退款单号 `mchRefundNo` 以 `ADM` 开头——这是平台生成的，**你的系统没有发起过它**；可以用 `GET /api/pay/v1/refunds/{mchRefundNo}` 按这个单号查到它，返回的 `source` 为 `admin` 表示平台代退（商户自己调接口发起的是 `api`）。
+
+平台以后如果重新打开这项通知，会向**原订单的 `notifyUrl`** 推送一条 `orderType` 为 `refund` 的通知（`payOrderId` 指向原订单）。请让你的付款回调入口认得这类通知：按 `payOrderId` 找到原订单并标记退款，至少也要回 `SUCCESS`，不要因为查不到这个退款单号或 `orderType` 不是 `pay` 就拒收，否则平台会重试 7 次后记为失败。
 
 **验签**（必须做，`notifyUrl` 是公网地址，任何人都能往上发请求）：
 

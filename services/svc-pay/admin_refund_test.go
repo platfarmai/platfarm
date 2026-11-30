@@ -82,6 +82,7 @@ func stubRefundCalls() []string {
 // 控制台能看到操作人，开放 API 看不到。
 func TestAssistedRefund_matchesOpenAPIRefund(t *testing.T) {
 	requireDB(t)
+	t.Setenv("PAY_ASSISTED_REFUND_NOTIFY", "on") // 默认不通知；这个用例要核对打开后的通知
 	ctx := context.Background()
 	stub.resetLifecycle()
 	defer stub.resetLifecycle()
@@ -448,9 +449,37 @@ func TestAssistedRefund_sandboxOrderWritesNoLedger(t *testing.T) {
 	}
 }
 
+// 默认不通知商户（「协助退款暂时不需要通知」）：订单带 notifyUrl 也一样，退款照退、台账照记，
+// 但不入下游通知队列，响应与列表都明说。开放 API 自己发起的退款不受影响（matchesOpenAPIRefund 已覆盖）。
+func TestAssistedRefund_doesNotNotifyMerchantByDefault(t *testing.T) {
+	requireDB(t)
+	stub.resetLifecycle()
+	defer stub.resetLifecycle()
+	app, _ := seedStubMerchant(t, "ISV-AR12", "M-AR12", "A-AR12")
+	arOrder(t, "M-AR12", "ISV-AR12", app.AppID, "P-AR12", 1000) // 带 notifyUrl 的订单
+
+	if view := arList(t, "admin", "P-AR12"); view.Body["notifyUrlSet"] != true || view.Body["notifyEnabled"] != false {
+		t.Fatalf("list: %v", view.Body)
+	}
+	got := arRefund(t, "admin", "P-AR12", "77777777-0000-0000-0000-000000000001", 1000, "默认不通知")
+	mustCode(t, got, 200)
+	if got.Body["merchantNotify"] != "off" || field(t, got, "refund", "state") != refundSuccess {
+		t.Fatalf("response: %v", got.Body)
+	}
+	refundID := field(t, got, "refund", "refundOrderId").(string)
+	var n int
+	if err := db.QueryRow(context.Background(), `SELECT count(*) FROM pay_notify WHERE order_id=$1 AND order_type='refund'`, refundID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("notify rows = %d %v", n, err)
+	}
+	if ledger := arLedger(t, refundID); len(ledger) == 0 {
+		t.Fatalf("台账应当照记: %v", ledger)
+	}
+}
+
 // 原订单没有 notifyUrl：退款照退，响应里明说商户不会收到通知，也不入通知队列。
 func TestAssistedRefund_noNotifyURLMeansNoMerchantNotification(t *testing.T) {
 	requireDB(t)
+	t.Setenv("PAY_ASSISTED_REFUND_NOTIFY", "on") // 通知打开的前提下，订单没有地址才是「none」；关闭时是「off」
 	stub.resetLifecycle()
 	defer stub.resetLifecycle()
 	app, _ := seedStubMerchant(t, "ISV-AR11", "M-AR11", "A-AR11")

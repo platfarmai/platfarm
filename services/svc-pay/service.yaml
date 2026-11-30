@@ -71,6 +71,7 @@ runtime:
     - PAY_ENV
     - PAY_SANDBOX # 设为 on 注册 sandbox 沙箱渠道（联调专用，默认不启用）
     - PAY_PUBLIC_BASE
+    - PAY_ASSISTED_REFUND_NOTIFY # 设为 on：平台协助退款到终态时通知商户（发到原订单的 notifyUrl）；默认不通知
     - WXPAY_API_BASE
     - ALIPAY_GATEWAY # 默认 https://openapi.alipay.com/gateway.do（直付通）
     - PF_REDIS_URL
