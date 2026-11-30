@@ -140,6 +140,7 @@ type stubChannel struct {
 	uploads     []string
 	submitErr   error
 	view        channel.ApplymentView
+	queryErr    error // QueryApplyment 返回的错误：模拟轮询渠道失败
 	payResult   channel.Result
 	queryResult channel.Result
 	// M3
@@ -376,6 +377,9 @@ func (s *stubChannel) SubmitApplyment(_ context.Context, in channel.ApplymentIn)
 func (s *stubChannel) QueryApplyment(_ context.Context, _ string, _ map[string]string) (channel.ApplymentView, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.queryErr != nil {
+		return channel.ApplymentView{}, s.queryErr
+	}
 	return s.view, nil
 }
 

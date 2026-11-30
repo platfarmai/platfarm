@@ -1400,7 +1400,7 @@ onUnmounted(revokeAllUploads);
           <pf-button size="sm" variant="ghost" @click="act('cancel')">取消申请</pf-button>
         </template>
         <template v-if="reviewable">
-          <pf-button size="sm" variant="primary" @click="act('approve')">通过并提交渠道</pf-button>
+          <pf-button size="sm" variant="primary" @click="act('approve', { updatedAt: current.applyment.updatedAt })">通过并提交渠道</pf-button>
           <pf-button size="sm" variant="danger" @click="reject">驳回</pf-button>
         </template>
         <template v-if="current.applyment.state === 'approved'">

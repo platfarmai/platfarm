@@ -482,7 +482,7 @@ func TestPortalApplyment_lifecycle(t *testing.T) {
 	// 商户自己不能审核；平台审核员（不是录入人）通过，系统随即提交渠道。
 	mustCode(t, call(t, r, "pa5", http.MethodPost, "/api/pay/admin/applyments/"+id+"/approve", nil), 403)
 	stub.setView(channel.ApplymentView{})
-	res = call(t, r, "reviewer", http.MethodPost, "/api/pay/admin/applyments/"+id+"/approve", nil)
+	res = call(t, r, "reviewer", http.MethodPost, "/api/pay/admin/applyments/"+id+"/approve", paToken(t, r, "op", id))
 	mustCode(t, res, 200)
 	if res.Body["applyment"].(map[string]any)["state"] != channel.ApplymentSubmitted {
 		t.Fatalf("approve: %v", res.Body)
@@ -546,7 +546,7 @@ func TestPortalApplyment_rejectAndRawChannelErrorHidden(t *testing.T) {
 	stub.submitErr = fmt.Errorf("wxpay 401 SIGN_ERROR sp_mchid=1900000109")
 	stub.mu.Unlock()
 	t.Cleanup(func() { stub.mu.Lock(); stub.submitErr = nil; stub.mu.Unlock() })
-	res = call(t, r, "reviewer", http.MethodPost, "/api/pay/admin/applyments/"+id+"/approve", nil)
+	res = call(t, r, "reviewer", http.MethodPost, "/api/pay/admin/applyments/"+id+"/approve", paToken(t, r, "op", id))
 	mustCode(t, res, 200)
 	if res.Body["channelError"] == nil {
 		t.Fatalf("应当提交渠道失败: %v", res.Body)

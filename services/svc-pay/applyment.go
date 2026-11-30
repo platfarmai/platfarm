@@ -214,15 +214,34 @@ type mediaRow struct {
 	Content  []byte `json:"-"`
 }
 
-// storeMedia 按 images 拉取每张图并留存；不再引用的 kind 删除。同一 file_id 不重复拉取。
-func storeMedia(ctx context.Context, bearer, applymentID string, images map[string]string) error {
+// mediaPlan 一次保存图片要做的事：先在库外把文件取回来并加密（planMedia），再在调用方的事务里落库（applyMediaPlan）。
+// 拆成两步，是为了让「状态 CAS 与证照写入」落在同一个事务里：原先先写证照、后做状态 CAS，并发提交时会出现
+// 「返回 409，证照却已被替换」，审核中的申请单被偷偷换了证照。事务里也不能一边占着连接、一边去取文件
+// （连接池只有几条，几个请求会互相等死），所以取文件必须在开事务之前。
+type mediaPlan struct {
+	kinds  []string          // images 里的全部 kind；不在其中的留存图片要删掉
+	same   map[string]string // kind → file_id：规划时库里已是这张图，不用重新取；落库时再核对一次
+	upsert []mediaUpsert
+}
+
+type mediaUpsert struct {
+	kind, fileID string
+	file         fetchedFile
+	sealed       []byte
+}
+
+// errMediaChanged 规划之后、落库之前，库里的图片被别处改了：这次保存作废，让调用方刷新后重来。
+var errMediaChanged = errors.New("图片正被另一处修改")
+
+// planMedia 按 images 拉取每张新图并加密；不写库。同一 file_id 不重复拉取。
+func planMedia(ctx context.Context, bearer, applymentID string, images map[string]string) (mediaPlan, error) {
 	if len(images) > 12 {
-		return fmt.Errorf("images 最多 12 张")
+		return mediaPlan{}, fmt.Errorf("images 最多 12 张")
 	}
 	existing := map[string]string{} // kind → file_id
 	rows, err := db.Query(ctx, `SELECT kind, file_id FROM pay_applyment_media WHERE applyment_id=$1`, applymentID)
 	if err != nil {
-		return err
+		return mediaPlan{}, err
 	}
 	for rows.Next() {
 		var k, f string
@@ -231,39 +250,98 @@ func storeMedia(ctx context.Context, bearer, applymentID string, images map[stri
 		}
 	}
 	rows.Close()
-	for kind := range existing {
-		if _, still := images[kind]; !still {
-			if _, err := db.Exec(ctx, `DELETE FROM pay_applyment_media WHERE applyment_id=$1 AND kind=$2`, applymentID, kind); err != nil {
-				return err
-			}
-		}
-	}
+	p := mediaPlan{same: map[string]string{}}
 	for kind, fileID := range images {
 		if !channel.IsFileID(fileID) {
-			return fmt.Errorf("images.%s 必须是上传返回的文件编号", kind)
+			return mediaPlan{}, fmt.Errorf("images.%s 必须是上传返回的文件编号", kind)
 		}
+		p.kinds = append(p.kinds, kind)
 		if existing[kind] == fileID {
+			p.same[kind] = fileID
 			continue
 		}
 		f, err := fetchFile(ctx, bearer, fileID)
 		if err != nil {
-			return fmt.Errorf("images.%s: %w", kind, err)
+			return mediaPlan{}, fmt.Errorf("images.%s: %w", kind, err)
 		}
 		// 身份证、营业执照等证件照片与证件号同等敏感：落库加密。
 		sealed, err := sealBytes(f.Content)
 		if err != nil {
+			return mediaPlan{}, err
+		}
+		p.upsert = append(p.upsert, mediaUpsert{kind: kind, fileID: fileID, file: f, sealed: sealed})
+	}
+	return p, nil
+}
+
+// applyMediaPlan 在 tx 里按规划写库：先核对「不用重新取」的图片没被别处换过，再删掉不再引用的，最后写入新图。
+func applyMediaPlan(ctx context.Context, tx pgx.Tx, applymentID string, p mediaPlan) error {
+	for kind, fileID := range p.same {
+		var cur string
+		err := tx.QueryRow(ctx, `SELECT file_id FROM pay_applyment_media WHERE applyment_id=$1 AND kind=$2`, applymentID, kind).Scan(&cur)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && cur != fileID) {
+			return errMediaChanged
+		}
+		if err != nil {
 			return err
 		}
-		if _, err := db.Exec(ctx, `INSERT INTO pay_applyment_media
+	}
+	kinds := p.kinds
+	if kinds == nil {
+		kinds = []string{}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM pay_applyment_media WHERE applyment_id=$1 AND NOT (kind = ANY($2))`, applymentID, kinds); err != nil {
+		return err
+	}
+	for _, u := range p.upsert {
+		if _, err := tx.Exec(ctx, `INSERT INTO pay_applyment_media
 			(applyment_id, kind, file_id, filename, mime, size, sha256, content, content_sealed)
 			VALUES ($1,$2,$3,$4,$5,$6,'',$7,true)
 			ON CONFLICT (applyment_id, kind) DO UPDATE SET file_id=$3, filename=$4, mime=$5, size=$6,
 				content=$7, content_sealed=true, media_id='', uploaded_at=NULL`,
-			applymentID, kind, fileID, f.Filename, f.Mime, f.Size, sealed); err != nil {
+			applymentID, u.kind, u.fileID, u.file.Filename, u.file.Mime, u.file.Size, u.sealed); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// storeMedia 新建申请单时用：规划后在自己的事务里落库（新单还没有别人能推动它的状态，不需要和状态 CAS 绑在一起）。
+func storeMedia(ctx context.Context, bearer, applymentID string, images map[string]string) error {
+	plan, err := planMedia(ctx, bearer, applymentID, images)
+	if err != nil {
+		return err
+	}
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if err := applyMediaPlan(ctx, tx, applymentID, plan); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// saveApplymentEdit 改资料的写入：updateSQL（带状态条件的 UPDATE，$1 是申请单号）与证照写入在同一个事务里，
+// 状态已被别处推走（没匹配到行）就整体回滚、什么都不写，返回 moved=false。
+func saveApplymentEdit(ctx context.Context, applymentID string, plan mediaPlan, updateSQL string, args ...any) (bool, error) {
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	tag, err := tx.Exec(ctx, updateSQL, args...)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	if err := applyMediaPlan(ctx, tx, applymentID, plan); err != nil {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
 }
 
 func listMedia(ctx context.Context, applymentID string, withContent bool) ([]mediaRow, error) {
@@ -310,8 +388,16 @@ func casApplyment(ctx context.Context, id string, from []string, to string) (boo
 }
 
 func reviewApplyment(ctx context.Context, id, to, reviewer, reason string) (bool, error) {
+	return reviewApplymentAt(ctx, id, to, reviewer, reason, nil)
+}
+
+// reviewApplymentAt 与 reviewApplyment 相同；seen 不为空时，还要求申请单自审核员打开以来没有再变过（updated_at 一致）。
+// 防止商户趁审核员看页面的时候「撤回 → 改资料 → 重新提交」：状态又回到 reviewing，只比状态发现不了，
+// 审核员点通过就批了没看过的内容。
+func reviewApplymentAt(ctx context.Context, id, to, reviewer, reason string, seen *time.Time) (bool, error) {
 	tag, err := db.Exec(ctx, `UPDATE pay_applyment SET state=$2, reviewer=$3, reject_reason=$4,
-		reviewed_at=now(), updated_at=now() WHERE applyment_id=$1 AND state='reviewing'`, id, to, reviewer, reason)
+		reviewed_at=now(), updated_at=now() WHERE applyment_id=$1 AND state='reviewing'
+		AND ($5::timestamptz IS NULL OR updated_at=$5::timestamptz)`, id, to, reviewer, reason, seen)
 	if err != nil {
 		return false, err
 	}
@@ -380,8 +466,12 @@ func submitToChannel(ctx context.Context, a ApplymentRow) (ApplymentRow, error) 
 	return findApplyment(ctx, a.ApplymentID)
 }
 
+// platformMsgPrefix 标记 channel_msg 里是平台自己产生的错误（提交或轮询渠道失败时适配器的原始报错，可能带服务商侧的细节）。
+// 运营台照常显示；商户视图一律不给（portalViewOf）。渠道审核给申请人的说明没有这个前缀。
+const platformMsgPrefix = "[平台] "
+
 func noteSubmitError(ctx context.Context, id, msg string) error {
-	_, err := db.Exec(ctx, `UPDATE pay_applyment SET channel_msg=$2, updated_at=now() WHERE applyment_id=$1`, id, trunc(msg, 500))
+	_, err := db.Exec(ctx, `UPDATE pay_applyment SET channel_msg=$2, updated_at=now() WHERE applyment_id=$1`, id, trunc(platformMsgPrefix+msg, 500))
 	return err
 }
 
@@ -399,7 +489,7 @@ func syncFromChannel(ctx context.Context, a ApplymentRow) (ApplymentRow, error) 
 	if err != nil {
 		_, _ = db.Exec(ctx, `UPDATE pay_applyment SET channel_msg=$2, poll_count=poll_count+1,
 			next_poll_at=now()+$3::interval, updated_at=now() WHERE applyment_id=$1`,
-			a.ApplymentID, trunc(err.Error(), 500), pollBackoff(a.PollCount+1).String())
+			a.ApplymentID, trunc(platformMsgPrefix+err.Error(), 500), pollBackoff(a.PollCount+1).String())
 		return a, err
 	}
 	return applyChannelView(ctx, a, view)
@@ -611,14 +701,24 @@ func handleUpdateApplyment(c *gin.Context) {
 	}
 	raw, _ := json.Marshal(sealed)
 	ctx := c.Request.Context()
-	if err := storeMedia(ctx, c.GetHeader("Authorization"), a.ApplymentID, in.Payload.Images); err != nil {
+	plan, err := planMedia(ctx, c.GetHeader("Authorization"), a.ApplymentID, in.Payload.Images)
+	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "拉取图片失败: " + err.Error()})
 		return
 	}
-	tag, err := db.Exec(ctx, `UPDATE pay_applyment SET payload=$3, state='draft', reject_reason='', channel_msg='',
+	// 状态 CAS 与证照写入同一个事务：状态被别处推走就整体作废，不会出现「409 但证照已被替换」。
+	moved, err := saveApplymentEdit(ctx, a.ApplymentID, plan, `UPDATE pay_applyment SET payload=$3, state='draft', reject_reason='', channel_msg='',
 		edited_by=$4, updated_at=now() WHERE applyment_id=$1 AND state=$2 AND (state <> 'approved' OR channel_applyment_id = '')`,
 		a.ApplymentID, a.State, raw, claims.Username)
-	if err != nil || tag.RowsAffected() == 0 {
+	if errors.Is(err, errMediaChanged) {
+		c.JSON(http.StatusConflict, gin.H{"error": "图片正被另一处修改，请刷新后再试"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存失败"})
+		return
+	}
+	if !moved {
 		c.JSON(http.StatusConflict, gin.H{"error": "状态已变化，请刷新"})
 		return
 	}
@@ -666,14 +766,38 @@ func handleApproveApplyment(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "不能审核自己录入或修改的进件资料"})
 		return
 	}
+	// 版本令牌：审核员打开详情时看到的 updatedAt。商户自助的申请单必须带（商户能在审核员看页面期间撤回、改资料、再提交）；
+	// 运营录入的可以不带，行为同原来。
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4<<10)
+	var in struct {
+		UpdatedAt string `json:"updatedAt"`
+	}
+	_ = c.ShouldBindJSON(&in) // 没有请求体也行
+	var seen *time.Time
+	if in.UpdatedAt != "" {
+		t, perr := time.Parse(time.RFC3339Nano, in.UpdatedAt)
+		if perr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "updatedAt 格式不对"})
+			return
+		}
+		seen = &t
+	}
+	if seen == nil && a.Source == applymentSourceMerchant {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "商户自助申请单需要带上你打开时看到的 updatedAt，请刷新页面后再通过"})
+		return
+	}
 	ctx := c.Request.Context()
-	moved, err := reviewApplyment(ctx, a.ApplymentID, channel.ApplymentApproved, claims.Username, "")
+	moved, err := reviewApplymentAt(ctx, a.ApplymentID, channel.ApplymentApproved, claims.Username, "", seen)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "更新失败"})
 		return
 	}
 	if !moved {
-		c.JSON(http.StatusConflict, gin.H{"error": "只有审核中的申请可通过（当前 " + a.State + "）"})
+		if a.State == channel.ApplymentReviewing {
+			c.JSON(http.StatusConflict, gin.H{"error": "这份资料在你打开之后被改过或状态变了，请刷新后重新核对再通过"})
+		} else {
+			c.JSON(http.StatusConflict, gin.H{"error": "只有审核中的申请可通过（当前 " + a.State + "）"})
+		}
 		return
 	}
 	logTransition(a.ApplymentID, channel.ApplymentReviewing, channel.ApplymentApproved, claims.Username)
@@ -865,6 +989,7 @@ func handleApplymentUploadURL(c *gin.Context) {
 
 // proxyApplymentUpload 控制台与商户中心共用：用调用者自己的 token 向 svc-file 申请上传链接（文件归属调用者）。
 func proxyApplymentUpload(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<10) // 只有文件名、类型、大小，不需要更大
 	var in struct {
 		Filename string `json:"filename"`
 		Mime     string `json:"mime"`

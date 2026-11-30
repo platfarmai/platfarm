@@ -11,6 +11,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -254,9 +255,9 @@ func portalViewOf(a ApplymentRow, mch Merchant) portalApplymentView {
 	if a.State == channel.ApplymentRejected {
 		v.RejectReason = a.RejectReason
 	}
-	// 平台自己提交渠道失败时 channel_msg 是适配器的原始错误（可能带服务商侧细节），不给商户看；
+	// 平台自己提交或轮询渠道失败时 channel_msg 是适配器的原始错误（可能带服务商侧细节，带 platformMsgPrefix 前缀），不给商户看；
 	// 渠道审核给的说明（审核中、待验证、待签约、驳回）是写给申请人的，要看。
-	if a.State != channel.ApplymentApproved {
+	if a.State != channel.ApplymentApproved && !strings.HasPrefix(a.ChannelMsg, platformMsgPrefix) {
 		v.ChannelMsg = a.ChannelMsg
 	}
 	if a.State == channel.ApplymentNeedSign || a.State == channel.ApplymentNeedVerify {
@@ -493,15 +494,27 @@ func handlePortalUpdateApplyment(c *gin.Context) {
 	}
 	raw, _ := json.Marshal(sealed)
 	ctx := c.Request.Context()
-	if err := storeMedia(ctx, c.GetHeader("Authorization"), a.ApplymentID, next.Images); err != nil {
+	plan, err := planMedia(ctx, c.GetHeader("Authorization"), a.ApplymentID, next.Images)
+	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "读取上传的图片失败: " + err.Error()})
 		return
 	}
 	actor := claimsOf(c).Username
-	tag, err := db.Exec(ctx, `UPDATE pay_applyment SET payload=$3, state='draft', reject_reason='', channel_msg='',
-		edited_by=$4, updated_at=now() WHERE applyment_id=$1 AND state=$2 AND source='merchant'`,
+	// 状态 CAS 与证照写入同一个事务：并发提交审核把状态推走了，这次保存整体作废，证照不会在审核期间被换掉。
+	// edited_by：运营已经动过资料（补活动等）的，商户再改也不覆盖，否则「改过资料的人不能自己审核」会被商户的一次编辑洗掉。
+	moved, err := saveApplymentEdit(ctx, a.ApplymentID, plan, `UPDATE pay_applyment SET payload=$3, state='draft', reject_reason='', channel_msg='',
+		edited_by=CASE WHEN edited_by <> '' AND edited_by <> created_by THEN edited_by ELSE $4 END, updated_at=now()
+		WHERE applyment_id=$1 AND state=$2 AND source='merchant'`,
 		a.ApplymentID, a.State, raw, actor)
-	if err != nil || tag.RowsAffected() == 0 {
+	if errors.Is(err, errMediaChanged) {
+		c.JSON(http.StatusConflict, gin.H{"error": "图片正被另一处修改，请刷新后再试"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存失败"})
+		return
+	}
+	if !moved {
 		c.JSON(http.StatusConflict, gin.H{"error": "状态已变化，请刷新后再试"})
 		return
 	}
