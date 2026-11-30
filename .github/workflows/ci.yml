@@ -39,6 +39,53 @@ jobs:
       - name: 服务清单校验（pctl check）
         run: ./tools/pctl/pctl check
 
+  # 支付中心：处理资金，必须在 CI 里连真实 Postgres 跑全量测试。
+  # 没设 PAY_TEST_DATABASE_URL 时 TestMain 会让所有数据库用例静默 Skip（假绿），所以这里显式设置；
+  # 设置后每次运行都会重建 schema，因此只能指向一次性的服务容器，不要指向任何共享库。
+  svc-pay:
+    name: svc-pay 测试（含数据库用例）
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: pay
+          POSTGRES_PASSWORD: pay
+          POSTGRES_DB: pf_svc_pay_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pay -d pf_svc_pay_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      PAY_TEST_DATABASE_URL: postgres://pay:pay@localhost:5432/pf_svc_pay_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/svc-pay/go.mod
+          cache-dependency-path: services/svc-pay/go.sum
+
+      - name: vet
+        working-directory: services/svc-pay
+        run: go vet ./...
+
+      - name: 全量测试（数据库用例不得被跳过）
+        working-directory: services/svc-pay
+        run: |
+          go test -p 2 -parallel 2 -count=1 -v ./... 2>&1 | tee /tmp/svc-pay-test.log
+          test "${PIPESTATUS[0]}" -eq 0
+          # 数据库用例被跳过 = 假绿；出现 "未设置，跳过数据库用例" 直接判失败。
+          if grep -q "未设置，跳过数据库用例" /tmp/svc-pay-test.log; then
+            echo "::error::数据库用例被跳过，PAY_TEST_DATABASE_URL 没有生效"
+            exit 1
+          fi
+
   docker:
     name: 镜像构建
     runs-on: ubuntu-latest
