@@ -1,0 +1,49 @@
+# 手维护：让生成的服务连上宿主 1Panel 的 postgresql 与 redis。pctl sync 不会覆盖本文件。
+# 120.77.18.50 实例（2026-11-24 起）：postgres/redis 容器别名分别是 postgresql / redis。
+# 这是生产 /opt/paycenter/docker-compose.override.yml 的副本（2026-11-30 22:38，不含密钥），仓库里留一份防止丢失；
+# 以服务器上的为准，改动后两边都要改。
+services:
+  gateway:
+    networks: [core-net, 1panel-network]
+    restart: unless-stopped
+    environment: # the revocation gate needs resty.redis in the Lua sandbox (compose merges this with the base env)
+      KONG_UNTRUSTED_LUA_SANDBOX_REQUIRES: cjson,resty.openssl.kdf,resty.openssl.cipher,resty.random,resty.redis
+  auth:
+    networks: [core-net, 1panel-network]
+    restart: unless-stopped
+  console:
+    networks: [core-net]
+    environment:
+      PF_COMPOSE_PROJECT: paycenter # 默认 platfarm；本实例 compose 项目名是 paycenter，否则控制台匹配不到容器
+    restart: unless-stopped
+  svc-grants:
+    networks: [core-net, 1panel-network]
+    restart: unless-stopped
+  svc-pay:
+    networks: [core-net, 1panel-network]
+    environment: # 1panel-network 与其他项目（eis）共享，auth / svc-grants 等服务名会解析到别的项目，必须用容器名直连
+      AUTH_URL: http://paycenter-auth-1:8080
+      GRANTS_URL: http://paycenter-svc-grants-1:8080
+      FILE_URL: http://paycenter-svc-file-1:8080
+      JOBS_URL: http://paycenter-svc-jobs-1:8080
+    restart: unless-stopped
+  svc-file:
+    networks: [core-net, 1panel-network]
+    restart: unless-stopped
+  minio:
+    image: minio/minio:latest # quay.io/minio/minio 对这台机器返回 unauthorized（MinIO 收紧了旧版标签的分发），改走 Docker Hub
+    restart: unless-stopped
+  svc-jobs:
+    networks: [core-net, 1panel-network]
+    environment: # 1panel-network 与其他项目（eis）共享，auth / svc-grants 等服务名会解析到别的项目，必须用容器名直连
+      AUTH_URL: http://paycenter-auth-1:8080
+    restart: unless-stopped
+  svc-openapi:
+    networks: [core-net]
+    restart: unless-stopped
+  svc-site:
+    networks: [core-net]
+    restart: unless-stopped
+networks:
+  1panel-network:
+    external: true
