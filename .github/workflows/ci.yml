@@ -71,6 +71,13 @@ jobs:
           go-version-file: services/svc-pay/go.mod
           cache-dependency-path: services/svc-pay/go.sum
 
+      # services/*/sdk/ 被 .gitignore（由 pctl sync 从 sdk/go/pfauth 拷进各服务的构建上下文），
+      # 全新检出里没有，go.mod 的 replace ./sdk/pfauth 会让 vet／测试直接失败。这里做 pctl sync 对该服务做的同一件事。
+      - name: 准备 SDK 副本
+        run: |
+          mkdir -p services/svc-pay/sdk
+          cp -r sdk/go/pfauth services/svc-pay/sdk/pfauth
+
       - name: vet
         working-directory: services/svc-pay
         run: go vet ./...
@@ -96,6 +103,18 @@ jobs:
 
       - name: 准备环境文件
         run: cp .env.example .env
+
+      # 各服务的 go.mod 用 replace ./sdk/pfauth，而 services/*/sdk/ 被 .gitignore（由 pctl sync 生成），
+      # 全新检出里缺失，docker build 会在 go mod tidy 就失败。先跑 pctl sync 生成构建上下文。
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.10"
+          cache-dependency-path: tools/pctl/go.sum
+
+      - name: 生成构建上下文（pctl sync）
+        run: |
+          (cd tools/pctl && go build -o pctl .)
+          ./tools/pctl/pctl sync
 
       - name: 构建全部镜像
         run: docker compose build
