@@ -33,6 +33,20 @@ const saving = ref(false);
 const merchants = ref([]);
 const filter = ref("");
 const current = ref(null); // { applyment, media }
+const rateReview = ref({ mode: "", activityId: "", debit: "", credit: "" });
+const approving = ref(false);
+const needsRateReview = computed(() => !isPortal && current.value?.applyment?.ifCode === "wxpay_partner");
+const reviewStandardBps = computed(() => ruleRateBps[current.value?.applyment?.payload?.subject?.mcc] ?? 60);
+const reviewRateError = computed(() => {
+  const r = rateReview.value;
+  if (!r.mode) return "请选择本次进件使用标准费率还是优惠活动。";
+  if (r.mode === "standard") return "";
+  if (!/^[0-9A-Za-z]{1,32}$/.test(r.activityId.trim())) return "请填写有效的优惠活动 ID。";
+  const rates = [r.debit, r.credit];
+  if (rates.some(v => !/^\d+(\.\d{1,2})?$/.test(String(v)) || Number(v) <= 0 || Number(v) > 10)) return "借记卡和信用卡费率都必填，最多两位小数。";
+  if (r.activityId.trim() === KNOWN_ACTIVITY && rates.some(v => Number(v) < 0.2 || Number(v) > 0.6)) return "泛行业活动的两项费率均须在 0.20%～0.60% 内。";
+  return "";
+});
 const editing = ref(false);
 const form = ref({ mchNo: "", ifCode: "wxpay_partner", payloadText: "" });
 const fields = ref(blank());
@@ -687,6 +701,8 @@ async function open(id) {
   err.value = "";
   try {
     current.value = await call("GET", "/" + id);
+    const activity = current.value.applyment.payload?.activity || {};
+    rateReview.value = { mode: "", activityId: activity.id || "", debit: activity.debit_bps ? bpsToPct(activity.debit_bps) : "", credit: activity.credit_bps ? bpsToPct(activity.credit_bps) : "" };
     revokeAllUploads();
     editing.value = false;
   } catch (e) {
@@ -706,6 +722,21 @@ async function act(action, body) {
   } catch (e) {
     fail(e);
   }
+}
+
+async function approve() {
+  if (approving.value) return;
+  if (needsRateReview.value && reviewRateError.value) { err.value = reviewRateError.value; return; }
+  const body = { updatedAt: current.value.applyment.updatedAt };
+  if (needsRateReview.value) {
+    const r = rateReview.value;
+    body.rateReview = r.mode === "standard" ? { mode: "standard" } : {
+      mode: "activity", activityId: r.activityId.trim(),
+      debitBps: Math.round(Number(r.debit) * 100), creditBps: Math.round(Number(r.credit) * 100),
+    };
+  }
+  approving.value = true;
+  try { await act("approve", body); } finally { approving.value = false; }
 }
 
 function reject() {
@@ -1398,6 +1429,30 @@ onUnmounted(revokeAllUploads);
         <p v-if="current.applyment.unexpressed" class="m-0 pf-muted">渠道未表达字段：{{ current.applyment.unexpressed }}（这些内容渠道不接收，只在本系统留档。不参加优惠费率活动时 rates 出现在这里是正常的：商户费率由结算规则决定；参加活动后活动费率会发给微信，rates 就不再出现）</p>
       </template>
 
+      <div v-if="reviewable && needsRateReview" class="pf-card flex flex-col gap-3">
+        <h3 class="m-0 text-[14px] font-semibold">审核必填：确认本次进件费率</h3>
+        <p class="pf-muted m-0">必须先处理费率，才能通过并提交微信。上方已保存的活动仅供参考，每次审核都需重新选择。需要补充活动材料时，请先驳回补齐资料。</p>
+        <Field label="费率处理" required>
+          <select class="pf-input" v-model="rateReview.mode">
+            <option value="">请选择，不默认确认</option>
+            <option value="standard">使用标准费率（{{ bpsToPct(reviewStandardBps) }}%），不申请优惠活动</option>
+            <option value="activity">申请优惠费率活动</option>
+          </select>
+        </Field>
+        <template v-if="rateReview.mode === 'activity'">
+          <Field label="优惠活动 ID" required hint="请确认商户符合活动行业及材料要求；最终费率以微信审批结果为准。">
+            <input class="pf-input" v-model="rateReview.activityId" maxlength="32" placeholder="填写已确认的优惠活动 ID">
+          </Field>
+          <pf-button size="sm" @click="rateReview.activityId = KNOWN_ACTIVITY">使用泛行业活动 ID（0.20%～0.60%）</pf-button>
+          <div class="grid grid-cols-2 gap-3">
+            <Field label="借记卡费率（%）" required><input class="pf-input" v-model="rateReview.debit" inputmode="decimal" placeholder="例如 0.30"></Field>
+            <Field label="信用卡费率（%）" required><input class="pf-input" v-model="rateReview.credit" inputmode="decimal" placeholder="例如 0.30"></Field>
+          </div>
+        </template>
+        <p v-if="reviewRateError" class="pf-muted m-0">{{ reviewRateError }}</p>
+        <p v-else class="pf-muted m-0">本次选择会与审核通过一并保存，并立即尝试提交微信。</p>
+      </div>
+
       <div v-if="isPortal" class="flex flex-wrap gap-2">
         <pf-button v-if="can('submit-review')" size="sm" variant="primary" @click="act('submit-review')">提交审核</pf-button>
         <pf-button v-if="can('edit')" size="sm" @click="startEdit">{{ current.applyment.state === "rejected" ? "修改资料重提" : "修改资料" }}</pf-button>
@@ -1412,7 +1467,7 @@ onUnmounted(revokeAllUploads);
           <pf-button size="sm" variant="ghost" @click="act('cancel')">取消申请</pf-button>
         </template>
         <template v-if="reviewable">
-          <pf-button size="sm" variant="primary" @click="act('approve', { updatedAt: current.applyment.updatedAt })">通过并提交渠道</pf-button>
+          <pf-button size="sm" variant="primary" :loading="approving" :disabled="approving || (needsRateReview && !!reviewRateError)" @click="approve">确认费率并通过提交渠道</pf-button>
           <pf-button size="sm" variant="danger" @click="reject">驳回</pf-button>
         </template>
         <template v-if="current.applyment.state === 'approved'">

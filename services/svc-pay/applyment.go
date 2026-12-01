@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net/http"
@@ -766,13 +767,16 @@ func handleApproveApplyment(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "不能审核自己录入或修改的进件资料"})
 		return
 	}
-	// 版本令牌：审核员打开详情时看到的 updatedAt。商户自助的申请单必须带（商户能在审核员看页面期间撤回、改资料、再提交）；
-	// 运营录入的可以不带，行为同原来。
+	// 微信费率与批准绑定同一资料版本；商户自助单也必须带版本令牌。
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4<<10)
 	var in struct {
-		UpdatedAt string `json:"updatedAt"`
+		UpdatedAt  string               `json:"updatedAt"`
+		RateReview *applymentRateReview `json:"rateReview"`
 	}
-	_ = c.ShouldBindJSON(&in) // 没有请求体也行
+	if err := c.ShouldBindJSON(&in); err != nil && !(errors.Is(err, io.EOF) && a.IfCode != "wxpay_partner" && a.Source != applymentSourceMerchant) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "审核参数格式错误，请重新确认费率后提交"})
+		return
+	}
 	var seen *time.Time
 	if in.UpdatedAt != "" {
 		t, perr := time.Parse(time.RFC3339Nano, in.UpdatedAt)
@@ -782,12 +786,23 @@ func handleApproveApplyment(c *gin.Context) {
 		}
 		seen = &t
 	}
-	if seen == nil && a.Source == applymentSourceMerchant {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "商户自助申请单需要带上你打开时看到的 updatedAt，请刷新页面后再通过"})
+	if seen == nil && (a.Source == applymentSourceMerchant || a.IfCode == "wxpay_partner") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "申请单需要带上你打开时看到的 updatedAt，请刷新页面后再通过"})
 		return
 	}
 	ctx := c.Request.Context()
-	moved, err := reviewApplymentAt(ctx, a.ApplymentID, channel.ApplymentApproved, claims.Username, "", seen)
+	var moved bool
+	var err error
+	if a.IfCode == "wxpay_partner" {
+		payload, rateErr := reviewedRatePayload(a, in.RateReview)
+		if rateErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": rateErr.Error()})
+			return
+		}
+		moved, err = approveWithRateReview(ctx, a, claims.Username, *seen, payload)
+	} else {
+		moved, err = reviewApplymentAt(ctx, a.ApplymentID, channel.ApplymentApproved, claims.Username, "", seen)
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "更新失败"})
 		return
