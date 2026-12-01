@@ -68,12 +68,13 @@ type Applyment struct {
 		} `json:"scene"`
 	} `json:"business"`
 	SettlementAccount struct {
-		Type        string `json:"type"` // corporate|personal
-		Bank        string `json:"bank"`
-		Branch      string `json:"branch"`
-		AccountName string `json:"account_name"`
-		AccountNo   string `json:"account_no"`
-		AddressCode string `json:"address_code"` // 开户行省市编码
+		Type         string `json:"type"` // corporate|personal
+		Bank         string `json:"bank"`
+		Branch       string `json:"branch"`
+		BankBranchID string `json:"bank_branch_id,omitempty"` // 微信开户银行联行号
+		AccountName  string `json:"account_name"`
+		AccountNo    string `json:"account_no"`
+		AddressCode  string `json:"address_code"` // 开户行省市编码
 	} `json:"settlement_account"`
 	Rates []struct {
 		WayCode     string `json:"way_code"`

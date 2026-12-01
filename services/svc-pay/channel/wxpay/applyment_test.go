@@ -101,6 +101,67 @@ func TestApplymentProblems_SampleIsClean(t *testing.T) {
 	}
 }
 
+func TestApplyment_BankBranchID(t *testing.T) {
+	for _, tc := range []struct {
+		name, branch, id string
+		invalid          bool
+	}{
+		{"missing both", "  ", " ", true},
+		{"name only", "示例银行测试支行", "", false},
+		{"id only", "", " 001234567890 ", false},
+		{"id overrides old name", "旧支行简称", "001234567890", false},
+		{"letters", "示例银行测试支行", "123ABC", true},
+		{"internal spaces", "", "001 234567890", true},
+		{"too long", "", strings.Repeat("1", 129), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := sampleApplyment()
+			a.SettlementAccount.Bank = "其他银行"
+			a.SettlementAccount.Branch = tc.branch
+			a.SettlementAccount.BankBranchID = tc.id
+			// 保存和读取都使用归一 JSON，联行号必须作为字符串保留前导零。
+			raw, err := json.Marshal(a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var loaded channel.Applyment
+			if err := json.Unmarshal(raw, &loaded); err != nil {
+				t.Fatal(err)
+			}
+			if loaded.SettlementAccount.BankBranchID != tc.id {
+				t.Fatal("bank branch id lost during JSON round trip")
+			}
+			problems := (&partner{}).ApplymentProblems(loaded)
+			if (len(problems) > 0) != tc.invalid {
+				t.Fatalf("unexpected validation result: %v", problems)
+			}
+			if tc.invalid {
+				_, err := (&partner{}).SubmitApplyment(context.Background(), channel.ApplymentIn{Payload: loaded})
+				if err == nil || !strings.Contains(err.Error(), "资料不满足微信进件要求") {
+					t.Fatalf("expected preflight rejection, got %v", err)
+				}
+				return
+			}
+			bank := submitCapture(t, loaded, sampleMedia)["bank_account_info"].(map[string]any)
+			if id := strings.TrimSpace(tc.id); id != "" {
+				if bank["bank_branch_id"] != id {
+					t.Fatal("bank_branch_id not sent correctly")
+				}
+				if _, exists := bank["bank_name"]; exists {
+					t.Fatal("old branch name must not be sent with bank_branch_id")
+				}
+			} else {
+				if bank["bank_name"] != tc.branch {
+					t.Fatal("branch name fallback not sent")
+				}
+				if _, exists := bank["bank_branch_id"]; exists {
+					t.Fatal("empty bank_branch_id must be omitted")
+				}
+			}
+		})
+	}
+}
+
 func TestApplymentProblems_WeChatRequiredFields(t *testing.T) {
 	a := sampleApplyment()
 	a.Contact.Email = ""
@@ -358,12 +419,12 @@ func TestApplymentProblems_ActivityRules(t *testing.T) {
 		debit, credit int
 		want          string
 	}{
-		"借记卡低于下限":   {"20191030111cff5b5e", 19, 30, "借记卡费率 0.19%"},
-		"信用卡高于上限":   {"20191030111cff5b5e", 30, 61, "信用卡费率 0.61%"},
-		"缺信用卡费率":    {"20191030111cff5b5e", 30, 0, "都必填"},
-		"缺借记卡费率":    {"20191030111cff5b5e", 0, 30, "都必填"},
+		"借记卡低于下限":     {"20191030111cff5b5e", 19, 30, "借记卡费率 0.19%"},
+		"信用卡高于上限":     {"20191030111cff5b5e", 30, 61, "信用卡费率 0.61%"},
+		"缺信用卡费率":      {"20191030111cff5b5e", 30, 0, "都必填"},
+		"缺借记卡费率":      {"20191030111cff5b5e", 0, 30, "都必填"},
 		"活动 ID 含非法字符": {"bad id!", 30, 30, "activity.id"},
-		"没选活动却填了费率": {"", 30, 30, "不会发给微信"},
+		"没选活动却填了费率":   {"", 30, 30, "不会发给微信"},
 	} {
 		if p := strings.Join(with(c.id, c.debit, c.credit), "\n"); !strings.Contains(p, c.want) {
 			t.Errorf("%s: want %q in:\n%s", name, c.want, p)
@@ -560,7 +621,7 @@ func TestApplyment_RegionCodeValidation(t *testing.T) {
 	}
 
 	a := sampleApplyment()
-	a.Business.Address.Code = "510118"        // 微信对照表未收录的新津区代码（表中仍为 510132 新津县）
+	a.Business.Address.Code = "510118"         // 微信对照表未收录的新津区代码（表中仍为 510132 新津县）
 	a.SettlementAccount.AddressCode = "611100" // 邮政编码
 	p := strings.Join((&partner{}).ApplymentProblems(a), "\n")
 	if !strings.Contains(p, "business.address.code") || !strings.Contains(p, "settlement_account.address_code") {

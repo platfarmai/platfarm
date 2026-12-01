@@ -8,6 +8,15 @@ import (
 	"platfarm/svc-pay/channel"
 )
 
+func TestZFTApplymentRejectsUnsupportedBankBranchID(t *testing.T) {
+	var a channel.Applyment
+	a.SettlementAccount.BankBranchID = "001234567890"
+	_, err := (&zft{}).SubmitApplyment(context.Background(), channel.ApplymentIn{Payload: a})
+	if err == nil || !strings.Contains(err.Error(), "bank_branch_id") {
+		t.Fatalf("expected rejection before request, got %v", err)
+	}
+}
+
 // 优惠费率活动是微信的东西：直付通进件遇到带活动的申请单要明确拒绝，不能悄悄丢掉。
 func TestZFTApplymentRejectsWeChatActivity(t *testing.T) {
 	var a channel.Applyment

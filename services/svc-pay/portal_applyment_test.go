@@ -21,6 +21,26 @@ import (
 
 const paBase = "/api/pay/portal/applyments"
 
+func TestPortalApplyment_bankFieldsSurviveNormalization(t *testing.T) {
+	var a channel.Applyment
+	if err := json.Unmarshal([]byte(`{"settlement_account":{"bank_branch_id":"001234567890","branch":"示例支行","address_code":"110108"}}`), &a); err != nil {
+		t.Fatal(err)
+	}
+	next, err := normalizePortalPayload(a, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.SettlementAccount != a.SettlementAccount {
+		t.Fatal("商户资料规范化不应丢失联行号、支行名称或独立开户地区")
+	}
+	// 更新时允许清空联行号，恢复按名称提交，不能自动沿用旧值。
+	a.SettlementAccount.BankBranchID = ""
+	updated, err := normalizePortalPayload(a, &next)
+	if err != nil || updated.SettlementAccount.BankBranchID != "" {
+		t.Fatalf("联行号清空未生效: %v", err)
+	}
+}
+
 // paBind 登记一个商户和它的登录账号（挂在同一个服务商下，服务商配了桩渠道）。
 func paBind(t *testing.T, mchNo, user string, userID int) {
 	t.Helper()

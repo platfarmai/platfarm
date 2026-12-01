@@ -38,6 +38,7 @@ var knownActivities = map[string]struct {
 }
 
 var activityIDRe = regexp.MustCompile(`^[0-9A-Za-z]{1,32}$`)
+var bankBranchIDRe = regexp.MustCompile(`^[0-9]{1,128}$`)
 
 // bpsText 万分位费率的展示：38 → "0.38%"。
 func bpsText(bps int) string { return fmt.Sprintf("%.2f%%", float64(bps)/100) }
@@ -72,7 +73,11 @@ func (p *partner) ApplymentProblems(a channel.Applyment) []string {
 		need(a.Extra["wx_id_card_address"] != "", "extra.wx_id_card_address（法人证件居住地址）企业主体必填")
 	}
 	if a.SettlementAccount.Bank == "其他银行" {
-		need(a.SettlementAccount.Branch != "", "开户银行为“其他银行”时 settlement_account.branch（开户行全称含支行）必填")
+		need(strings.TrimSpace(a.SettlementAccount.Branch) != "" || strings.TrimSpace(a.SettlementAccount.BankBranchID) != "",
+			"开户银行为“其他银行”时 settlement_account.branch（开户行全称含支行）与 settlement_account.bank_branch_id（联行号）至少填写一项")
+	}
+	if id := strings.TrimSpace(a.SettlementAccount.BankBranchID); id != "" {
+		need(bankBranchIDRe.MatchString(id), "settlement_account.bank_branch_id（联行号）只能填写数字，最多 128 位，请按银行或微信支行查询结果填写")
 	}
 	if a.Extra["wx_contact_type"] == "SUPER" {
 		if strings.TrimSpace(a.Extra["wx_contact_id_no"]) == "" {
@@ -386,13 +391,16 @@ func (p *partner) SubmitApplyment(ctx context.Context, in channel.ApplymentIn) (
 	bank := map[string]any{
 		"bank_account_type": bankAccountType(a.SettlementAccount.Type),
 		"account_name":      acctName, "account_bank": a.SettlementAccount.Bank,
-		"account_number":    acctNo,
+		"account_number": acctNo,
 	}
 	if addrCode := strings.TrimSpace(orDefault(a.SettlementAccount.AddressCode, a.Business.Address.Code)); addrCode != "" && !isProvinceOnlyRegionCode(addrCode) {
 		bank["bank_address_code"] = addrCode
 	}
-	if a.SettlementAccount.Branch != "" {
-		bank["bank_name"] = a.SettlementAccount.Branch
+	// 使用联行号时只传银行号，避免旧的支行简称继续触发名称匹配失败。
+	if id := strings.TrimSpace(a.SettlementAccount.BankBranchID); id != "" {
+		bank["bank_branch_id"] = id
+	} else if name := strings.TrimSpace(a.SettlementAccount.Branch); name != "" {
+		bank["bank_name"] = name
 	}
 	body["bank_account_info"] = bank
 

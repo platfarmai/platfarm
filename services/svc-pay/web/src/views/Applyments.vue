@@ -185,6 +185,7 @@ const pathLabels = [
   ["settlement_account.account_no", "结算账户·账号"],
   ["settlement_account.address_code", "结算账户·开户行省市编码"],
   ["settlement_account.branch", "结算账户·开户行全称"],
+  ["settlement_account.bank_branch_id", "结算账户·开户银行联行号"],
   ["settlement_account.bank", "结算账户·开户银行"],
   ["settlement_account.type", "结算账户·账户类型"],
   ["business.address.code", "经营·微信地区编码"],
@@ -365,7 +366,7 @@ function blank() {
       address: { province: "", city: "", district: "", detail: "", code: "" },
       scene: { types: ["offline"], appid: "" },
     },
-    settlement_account: { type: "corporate", bank: "", branch: "", account_name: "", account_no: "", address_code: "" },
+    settlement_account: { type: "corporate", bank: "", branch: "", bank_branch_id: "", account_name: "", account_no: "", address_code: "" },
     rates: [{ way_code: "WX_JSAPI", fee_rate_bps: 60, settle_cycle: "T1" }],
     activity: { id: "", debit_bps: 0, credit_bps: 0 },
     images: {},
@@ -870,6 +871,13 @@ async function upload(kind, ev) {
 async function save() {
   const payload = parsePayload();
   if (!payload) return;
+  if (bankSeparateRegion.value) {
+    const code = String(payload.settlement_account?.address_code || "").trim();
+    if (!code || !findRegionByCode(code) || isProvinceOnlyCode(code)) {
+      err.value = "请将单独的开户地区选择到市（或区县），或切换为与经营地址相同。";
+      return;
+    }
+  }
   if (payload.extra?.web_domain) payload.extra.web_domain = normalizeWebDomain(payload.extra.web_domain);
   for (const [kind, val] of Object.entries(payload.images || {})) {
     const s = String(val ?? "").trim();
@@ -1195,14 +1203,17 @@ onUnmounted(revokeAllUploads);
             企业和事业单位只能选对公；个体户两种都可以，没有对公户的选对私。
           </template>
         </Field>
-        <Field label="开户银行" required hint="这张卡是哪家银行的。列表里只有 17 家全国性银行；城市商业银行、农商行、农村信用社等不在列表里的，选最后的「其他银行」，并在右边填开户行全称。">
+        <Field label="开户银行" required hint="选择账户所属的银行；不在列表里的选「其他银行」。微信进件选择其他银行时，开户行全称与联行号至少填写一项。">
           <select class="pf-input" :value="fields.settlement_account.bank" @change="onInput('settlement_account.bank', $event)">
             <option value="">请选择</option>
             <option v-for="bank in banks" :key="bank" :value="bank">{{ bank }}</option>
           </select>
         </Field>
-        <Field label="开户行全称（含支行）" :required="fields.settlement_account.bank === '其他银行'" hint="开户银行选了「其他银行」时必填，其余情况可以留空。填银行给的完整支行名称，例如「成都农村商业银行股份有限公司高新支行」，可以在开户许可证、网银或银行 APP 的账户详情里查到，不要自己简写。">
+        <Field label="开户行全称（含支行）" :required="fields.settlement_account.bank === '其他银行' && !(form.ifCode === 'wxpay_partner' && String(fields.settlement_account.bank_branch_id || '').trim())" hint="填写银行确认的完整支行名称，不要自行简写。微信进件选择「其他银行」时，可改填下方联行号；填写联行号后系统优先提交联行号，不再提交此名称。">
           <input class="pf-input" :value="fields.settlement_account.branch" placeholder="例如 成都农村商业银行股份有限公司高新支行" @input="onInput('settlement_account.branch', $event)">
+        </Field>
+        <Field v-if="form.ifCode === 'wxpay_partner'" class="col-span-2" label="开户银行联行号" hint="选填，通常为 12 位数字。请向开户银行查询支付系统行号，或使用微信支行查询结果；不是银行卡号，也不是银行客服电话。填写后优先按联行号提交微信，支行名称保留在资料中供核对。">
+          <input class="pf-input" :value="fields.settlement_account.bank_branch_id" inputmode="numeric" maxlength="128" placeholder="填写银行确认的联行号" @input="onInput('settlement_account.bank_branch_id', $event)">
         </Field>
         <Field label="户名" required :hint="fields.settlement_account.type === 'corporate' ? '对公账户的户名。必须和上面「商户名称」一字不差（系统保存时会核对，不一致会直接报错）。' : '对私银行卡的持卡人姓名。必须和上面「法人 / 经营者」的姓名一字不差（系统保存时会核对，不一致会直接报错）。'">
           <input class="pf-input" :value="fields.settlement_account.account_name" @input="onInput('settlement_account.account_name', $event)">
@@ -1214,10 +1225,10 @@ onUnmounted(revokeAllUploads);
             <b v-if="savedMask.account_no">已保存的账号是 {{ savedMask.account_no }}：不用改就留空，系统会沿用原来的完整账号；要改就填新的完整账号。</b>
           </template>
         </Field>
-        <Field class="col-span-2" tag="div" label="开户行所在地" hint="开户支行在哪个城市。绝大多数情况和经营地址在同一个城市，保持默认即可；开户行在别的城市时改成「单独选择」，再选到市（或区县）。">
+        <Field class="col-span-2" tag="div" label="开户行所在地" hint="请确认实际开户支行所在城市。选择「单独选择开户地区」可填写独立的省、市、区县；只有确认与经营地址相同时才使用跟随模式。">
           <select class="pf-input" :value="bankSeparateRegion ? 'separate' : 'same'" @change="onBankMode">
-            <option value="same">和经营地址相同（推荐）</option>
-            <option value="separate">开户行在其他城市，单独选择</option>
+            <option value="same">与经营地址相同（自动沿用）</option>
+            <option value="separate">单独选择开户地区</option>
           </select>
           <div v-if="bankSeparateRegion" class="grid grid-cols-3 gap-3">
             <select class="pf-input" :value="bankProvCode" @change="onBankProvince">
@@ -1233,6 +1244,7 @@ onUnmounted(revokeAllUploads);
               <option v-for="[code, name] in bankDistricts" :key="code" :value="code">{{ name }}</option>
             </select>
           </div>
+          <span v-if="!bankSeparateRegion" class="pf-muted">当前沿用：{{ formatRegionLabel(bizCodeTrimmed) || '尚未选择经营地址地区' }}。若与实际开户地不符，请切换为单独选择。</span>
           <span v-if="bankInvalidCode" class="text-danger">原来填写的开户行编码「{{ bankCodeTrimmed }}」不在微信省市区编号对照表里（常见原因是填成了邮政编码）。请重新选择开户行所在的省、市，或改回「和经营地址相同」。</span>
           <span v-else-if="bankSeparateRegion && bankProvinceOnly" class="text-danger">开户行所在地目前只选到省，微信要求至少精确到市，请继续选择「市」。</span>
           <span v-else-if="bankSeparateRegion && bankCodeTrimmed" class="pf-muted">开户行地区编码：{{ bankCodeTrimmed }}　{{ formatRegionLabel(bankCodeTrimmed) }}</span>

@@ -635,6 +635,9 @@ var _ channel.ApplymentChecker = (*zft)(nil)
 // ApplymentProblems 直付通进件的渠道专属校验。优惠费率活动是微信的东西：这里不会把它发给支付宝，
 // 所以带着活动信息的申请单要明确拒绝，而不是悄悄丢掉、让人以为费率已经生效。
 func (z *zft) ApplymentProblems(a channel.Applyment) []string {
+	if strings.TrimSpace(a.SettlementAccount.BankBranchID) != "" {
+		return []string{"settlement_account.bank_branch_id（联行号）目前只支持微信进件，支付宝直付通请清空并填写开户支行名称"}
+	}
 	if a.Activity.ID != "" || a.Activity.DebitBps != 0 || a.Activity.CreditBps != 0 {
 		return []string{"activity（优惠费率活动）只适用微信支付进件，支付宝直付通不支持，请清空"}
 	}
