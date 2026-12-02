@@ -527,62 +527,64 @@ onMounted(load);
 
     <div class="pf-card">
       <h2 class="m-0 mb-2 text-[14px] font-semibold">商户</h2>
-      <div class="overflow-x-auto">
-        <table class="pf-table">
-          <thead>
-            <tr class="whitespace-nowrap"><th>商户</th><th>渠道子商户号</th><th>归属</th><th>联系人</th><th>商户登录</th><th>状态</th><th></th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="m in merchants" :key="m.mchNo">
-              <td>
-                <div class="flex flex-col gap-1">
-                  <span>{{ m.mchName }}</span>
-                  <span class="whitespace-nowrap"><span class="pf-code">{{ m.mchNo }}</span><span class="pf-muted">　{{ m.mchType === 1 ? "普通" : "特约" }}<template v-if="m.mchShortName"> · {{ m.mchShortName }}</template></span></span>
-                </div>
-              </td>
-              <td>
-                <div class="flex flex-col gap-1">
-                  <span v-for="s in m.subAccounts || []" :key="s.ifCode" class="whitespace-nowrap"><span class="pf-code">{{ s.subMchid }}</span><span class="pf-muted">　{{ channelShort[s.ifCode] || s.ifCode }}</span></span>
-                  <span v-if="!(m.subAccounts || []).length" class="pf-muted whitespace-nowrap">未开通</span>
-                </div>
-              </td>
-              <td>
-                <div class="flex flex-col gap-1">
-                  <span>{{ m.isvNo ? (isvName(m.isvNo) || m.isvNo) : "—" }}</span>
-                  <span v-if="m.isvNo" class="pf-muted whitespace-nowrap">返佣 {{ rebateText(m) }}</span>
-                  <span v-if="m.agentNo" class="pf-muted whitespace-nowrap">代理 {{ m.agentNo }}</span>
-                </div>
-              </td>
-              <td>
-                <div class="flex flex-col gap-1 whitespace-nowrap">
-                  <span>{{ m.contactName || "—" }}</span>
-                  <span v-if="m.contactPhone" class="pf-muted">{{ m.contactPhone }}</span>
-                </div>
-              </td>
-              <td>
-                <div v-if="m.portal" class="flex flex-col gap-1 whitespace-nowrap">
+      <div class="flex flex-col gap-3">
+        <article v-for="m in merchants" :key="m.mchNo" class="pf-card min-w-0">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div class="flex flex-col gap-1 min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <h3 class="m-0 text-[14px] font-semibold break-all">{{ m.mchName }}</h3>
+                <span class="pf-dot" :data-tone="m.state === 'active' ? 'ok' : 'danger'">{{ m.state === "active" ? "启用" : "停用" }}</span>
+              </div>
+              <div class="flex flex-wrap gap-2 break-all">
+                <span class="pf-code">{{ m.mchNo }}</span>
+                <span class="pf-muted">{{ m.mchType === 1 ? "普通" : "特约" }}<template v-if="m.mchShortName"> · {{ m.mchShortName }}</template></span>
+              </div>
+            </div>
+            <div class="flex gap-2 flex-wrap" role="group" :aria-label="`${m.mchName}的操作`">
+              <pf-button size="sm" :variant="m.portal ? 'default' : 'primary'" @click="openPortal(m)">{{ m.portal ? "商户登录" : "开通商户登录" }}</pf-button>
+              <pf-button size="sm" @click="startEdit(m)">编辑</pf-button>
+              <pf-button size="sm" variant="ghost" @click="seeAs(m.mchNo)">商户视角</pf-button>
+              <pf-button v-if="m.state === 'active'" size="sm" variant="ghost" @click="setState(m, 'disabled')">停用</pf-button>
+              <pf-button v-else size="sm" variant="ghost" @click="setState(m, 'active')">启用</pf-button>
+            </div>
+          </div>
+          <dl class="m-0 mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div class="min-w-0">
+              <dt class="pf-muted">渠道子商户号</dt>
+              <dd class="m-0 mt-1 flex flex-col gap-1 break-all">
+                <span v-for="s in m.subAccounts || []" :key="s.ifCode"><span class="pf-code">{{ s.subMchid }}</span><span class="pf-muted">　{{ channelShort[s.ifCode] || s.ifCode }}</span></span>
+                <span v-if="!(m.subAccounts || []).length" class="pf-muted">未开通</span>
+              </dd>
+            </div>
+            <div class="min-w-0">
+              <dt class="pf-muted">商户登录</dt>
+              <dd class="m-0 mt-1 flex flex-col gap-1 break-all">
+                <template v-if="m.portal">
                   <span class="pf-code">{{ m.portal.username }}</span>
                   <span v-if="m.portal.state !== 'active'" class="pf-dot" data-tone="danger">已停用</span>
                   <span v-else-if="!m.portal.appKey" class="pf-dot" data-tone="danger">appKey 未签发</span>
-                </div>
-                <span v-else class="pf-muted whitespace-nowrap">未开通</span>
-              </td>
-              <td class="whitespace-nowrap"><span class="pf-dot" :data-tone="m.state === 'active' ? 'ok' : 'danger'">{{ m.state === "active" ? "启用" : "停用" }}</span></td>
-              <td>
-                <div class="flex gap-2 flex-wrap justify-end">
-                  <pf-button size="sm" @click="startEdit(m)">编辑</pf-button>
-                  <pf-button size="sm" :variant="m.portal ? 'default' : 'primary'" @click="openPortal(m)">{{ m.portal ? "商户登录" : "开通商户登录" }}</pf-button>
-                  <pf-button size="sm" variant="ghost" @click="seeAs(m.mchNo)">商户视角</pf-button>
-                  <pf-button v-if="m.state === 'active'" size="sm" variant="ghost" @click="setState(m, 'disabled')">停用</pf-button>
-                  <pf-button v-else size="sm" variant="ghost" @click="setState(m, 'active')">启用</pf-button>
-                </div>
-              </td>
-            </tr>
-            <tr v-if="!merchants.length">
-              <td colspan="7"><span class="pf-muted">暂无商户</span></td>
-            </tr>
-          </tbody>
-        </table>
+                </template>
+                <span v-else class="pf-muted">未开通</span>
+              </dd>
+            </div>
+            <div class="min-w-0">
+              <dt class="pf-muted">归属</dt>
+              <dd class="m-0 mt-1 flex flex-col gap-1 break-all">
+                <span>{{ m.isvNo ? (isvName(m.isvNo) || m.isvNo) : "—" }}</span>
+                <span v-if="m.isvNo" class="pf-muted">返佣 {{ rebateText(m) }}</span>
+                <span v-if="m.agentNo" class="pf-muted">代理 {{ m.agentNo }}</span>
+              </dd>
+            </div>
+            <div class="min-w-0">
+              <dt class="pf-muted">联系人</dt>
+              <dd class="m-0 mt-1 flex flex-col gap-1 break-all">
+                <span>{{ m.contactName || "—" }}</span>
+                <span v-if="m.contactPhone" class="pf-muted">{{ m.contactPhone }}</span>
+              </dd>
+            </div>
+          </dl>
+        </article>
+        <p v-if="!merchants.length" class="pf-muted m-0">暂无商户</p>
       </div>
       <p class="pf-muted m-0 mt-2">
         名称下面的「商户号」是本系统内部的编号；「渠道子商户号」是微信 / 支付宝给这个商户开的号（微信叫特约商户号），进件完成后自动写入，
