@@ -43,6 +43,17 @@ func TableName(base string) string {
 	return os.Getenv("PF_TABLE_PREFIX") + base
 }
 
+// EnvDSN returns the first non-empty environment variable from keys,
+// automatically falling back to DATABASE_URL (injected by pctl for third-party plugins).
+func EnvDSN(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return strings.TrimSpace(os.Getenv("DATABASE_URL"))
+}
+
 type openConfig struct {
 	tablePrefix    string
 	hasTablePrefix bool

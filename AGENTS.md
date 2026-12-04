@@ -1,0 +1,122 @@
+# PlatFarm — AI Agent & Developer Reference Blueprint (`AGENTS.md`)
+
+> Canonical architecture, capability catalog, ORM (`pform`), and Admin UI (`pfinertia` + Vue 3 + `pf-ui`) guide for building services and standalone plugins on **PlatFarm**.
+
+---
+
+## 1. Core Architecture & Boundaries
+
+- **Single Public Ingress**: Kong DB-less gateway (`:18000` public HTTP, `:8001` internal hot-reload API). Every service runs on internal `:8080` behind Kong RS256 JWT verification.
+- **Keep the Base Clean**:
+  - `E:\work\platfarm` (`platfarmai/platfarm`) holds ONLY universal, domain-agnostic foundation services (`services/svc-*`).
+  - **Vertical business apps & domain plugins** MUST live in **standalone project directories/repositories** (or `E:\work\demos\incubating\*` during incubation) and mount onto PlatFarm via `pctl install <dir|oci-image>`, `pctl market install <id>`, or `.env` `PF_SERVICES_DIR=services:../my-project`.
+
+---
+
+## 2. Do Not Rebuild: Built-In Foundation Services & Official Plugins
+
+### 2.1 13 Built-In Foundation Services (`E:\work\platfarm`)
+
+| Capability | Service | Mount | Key Notes |
+| :--- | :--- | :--- | :--- |
+| Identity / Tenants / SSO / RS256 JWT | `auth` | `/auth`, `/oauth` | Issues 2h `access` tokens, internal `service` tokens (`client_credentials`), and partner `app` tokens |
+| User Profile / TOTP 2FA | `svc-users` | `/api/users` | User directory, password reset, MFA |
+| Social / OIDC Login | `svc-oauth` | `/api/oauth` | GitHub / Google / Feishu / OIDC providers |
+| Cross-Service RBAC Grants | `svc-grants` | `/api/grants` | Assigns `roles.vocabulary` declared in each service manifest |
+| Dynamic Config & Secret Vault | `svc-config` | `/api/config` | PostgreSQL + AES-256-GCM vault; two-way Nacos (`/v1/cs/configs`) & Apollo (`/configs/...`) interop |
+| Compliance Audit Trail | `svc-audit` | `/api/audit` | Cluster-wide append-only audit log (`exposes.scopes: [read, write]`) |
+| Multi-Tenant Wallet & Metering | `svc-billing` | `/api/billing` | Row-locked (`FOR UPDATE`) credit ledger & idempotent charging (`exposes.scopes: [read, charge]`) |
+| Presigned S3 / MinIO Storage | `svc-file` | `/api/files` | Presigned upload/download; never store uploaded files on container local disk |
+| Transactional Notifications | `svc-notify` | `/api/notify` | Email, Webhook, and in-app notifications |
+| Cron & Lease-Based Async Jobs | `svc-jobs` | `/api/jobs` | Distributed lease-based scheduler (`FOR UPDATE SKIP LOCKED`), safe across multi-host replicas |
+| Partner OpenAPI Quota Gateway | `svc-openapi` | `/api/openapi` | AppKey management & rate-limiting alongside `open-gateway` |
+| Webhook & Event Ingestion | `svc-data` | `/api/data` | High-throughput external webhook/event receiver |
+| Dual-Engine AI Center (API + CLI) | `svc-ai` + `ai-cli-worker` | `/api/ai` | Multi-provider LLM gateway (domestic direct × overseas proxy split-routing) + persistent Web PTY CLI sandbox (`--profile ai-cli`) |
+
+### 2.2 Ready-to-Install Official Plugins (`platfarmai/market-index` & `platfarmai/demos`)
+
+- **`svc-pay`** (`E:\work\demos\incubating\svc-pay`, `/api/pay`): Unified Collect, Refund (anti-over-refund two-phase lock), Transfer/Payout, and Active Query across **Stripe, PayPal, WeChat Pay v3, Alipay, EPay, and Sandbox**.
+- **`svc-cms`** (`E:\work\platfarm-cms`, `/api/cms`): Editorial CMS with `admin / editor / author` roles & publish workflow.
+- **`svc-gitpulse`** (`/api/gitpulse`), **`svc-vision`** (`/api/vision`), **`svc-ads`** (`/api/ads`): Available via `pctl market search` or [https://platfarmai.github.io/market-index/](https://platfarmai.github.io/market-index/).
+
+---
+
+## 3. Scaffolding a New Service or Standalone Project
+
+### Full-Stack Go + ORM (`pform`) + Inertia Vue 3 (`pfinertia` + `pf-ui`) — Recommended Default
+
+```bash
+# Generate into an external project repo (keeps E:\work\platfarm clean, stages ./sdk/* automatically):
+E:\work\platfarm\tools\pctl\pctl.exe new svc-<name> --full --out E:\work\<my-project>\svc-<name>
+
+# Or minimal API-only service (Go / Rust / Python / PHP):
+E:\work\platfarm\tools\pctl\pctl.exe new svc-<name> --lang go --out E:\work\<my-project>\svc-<name>
+```
+
+---
+
+## 4. Standard Go ORM Integration (`github.com/platfarmai/sdk/go/pform`)
+
+Located at `sdk/go/pform` (auto-staged into `./sdk/pform` by `pctl new` / `pctl sync`):
+
+1. **Zero-CGO Dual Driver (`PostgreSQL` in prod + pure-Go `SQLite` in unit tests)**:
+   - `dsn := pform.EnvDSN("<SVC>_DATABASE_URL")` — reads `<SVC>_DATABASE_URL` and automatically falls back to `DATABASE_URL` (which `pctl install` injects for isolated plugins).
+   - `db, err := pform.Open(dsn)` — auto-detects `postgres://` vs `:memory:` / `sqlite://path.db` (enables WAL + `busy_timeout=5000`, respects `PF_TABLE_PREFIX`, `PF_DB_MAX_OPEN_CONNS`).
+2. **Multi-Host Safe Append-Only Migrations (`specs/015`)**:
+   - Place `001_init.sql`, `002_xxx.sql` in `migrations/` and embed via `//go:embed migrations/*.sql`.
+   - Call `pform.MigrateSQL(db, migrationsFS, "migrations")` on startup:
+     - On PostgreSQL: acquires a dedicated connection `pg_advisory_lock` so multi-replica / multi-host startups never race on DDL.
+     - On SQLite (`:memory:` unit tests): automatically adapts PostgreSQL `BIGSERIAL PRIMARY KEY`, `TIMESTAMPTZ`, `JSONB`, and `NOW()` so unit tests run with `CGO_ENABLED=0 go test ./...` in milliseconds without Docker!
+3. **Generic Eloquent-Style Repository (`pform.Repo[T]`)**:
+   - `repo := pform.NewRepo[Order](db)` provides `Find(ctx, id)`, `FirstWhere`, `All`, `Create`, `Save`, `Updates`, `Delete`, `Exists`, `Count`, `Paginate(ctx, page, perPage, scopes...)`, and transactional `repo.WithTx(tx)` inside `pform.Transaction(ctx, db, fn)`.
+
+---
+
+## 5. Standard Vue 3 Admin UI Integration (`pfinertia` + `@inertiajs/vue3` + `pf-ui`)
+
+Located at `sdk/go/pfinertia` + `templates/web-inertia-vue` (auto-wired by `pctl new --full`):
+
+1. **Manifest Declaration (`service.yaml` / `plugin.yaml`)**:
+   ```yaml
+   admin_ui:
+     path: /console
+     embed: true       # Embedded inside PlatFarm Console via same-origin Cookie SSO (never pass JWT in URL)
+     title: "业务管理"
+   ```
+2. **Go Server Side (`sdk/go/pfinertia`)**:
+   ```go
+   //go:embed all:web/dist
+   var distFS embed.FS
+
+   subFS, _ := fs.Sub(distFS, "web/dist")
+   inertia := pfinertia.New(pfinertia.Config{
+       RootTitle: "业务管理台",
+       BasePath:  "/api/<name>/console",
+       DistFS:    subFS,
+       EntryName: "src/main.js",
+       HeadHTML:  pfinertia.DefaultPFUIHead, // Loads /platform/ui/v1/{pf-ui.css,tw.css,pf-ui.js}
+   })
+   inertia.MountConsole(r, func(c *gin.Context) { // Mounts /assets/* + GET /console & /console/
+       inertia.Render(c, "Console/Index", pfinertia.Props{
+           "items": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
+               return repo.All(ctx.Request.Context())
+           }),
+       })
+   })
+   ```
+   - Mutations (`POST`/`PATCH`/`DELETE`) use `inertia.SetFlash(c, "success", "...")` or `inertia.SetValidationErrors(c, map[string]string{...})` followed by `inertia.Redirect(c, "/api/<name>/console")` (`303 See Other`).
+3. **Frontend Side (`web/vite.config.js` & Vue 3)**:
+   - `base: "/api/<name>/console/"`, `build: { outDir: "dist", manifest: true, rollupOptions: { input: "src/main.js" } }`.
+   - Configure Vue compiler `isCustomElement: (tag) => tag.startsWith("pf-")`.
+   - **UI Rule**: Always use `pf-ui` Web Components (`<pf-topbar>`, `<pf-button>`, `<pf-badge>`, `<pf-alert>`, `.pf-card`, `.pf-table`, `.pf-form`) + platform Tailwind sheet (`tw.css`). Do NOT bundle heavy third-party UI frameworks (Element Plus / Ant Design Vue) so admin bundles stay ~50–80 KB.
+   - Use `router.reload({ only: ["items"] })` for partial reloads paired with `pfinertia.LazyOnVisit`.
+
+---
+
+## 6. Hard Production & Multi-Host Rules
+
+1. **One Service, One Database**: `data.database` MUST start with `pf_` (or instance prefix like `pf_od_*`, `pf_gs_*`). Never connect across another service's database.
+2. **Stateless Containers**: Never persist business files or encryption keys on local container filesystem (`/data/*.key`). Store files in `svc-file` (S3/MinIO) and cluster secrets in `svc-config` or DB-backed AES-256-GCM (`_pf_cluster_kv`).
+3. **Zero-Downtime Operations**: Use `pctl install <dir|image>`, `pctl enable|disable <id>`, and `pctl reload` (updates Kong memory via `:8001/config` without restarting gateway containers).
+4. **Outbound Proxy**: Overseas APIs (`Stripe`, `OpenAI`, `GitHub`, etc.) use `runtime.outbound_proxy: optional` (first-party) or `permissions.egress: [...]` (third-party Squid allowlist auto-chained to `PF_OUTBOUND_PROXY`), while domestic endpoints (`*.cn`, WeChat Pay, Alipay) connect directly.
+5. **Self-Contained OCI Image**: Always include `COPY service.yaml /.platfarm/plugin.yaml` (or `plugin.yaml`) and `/contract-test` in `Dockerfile` so the image can be installed anywhere via `pctl install ghcr.io/<org>/<svc>:<tag>`.

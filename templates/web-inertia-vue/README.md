@@ -4,11 +4,23 @@
 
 相比传统“手写 REST + 前端状态管理”，Inertia 让 Go 服务端直接向 Vue 页面传递强类型 Props、局部重载（Partial Reloads）、一次性 HttpOnly Flash 消息与 303 重定向，同时复用平台内置 `pf-ui` 设计系统，无需引入 Element Plus / AntDV 等重型组件库，产物仅约 40–80 KB。
 
-## 快速接入步骤
+## 快速接入步骤（推荐一键生成）
 
-### 1. 拷贝模板到服务目录
+### 方式 A：`pctl new --full` 一条命令生成完整全栈骨架（推荐）
 
-将本目录拷贝至 `services/<svc-id>/web/`，并将 `vite.config.js` 中的 `BASE` 与组件内请求前缀替换为你的服务挂载路径（例如 `/api/grants/console/`）：
+无需手动拷贝替换路径，直接生成包含 `pform` + `migrations/001_init.sql` + `pfinertia` + `Vue 3` + `pf-ui` + SQLite 内存库单测的全栈项目（支持 `--out` 直接生成到外部独立业务仓库）：
+
+```bash
+# 1. 生成到外部独立业务仓库（保持底座纯净，作为独立插件挂载）
+./tools/pctl/pctl new svc-orders --full --out ../my-project/svc-orders
+
+# 2. 或生成到底座 services/ 目录
+./tools/pctl/pctl new svc-orders --full
+```
+
+### 方式 B：存量 Go 服务手动补齐管理台
+
+1. 将本目录拷贝至 `services/<svc-id>/web/`，并将 `vite.config.js` 中的 `BASE` 与组件内请求前缀替换为你的服务挂载路径（例如 `/api/grants/console/`）：
 
 ```js
 // vite.config.js

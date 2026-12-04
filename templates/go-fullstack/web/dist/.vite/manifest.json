@@ -1,0 +1,7 @@
+{
+  "src/main.js": {
+    "file": "assets/stub.js",
+    "src": "src/main.js",
+    "isEntry": true
+  }
+}

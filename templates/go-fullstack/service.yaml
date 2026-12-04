@@ -1,0 +1,37 @@
+# __SVC_ID__ — PlatFarm 全栈服务/插件清单（Go + pform + pfinertia + Vue 3 + pf-ui）
+# 既可放入底座 services/__SVC_ID__，也可独立建仓通过 pctl install <dir|image> 零停机热挂载。
+manifest: v1
+id: __SVC_ID__
+version: 0.1.0
+lang: go
+
+mount:
+  path: __MOUNT__
+  strip_path: false
+  public_routes:
+    - GET /public/*
+
+auth:
+  required: true
+  accept_service_tokens: []
+
+limits:
+  rate_per_minute: 120
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "__SVC_ID__"
+
+runtime:
+  port: 8080
+  health: /healthz
+  env:
+    - __ENV_PREFIX___DATABASE_URL
+    - DATABASE_URL
+
+data:
+  database: __DB_NAME__
+
+test:
+  command: /contract-test

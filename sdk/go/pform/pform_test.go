@@ -348,3 +348,37 @@ func TestOpenFileSQLiteRespectsPoolEnvDefaults(t *testing.T) {
 		t.Fatalf("expected MaxOpenConnections=12 from PF_DB_MAX_OPEN_CONNS, got %d", got)
 	}
 }
+
+func TestMigrateSQL_PostgresDDLAutoAdaptsOnSQLiteAndEnvDSN(t *testing.T) {
+	t.Setenv("CUSTOM_SVC_DB_URL", "")
+	t.Setenv("DATABASE_URL", "postgres://u:p@db:5432/pf_test")
+	if got := EnvDSN("CUSTOM_SVC_DB_URL"); got != "postgres://u:p@db:5432/pf_test" {
+		t.Fatalf("expected fallback to DATABASE_URL, got %q", got)
+	}
+
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pgMigrations := fstest.MapFS{
+		"migrations/001_init.sql": &fstest.MapFile{
+			Data: []byte(`
+				CREATE TABLE orders (
+					id BIGSERIAL PRIMARY KEY,
+					meta JSONB NOT NULL DEFAULT '{}',
+					created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+				);
+			`),
+		},
+	}
+	if err := MigrateSQL(db, pgMigrations, "migrations"); err != nil {
+		t.Fatalf("MigrateSQL with PostgreSQL DDL on SQLite failed: %v", err)
+	}
+	if err := db.Exec(`INSERT INTO orders (meta) VALUES ('{"ok":true}')`).Error; err != nil {
+		t.Fatalf("insert into adapted table failed: %v", err)
+	}
+	var id int64
+	if err := db.Raw(`SELECT id FROM orders LIMIT 1`).Scan(&id).Error; err != nil || id != 1 {
+		t.Fatalf("expected auto-increment id=1, got id=%d err=%v", id, err)
+	}
+}

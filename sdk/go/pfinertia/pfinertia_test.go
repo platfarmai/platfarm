@@ -363,3 +363,24 @@ func TestFlashValidationCookies_And303Redirects(t *testing.T) {
 		t.Fatalf("unexpected standard Location response: code=%d hdr=%q", locStdW.Code, locStdW.Header().Get("Location"))
 	}
 }
+
+func TestMountConsoleHandlesBothSlashAndNoSlash(t *testing.T) {
+	eng := New(Config{
+		RootTitle: "Console",
+		BasePath:  "/api/demo/console",
+		HeadHTML:  DefaultPFUIHead,
+	})
+	r := gin.New()
+	eng.MountConsole(r, func(c *gin.Context) {
+		eng.Render(c, "Console/Index", Props{"ok": true})
+	})
+
+	for _, u := range []string{"/api/demo/console", "/api/demo/console/"} {
+		req := httptest.NewRequest(http.MethodGet, u, nil)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "/platform/ui/v1/pf-ui.js") {
+			t.Fatalf("GET %s failed: status=%d body=%s", u, w.Code, w.Body.String())
+		}
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,6 +14,21 @@ import (
 
 	"gorm.io/gorm"
 )
+
+var (
+	rePgSerialPK   = regexp.MustCompile(`(?i)\b(BIGSERIAL|SERIAL)\s+PRIMARY\s+KEY\b`)
+	rePgTimestampt = regexp.MustCompile(`(?i)\bTIMESTAMPTZ\b`)
+	rePgJSONB      = regexp.MustCompile(`(?i)\bJSONB\b`)
+	rePgNowFunc    = regexp.MustCompile(`(?i)\bNOW\(\)`)
+)
+
+func adaptSQLForSQLite(sqlText string) string {
+	out := rePgSerialPK.ReplaceAllString(sqlText, "INTEGER PRIMARY KEY AUTOINCREMENT")
+	out = rePgTimestampt.ReplaceAllString(out, "TIMESTAMP")
+	out = rePgJSONB.ReplaceAllString(out, "TEXT")
+	out = rePgNowFunc.ReplaceAllString(out, "CURRENT_TIMESTAMP")
+	return out
+}
 
 const migrationsTableDDL = `CREATE TABLE IF NOT EXISTS schema_migrations (
 	version    INTEGER PRIMARY KEY,
@@ -136,7 +152,11 @@ func MigrateSQLContext(ctx context.Context, db *gorm.DB, sqlFS fs.FS, dir string
 			return fmt.Errorf("pform: read migration %q: %w", filePath, err)
 		}
 
-		stmts := splitSQLStatements(string(rawSQL))
+		sqlText := string(rawSQL)
+		if db.Dialector != nil && db.Dialector.Name() == "sqlite" {
+			sqlText = adaptSQLForSQLite(sqlText)
+		}
+		stmts := splitSQLStatements(sqlText)
 		err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var innerCount int64
 			if err := tx.Raw("SELECT COUNT(1) FROM schema_migrations WHERE version = ?", mf.version).
