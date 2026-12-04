@@ -36,7 +36,7 @@
 ### 2.2 Ready-to-Install Official Plugins (`platfarmai/market-index` & `platfarmai/demos`)
 
 - **`svc-pay`** (`E:\work\demos\incubating\svc-pay`, `/api/pay`): Unified Collect, Refund (anti-over-refund two-phase lock), Transfer/Payout, and Active Query across **Stripe, PayPal, WeChat Pay v3, Alipay, EPay, and Sandbox**.
-- **`svc-crypto`** (`E:\work\demos\incubating\svc-crypto`, `/api/crypto`) + `sdk/go/pfcrypto`: Bi-directional API payload encryption (ECDH P-256 / PSK + HKDF-SHA256 + AES-256-GCM), zero-code full-ciphertext gateway tunnel (`POST /api/crypto/tunnel`), anti-replay nonce guard, and smooth key rotation.
+- **`svc-crypto`** (`E:\work\demos\incubating\svc-crypto`, `/api/crypto`) + `sdk/go/pfcrypto`: Bi-directional API payload encryption (ECDH P-256 / PSK + HKDF-SHA256 + AES-256-GCM), zero-code full-ciphertext gateway tunnel (`POST /api/crypto/tunnel`), anti-replay nonce guard, smooth key rotation, and **North-South encrypted × East-West internal plaintext zero-overhead fast path**.
 - **`svc-cms`** (`E:\work\platfarm-cms`, `/api/cms`): Editorial CMS with `admin / editor / author` roles & publish workflow.
 - **`svc-gitpulse`** (`/api/gitpulse`), **`svc-vision`** (`/api/vision`), **`svc-ads`** (`/api/ads`): Available via `pctl market search` or [https://platfarmai.github.io/market-index/](https://platfarmai.github.io/market-index/).
 
@@ -123,3 +123,4 @@ Located at `sdk/go/pfinertia` + `templates/web-inertia-vue` (auto-wired by `pctl
 3. **Zero-Downtime Operations**: Use `pctl install <dir|image>`, `pctl enable|disable <id>`, and `pctl reload` (updates Kong memory via `:8001/config` without restarting gateway containers).
 4. **Outbound Proxy**: Overseas APIs (`Stripe`, `OpenAI`, `GitHub`, etc.) use `runtime.outbound_proxy: optional` (first-party) or `permissions.egress: [...]` (third-party Squid allowlist auto-chained to `PF_OUTBOUND_PROXY`), while domestic endpoints (`*.cn`, WeChat Pay, Alipay) connect directly.
 5. **Self-Contained OCI Image**: Always include `COPY service.yaml /.platfarm/plugin.yaml` (or `plugin.yaml`) and `/contract-test` in `Dockerfile` so the image can be installed anywhere via `pctl install ghcr.io/<org>/<svc>:<tag>`.
+6. **North-South Public Ciphertext × East-West Internal Plaintext**: Enforce API payload encryption (`svc-crypto` or `pfcrypto.Config{RequireExternalEncryption: true}`) ONLY on external public traffic arriving through Kong (`:18000`). Internal `core-net` microservice-to-microservice calls (direct private peers or RS256-verified `tokenType="service"` JWTs) automatically bypass encryption and response buffering to eliminate CPU and serialization overhead. See [`docs/architecture-overview.zh-CN.md`](docs/architecture-overview.zh-CN.md) for visual topology & logic diagrams.

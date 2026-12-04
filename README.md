@@ -7,11 +7,11 @@
 
 [![CI](https://github.com/platfarmai/platfarm/actions/workflows/ci.yml/badge.svg)](https://github.com/platfarmai/platfarm/actions/workflows/ci.yml)
 [![Release Images](https://github.com/platfarmai/platfarm/actions/workflows/release-images.yml/badge.svg)](https://github.com/platfarmai/platfarm/actions/workflows/release-images.yml)
-[![Polyglot](https://img.shields.io/badge/Services-Go%20%7C%20Rust%20%7C%20Python%20%7C%20PHP-6366F1)](#51-track-1-scaffold-polyglot-full-stack-services-in-30-seconds)
+[![Polyglot](https://img.shields.io/badge/Services-Go%20%7C%20Rust%20%7C%20Python%20%7C%20PHP-6366F1)](#61-track-1-scaffold-full-stack-or-polyglot-services-in-30-seconds)
 [![AI Engine](https://img.shields.io/badge/AI%20Center-API%20Gateway%20%2B%20Web%20CLI%20PTY-10B981)](#1-why-platfarm)
-[![Scale](https://img.shields.io/badge/Deploy-Single%20Node%20→%20Multi--Host%20→%20K8s-0EA5E9)](#4-multi-machine-deployment-zero-code-change-scaling)
+[![Scale](https://img.shields.io/badge/Deploy-Single%20Node%20→%20Multi--Host%20→%20K8s-0EA5E9)](#5-multi-machine-deployment-zero-code-change-scaling)
 
-**English** · [简体中文](README.zh-CN.md) · [Docs Hub](docs/README.md) · [Scaling & Proxy Guide](docs/scaling-and-proxy-guide.md) · [Technical Reference](docs/technical-reference.md) · [**Plugin Marketplace**](https://platfarmai.github.io/market-index/) · [Plugin Incubator (Demos)](https://github.com/platfarmai/demos)
+**English** · [简体中文](README.zh-CN.md) · [**Visual Architecture & Logic Diagrams (ZH)**](docs/architecture-overview.zh-CN.md) · [Scaling & Proxy Guide](docs/scaling-and-proxy-guide.md) · [Technical Reference](docs/technical-reference.md) · [**Plugin Marketplace**](https://platfarmai.github.io/market-index/) · [Plugin Incubator (Demos)](https://github.com/platfarmai/demos)
 
 </div>
 
@@ -19,36 +19,41 @@
 
 ## 1. Why PlatFarm?
 
-LLMs can write a microservice in minutes, yet turning a dozen services into a **production-ready, monetizable, multi-machine platform** still takes months of rebuilding gateways, auth, RBAC, config servers, audit trails, billing ledgers, and admin dashboards.
+LLMs can write a microservice in minutes, yet turning a dozen services into a **production-ready, monetizable, multi-machine platform** still takes months of rebuilding gateways, auth, OAuth brokers, RBAC, config servers, audit trails, billing ledgers, payment rails, anti-tamper API encryption, and admin dashboards.
 
 **PlatFarm ships that entire 80% enterprise foundation out of the box so your team focuses purely on product logic:**
 
 | Core Advantage | What You Get Out of the Box |
 | :--- | :--- |
-| **🏢 13 Production Capability Services** | Multi-tenant identity, 2FA user center, OAuth login, cross-service role grants, **hot config & secret vault (two-way Nacos / Apollo compatible)**, **cluster-wide compliance audit**, **multi-tenant credit wallet & metering ledger**, S3 presigned files, reliable notifications, Cron/async jobs, partner OpenAPI quotas, and webhook data hub. |
-| **🤖 API + CLI Dual-Engine AI Center** | Combines a protocol-translating **LLM API Gateway** (smart direct/proxy split-routing per provider) with an **on-demand AI CLI Sandbox** — click to install `Claude Code`, `Codex`, `Antigravity`, or `Grok` in the dashboard, sign in via an embedded browser `xterm.js` PTY terminal, and keep everything intact across container upgrades. |
-| **🌐 Built-In Outbound Proxy Infrastructure** | First-class egress proxy module supporting bundled Mihomo/Clash (`--profile proxy`), host/shared Clash reuse, or dedicated cluster egress gateways — with automatic `NO_PROXY` synthesis so internal traffic never misfires. |
-| **🛡️ Zero-Trust Sandbox & Unified SSO Shell** | Single external gateway port (`:18000`) with zero exposed internal ports; third-party plugins run in isolated L2 networks + dedicated DB + domain-allowlisted Squid proxies; all admin UIs share light/dark theming and seamless same-origin Cookie SSO. |
+| **🏢 13 Production Capability Services** | Multi-tenant identity, 2FA user center, **universal OAuth2/OIDC federation (Google / Discord / GitHub / WeChat / Feishu + zero-code custom OIDC + external URL HMAC/AES redirect broker)**, cross-service role grants, **hot config & secret vault (two-way Nacos / Apollo interop)**, compliance audit, credit wallet, S3 presigned files, notifications, crash-healing jobs, partner OpenAPI quotas, and webhook hub. |
+| **🔐 North-South Ciphertext × East-West Plaintext** | Full-ciphertext anti-replay tunnel (`svc-crypto`) + native Go middleware (`sdk/go/pfcrypto` using ECDH P-256 / PSK + AES-256-GCM + Timestamp/Nonce replay guard). **External public traffic is encrypted against sniffing/replay, while internal `core-net` microservice calls automatically take a zero-overhead plaintext fast path.** |
+| **🗄️ Single-DB Multi-Schema Auto-Isolation** | Requires only **one PostgreSQL database** (`DATABASE_URL`) per instance — `pform` automatically creates and isolates a dedicated schema (`?search_path=svc_<name>`) per service on startup, while still allowing seamless `<SVC>_DATABASE_URL` physical DB overrides for hot services. |
+| **🤖 API + CLI Dual-Engine AI Center** | Combines a protocol-translating **LLM API Gateway** (domestic direct × overseas proxy split-routing) with an **on-demand AI CLI Sandbox** — install `Claude Code`, `Codex`, `Antigravity`, or `Grok` from the dashboard, sign in via an embedded browser `xterm.js` PTY terminal, and preserve credentials across container upgrades. |
+| **🛡️ Zero-Trust Sandbox & Static Marketplace** | Single external gateway port (`:18000`); third-party plugins run in isolated L2 networks + dedicated DB + domain-allowlisted Squid proxies; static marketplace supports **CDN + Git Raw automatic failover** with ready-to-install `svc-pay`, `svc-crypto`, `svc-cms`, and more. |
 
-### Platform Architecture Overview
+---
+
+## 2. Architecture Topology & Core Logic Diagrams
+
+### 2.1 Overall Platform & Ecosystem Topology
 
 ```mermaid
 flowchart TB
-    User["Browsers / Mobile Apps / OpenAPI Partners"] -->|":18000 Single External Entry"| GW["Kong DB-less Gateway<br/>RS256 Auth · Redis Revocation · Rate Limit · Zero-Downtime Reload"]
+    User["Browsers / Mobile Apps / External Partners"] -->|":18000 Single Ingress (HTTPS / Encrypted Envelope)"| GW["Kong DB-less Gateway · RS256 Auth · Redis Revocation · Rate Limit · <50ms Reload"]
 
-    subgraph Core["Stateless Core Network (Seamless Single-Host → Multi-Host → K8s)"]
-        Auth["auth Identity Core & console Unified Shell<br/>Multi-Tenant SSO · Visual Plugin Store · Health & Logs"]
-        Suite["13 Built-In Capability Services<br/>Users/OAuth/Grants · Config(Nacos/Apollo)/Audit/Billing · File/Notify/Jobs/OpenAPI/AI"]
-        Data[("PostgreSQL (Isolated pf_* DB per Service)<br/>Redis · S3/MinIO · Prometheus/Loki/Grafana")]
+    subgraph Core["Stateless Core Network core-net (East-West Plaintext Fast Path)"]
+        Auth["auth Identity Core & console Unified Shell (Multi-Tenant Cookie SSO · Plugin Store)"]
+        Suite["13 Built-In Services: Users · Universal OAuth Broker · Grants · Config(Nacos/Apollo) · Audit · Billing · File · Notify · Jobs · OpenAPI · AI"]
+        Data[("Single PostgreSQL with Auto Per-Service Schemas (svc_*) + Optional Dedicated DB · Redis · S3/MinIO")]
     end
 
     subgraph AIAndProxy["Optional Isolated Profiles (--profile proxy / --profile ai-cli)"]
-        CLI["ai-cli-worker Sandbox<br/>On-Demand CLI Install + Browser PTY Login<br/>Persistent Volume Across Upgrades"]
-        Proxy["outbound-proxy Network<br/>Smart Direct × Overseas Split Routing"]
+        CLI["ai-cli-worker Sandbox (On-Demand CLI Install + Browser PTY Login · Persistent Volume)"]
+        Proxy["outbound-proxy Network (Domestic Direct × Overseas Proxy Split Routing)"]
     end
 
-    subgraph Market["Hot-Pluggable Plugin Sandbox (net-plugin-*)"]
-        Plugin["Business / Marketplace Plugins<br/>(e.g., platfarm-cms / 3rd-Party Apps)"]
+    subgraph Market["Hot-Pluggable Plugin Sandbox & Ecosystem (net-plugin-* & market-index)"]
+        Plugin["Official & 3rd-Party Plugins (svc-pay · svc-crypto · svc-cms · Custom Apps)"]
         SandboxInfra[("Dedicated plugin-pg + Squid Domain Allowlist")]
     end
 
@@ -60,26 +65,81 @@ flowchart TB
     SandboxInfra -.->|"Allowlist-Checked Chaining"| Proxy
 ```
 
+### 2.2 Traffic Security Boundary: North-South Encrypted × East-West Zero-Overhead Plaintext
+
+Public internet traffic faces packet capture and replay attacks, whereas internal `core-net` calls execute thousands of times per second inside an isolated container network. PlatFarm terminates payload encryption at the boundary so **internal service-to-service traffic incurs zero buffering and zero AES-GCM CPU cost**:
+
+```mermaid
+flowchart LR
+    subgraph PublicNet["Untrusted External Network (North-South)"]
+        ExtClient["Browser / Mobile App / Partner"]
+    end
+
+    subgraph Boundary["Ingress & Crypto Termination Boundary"]
+        KongGW["Kong :18000 (Injects X-Forwarded-*)"]
+        Tunnel["svc-crypto Tunnel or pfcrypto.Middleware"]
+    end
+
+    subgraph InternalNet["Isolated Container Network core-net (East-West)"]
+        SvcA["Service A (e.g. svc-pay / svc-order)"]
+        SvcB["Service B (e.g. svc-billing / svc-audit)"]
+    end
+
+    ExtClient -->|"ECDH P-256 / PSK + AES-256-GCM + Nonce Replay Guard"| KongGW
+    KongGW -->|"Enforces or Decrypts External Envelope"| Tunnel
+    Tunnel -->|"Decrypted JSON"| SvcA
+    SvcA -->|"Direct Private Peer or Verified RS256 service JWT → Plaintext Fast Path!"| SvcB
+    SvcB -->|"Native JSON Response (Zero Buffer Copy / Zero Crypto CPU)"| SvcA
+```
+
+### 2.3 Data Isolation: Single-DB Multi-Schema Default + On-Demand Dedicated DB Split
+
+```mermaid
+flowchart LR
+    Env["Single Root DATABASE_URL"] --> PCTL["pctl sync Injects PF_SHARED_DATABASE_URL + PF_DB_SCHEMA=svc_<name>"]
+    PCTL --> DSN{"Explicit <SVC>_DATABASE_URL Set?"}
+    DSN -->|"No (Zero-Ops Default)"| Shared["Shared DB ?search_path=svc_<name> · pform.Open Auto-Creates Schema"]
+    DSN -->|"Yes (High-Throughput Split)"| Split["Zero-Code Override to Dedicated DB / RDS"]
+    Shared & Split --> Lock["Per-(DB, Schema) pg_advisory_lock Safe Migrations · 100% Table Isolation"]
+```
+
+### 2.4 Universal OAuth2/OIDC & Allowlisted External URL Redirect Broker
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant User as Browser
+    participant ExtApp as 3rd-Party External App (Optional)
+    participant OAuth as svc-oauth (/api/oauth)
+    participant IdP as Google / Discord / GitHub / WeChat / Feishu / Custom OIDC
+    participant Auth as Platform auth Core
+
+    User->>OAuth: Start Login (Default Internal SSO, or Allowlisted client_id + redirect_uri)
+    OAuth->>IdP: Smart Egress Routing (Domestic Direct × Overseas via Outbound Proxy)
+    IdP-->>OAuth: Standardized External Identity Profile
+    alt Default Mode: In-System Application SSO
+        OAuth->>Auth: POST /internal/auth/external-login
+        Auth-->>User: Issue Same-Origin SSO Session
+    else Broker Mode: External Allowlisted URL Redirect
+        OAuth-->>ExtApp: 302 Redirect with AES-256-GCM Payload + HMAC-SHA256 Sig + One-Time Ticket
+        ExtApp->>OAuth: Verify Locally or Exchange via POST /api/oauth/external/verify
+    end
+```
+
 ---
 
-## 2. Built for Production Stability (6 Reliability Guarantees)
-
-Every PlatFarm component is engineered for multi-replica concurrency, fault isolation, and zero-downtime operations:
+## 3. Built for Production Stability (6 Reliability Guarantees)
 
 1. **Zero-Downtime Hot-Plugging (`<50ms`)**: Installing, toggling, or removing plugins attaches isolated networks dynamically and pushes routes to Kong in-memory (`:8001/config`) — **zero gateway restarts and zero dropped HTTP or streaming LLM connections**.
-2. **Mandatory Blue-Green Contract Gate**: Every service or plugin must pass automated contract verification (unauthenticated `401` / valid `200` / tampered `401`) inside its live container before traffic is routed to it; failures are automatically isolated.
-3. **Crash-Healing Async Queues**: Job and notification workers use **two-phase lease claiming** (network I/O runs strictly outside DB transactions to protect connection pools) and automatically reclaim tasks from crashed workers within 2 minutes.
-4. **Row-Locked Idempotent Billing & Safe Migrations**: Credit deductions execute under database row locks (`FOR UPDATE`) with mandatory `Idempotency-Key` deduplication — preventing double charges or negative balances under concurrency. Startup migrations coordinate via PostgreSQL `pg_advisory_lock`.
-5. **High-Availability Config Fallback**: When `svc-config` bridges to external Nacos or Apollo clusters, it maintains a local PostgreSQL mirror cache so services keep running smoothly even during upstream outages.
-6. **Strict Blast-Radius Containment**: Every service owns an isolated `pf_*` database, while untrusted plugins are physically separated from core databases and capped by container memory/CPU limits.
+2. **Mandatory Blue-Green Contract Gate**: Every service or plugin must pass automated contract verification (unauthenticated `401` / valid `200` / tampered `401`) inside its live container before traffic cutover.
+3. **Crash-Healing Async Queues**: Job and notification workers use **two-phase lease claiming** (`FOR UPDATE SKIP LOCKED`, network I/O strictly outside DB transactions) and reclaim tasks from crashed nodes within 2 minutes.
+4. **Row-Locked Wallet & Anti-Over-Refund Payments**: `svc-billing` enforces `FOR UPDATE` row locks + mandatory `Idempotency-Key`; `svc-pay` uses two-phase refund reservation locks so concurrent retries never double-charge or over-refund.
+5. **Dual High-Availability Fallbacks**: `svc-config` mirrors external Nacos / Apollo configs in local PostgreSQL; `pctl market` fetches plugin indexes from **GitHub Pages CDN first with automatic Git Raw failover**.
+6. **Schema & Sandbox Blast-Radius Containment**: Core services isolate inside dedicated PostgreSQL schemas (splittable into dedicated DBs anytime), while third-party plugins are physically separated onto `plugin-pg` and capped by Cgroup limits.
 
 ---
 
-## 3. Single-Machine Usage (Up and Running in 3 Minutes)
-
-All you need is a Linux/macOS/Windows machine with Docker (2 vCPU / 4 GB RAM minimum; no Go, Node, or Python required on the host).
-
-### 3.1 Standard All-in-One Startup
+## 4. Single-Machine Usage (Up and Running in 3 Minutes)
 
 ```bash
 git clone --recurse-submodules https://github.com/platfarmai/platfarm.git platfarm && cd platfarm
@@ -87,72 +147,52 @@ cp .env.example .env
 docker compose --profile bundled-db --profile bundled-s3 up -d --build
 ```
 
-Open the unified admin console in your browser:
-- **Console URL**: **`http://localhost:18000/platform/console/`** (default seed admin: `admin / admin123`)
-- Switch across **Users, Role Grants, Dynamic Config, Compliance Audit, Billing Wallet, Jobs, OpenAPI, AI Center, and Plugin Marketplace** from one sidebar with automatic single sign-on.
-
-### 3.2 Enable Outbound Proxy + AI CLI Browser Workbench (Optional)
-
-Need outbound proxy routing or interactive CLI agents (`Claude Code`, `Codex`, `Antigravity`, `Grok`)?
-
-```bash
-# Optional: configure bundled Mihomo proxy (or point PF_OUTBOUND_PROXY in .env to an existing proxy)
-cp deploy/proxy/config.example.yaml deploy/proxy/config.yaml
-
-docker compose --profile bundled-db --profile bundled-s3 --profile proxy --profile ai-cli up -d --build
-```
-
-Navigate to **`AI Center → CLI Workbench & Web Console`**:
-1. Click **Install** on only the official CLIs you want (persisted in `pf-ai-cli-data` — **never lost when upgrading containers**);
-2. Click **`🔑 Web Terminal Login`** to complete OAuth / Device-Code login directly in the browser (auth links and device codes are automatically extracted into one-click buttons).
-
-> **Image-Only Mode (No Source Clone)**: Download the standalone [`pctl` binary](https://github.com/platfarmai/pctl/releases), run `pctl init`, and launch `deploy/compose.release.yml`. See [Docker Compose Quickstart](docs/docker-compose-quickstart.md).
+- **Unified Admin Console**: **`http://localhost:18000/platform/console/`** (seed admin: `admin / admin123`)
+- Optional outbound proxy + browser AI CLI workbench (`Claude Code`, `Codex`, `Antigravity`, `Grok`):
+  ```bash
+  cp deploy/proxy/config.example.yaml deploy/proxy/config.yaml
+  docker compose --profile bundled-db --profile bundled-s3 --profile proxy --profile ai-cli up -d --build
+  ```
 
 ---
 
-## 4. Multi-Machine Deployment (Zero-Code-Change Scaling)
-
-As traffic grows, PlatFarm scales across cores and servers **without rewriting code or embedding service-discovery SDKs**:
+## 5. Multi-Machine Deployment (Zero-Code-Change Scaling)
 
 | Stage | How to Scale | What Happens Under the Hood |
 | :--- | :--- | :--- |
-| **① Multi-Replica on One Host** | `docker compose up -d --scale svc-ai=4 --scale svc-jobs=3` | Shares Redis rate-limits/revocations and caps per-replica DB pools automatically. |
-| **② Multi-Server Cluster**<br/>*(No Kubernetes Needed)* | 1. Point DB/Redis/S3 in `.env` to RDS or dedicated storage hosts;<br/>2. Run stateless service containers across worker VMs;<br/>3. Declare node IPs on the gateway host (e.g. `SVC_AI_UPSTREAMS=10.0.1.11:8080,10.0.1.12:8080`) and run **`pctl sync && pctl reload`**. | Generates Kong upstream load-balancing pools with **passive circuit-breaking healthchecks** — dead hosts are ejected in seconds and new hosts join with zero downtime. Add extra `ai-cli-worker` hosts to scale CLI throughput linearly. |
-| **③ Kubernetes Cluster** | Apply [`deploy/k8s/`](deploy/k8s/README.md) manifests | Same images and `service.yaml` manifests run unchanged on K8s with 25-second graceful `SIGTERM` connection draining. |
-
-> Full step-by-step cluster & proxy setup: **[Multi-Host Scaling, Outbound Proxy & AI CLI Guide](docs/scaling-and-proxy-guide.md)**.
+| **① Multi-Replica on One Host** | `docker compose up -d --scale svc-ai=4 --scale svc-jobs=3` | Shares Redis rate-limits/revocations, caps per-replica DB pools, and serializes schema migrations via `pg_advisory_lock`. |
+| **② Multi-Server Cluster**<br/>*(No Kubernetes Needed)* | 1. Point `DATABASE_URL` / `PF_REDIS_URL` in `.env` to RDS or storage hosts;<br/>2. Run stateless service containers across worker VMs;<br/>3. Declare node IPs on the gateway host (e.g. `SVC_AI_UPSTREAMS=10.0.1.11:8080,10.0.1.12:8080`) and run **`pctl sync && pctl reload`**. | Generates Kong upstream load-balancing pools with **passive circuit-breaking healthchecks** — dead hosts are ejected in seconds and new hosts join with zero downtime. |
+| **③ Kubernetes Cluster** | Apply [`deploy/k8s/`](deploy/k8s/README.md) manifests | Same images and `service.yaml` manifests run unchanged on K8s with 25-second graceful `SIGTERM` draining. |
 
 ---
 
-## 5. Extending Services & Plugin Ecosystem
+## 6. Extending Services & Plugin Ecosystem
 
-### 5.1 Track 1: Scaffold Polyglot Full-Stack Services in 30 Seconds
+### 6.1 Track 1: Scaffold Full-Stack or Polyglot Services in 30 Seconds
 
-Generate a Go, Rust, Python, or PHP service pre-wired with JWT verification and contract tests, and pair it with `web-inertia-vue` for an instant theme-synced admin UI:
+Generate a standalone full-stack project pre-wired with `pfauth` + `pform` (multi-schema Postgres + `:memory:` SQLite unit tests) + `pfinertia` + Vue 3 + `pf-ui` while keeping the core repository clean:
 
 ```bash
-./tools/pctl/pctl new svc-order                    # Go default; or --lang rust | py | php
-cp -r templates/web-inertia-vue services/svc-order/web
-./tools/pctl/pctl sync && docker compose up -d --build svc-order && ./tools/pctl/pctl reload
+# Recommended: full-stack Go + ORM + Inertia Vue 3 admin UI in an external repo
+./tools/pctl/pctl new svc-order --full --out ../my-app/svc-order
+
+# Or minimal polyglot API service (go | rust | py | php)
+./tools/pctl/pctl new svc-worker --lang rust --out ../my-app/svc-worker
+
+# Hot-install onto a running PlatFarm instance with zero downtime
+./tools/pctl/pctl install ../my-app/svc-order
 ```
 
-### 5.2 Track 2: Visual Plugin Marketplace & Free Circulation
+### 6.2 Track 2: Official Marketplace Plugins Ready to Install
 
-- **1-Click Hot Install in Console**: Browse **`/platform/console/` → Plugin Marketplace**, inspect green/yellow/orange permission scores, and hot-install or toggle plugins live.
-- **Direct OCI Image Install & Federated Registries**:
-  - Ship private plugins without public listing via self-contained OCI images: `pctl install ghcr.io/your-org/svc-erp:1.0.0`;
-  - Combine official and private enterprise registries via `PF_MARKET_REGISTRIES`.
-- **Built-In Monetization**: Plugins declare `svc-billing:charge` to meter and deduct tenant credits atomically.
-
-### 5.3 Track 3: Incubator → Standalone Suite → Marketplace Lifecycle
-
-Vertical business applications live cleanly outside the platform core:
-- 🧪 **[platfarmai/demos](https://github.com/platfarmai/demos) (Official Incubator & Reference Apps)**: Houses incubating vertical plugins and full-stack showcases (such as AI NVR `svc-vision` and engineering analytics `svc-gitpulse`).
-- 🚀 **[platfarmai/platfarm-cms](https://github.com/platfarmai/platfarm-cms) (Graduated Standalone Suite)**: Matured plugins graduate into dedicated repositories and distribute through **[platfarmai/market-index](https://github.com/platfarmai/market-index)**.
+Install from **`/platform/console/` → Plugin Marketplace** or via `pctl market install <id>`:
+- 💳 **`svc-pay`**: Unified Collect, two-phase Refund, Transfer/Payout, and Active Query across **Stripe, PayPal, WeChat Pay v3, Alipay, EPay, and Sandbox**.
+- 🔐 **`svc-crypto`**: Zero-code full-ciphertext gateway tunnel (`/api/crypto/tunnel`), ECDH P-256 key rotation, PSK channels, and live browser WebCrypto sandbox.
+- 📝 **`svc-cms`** · 📊 **`svc-gitpulse`** · 🎥 **`svc-vision`** · 📢 **`svc-ads`**.
 
 ---
 
-## 6. All 13 Built-In Services & Deep-Dive Documentation
+## 7. All 13 Built-In Services & Deep-Dive Documentation
 
 <details>
 <summary><b>Click to expand: Full list of 13 built-in capability services</b></summary>
@@ -161,14 +201,14 @@ Vertical business applications live cleanly outside the platform core:
 
 | Domain | Service | Mount | Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Identity & Access** | `auth` (Core) | `/auth` | Multi-tenant auth, RS256 JWT issuance/rotation/revocation, JWKS, service credentials |
+| **Identity & Access** | `auth` (Core) | `/auth` | Multi-tenant auth, RS256 JWT issuance/rotation/revocation, JWKS, `service` credentials |
 | | `svc-users` | `/api/users` | Self-registration, email verification, password reset, TOTP 2FA, user admin UI |
-| | `svc-oauth` | `/api/oauth` | GitHub / WeChat federated OAuth login & zero-config local mock provider |
+| | `svc-oauth` | `/api/oauth` | **Google / Discord / GitHub / WeChat / Feishu + zero-code custom OIDC/OAuth2 + external URL HMAC/AES redirect broker** |
 | | `svc-grants` | `/api/grants` | Centralized cross-service business role assignment |
 | **Governance & Billing** | `svc-config` | `/api/config` | Multi-tenant hot config & AES-GCM secret vault (**two-way Nacos / Apollo interop**) |
 | | `svc-audit` | `/api/audit` | Cluster-wide append-only compliance audit ledger |
-| | `svc-billing` | `/api/billing` | Multi-tenant credit wallet, top-ups, and idempotent atomic usage charging |
-| **Shared Platform** | `svc-file` | `/api/file` | S3/MinIO presigned upload/download, leader-locked orphan sweeper, encrypted responses |
+| | `svc-billing` | `/api/billing` | Multi-tenant credit wallet, top-ups, and row-locked idempotent usage charging |
+| **Shared Platform** | `svc-file` | `/api/file` | S3/MinIO presigned upload/download & leader-locked orphan sweeper |
 | | `svc-notify` | `/api/notify` | Reliable email / webhook / inbox delivery via two-phase lease outbox |
 | | `svc-jobs` | `/api/jobs` | Async job queue & Cron scheduler with crashed-worker lease recovery |
 | | `svc-openapi` | `/api/openapi` | Partner app credentials, scope gates, and daily quota metering |
@@ -180,6 +220,6 @@ Vertical business applications live cleanly outside the platform core:
 
 ### Deep-Dive Technical Documentation
 
-- 📘 **[Technical Contract & Internals Reference](docs/technical-reference.md)**: `/auth` wire protocol, JWT verification, full `service.yaml` schema, `pctl` CLI reference, Nacos/Apollo compatibility endpoints, and shared SDKs.
-- 📗 **[Multi-Host Scaling, Outbound Proxy & AI CLI Guide](docs/scaling-and-proxy-guide.md)**: Multi-replica `--scale`, multi-server `*_UPSTREAMS` clusters, Kubernetes, outbound proxy modes, and Web Console CLI setup.
-- 📙 **[Adding a Service in 5 Steps](docs/adding-a-service.md)** · **[Inertia + Vue 3 Admin Scaffold](templates/web-inertia-vue/README.md)** · **[Architecture & 17 ADRs](docs/architecture-v2.md)** · **[Docs Hub](docs/README.md)**.
+- 🗺️ **[Visual Architecture & Core Logic Blueprint (ZH)](docs/architecture-overview.zh-CN.md)**: Full 4-layer topology, North-South crypto vs East-West plaintext decision tree, Single-DB Multi-Schema flow, OAuth broker, anti-over-refund sequences, and `<50ms` hot-plug lifecycle.
+- 📘 **[Technical Contract & Internals Reference](docs/technical-reference.md)**: `/auth` wire protocol, JWT verification, `service.yaml` schema, `pctl` CLI reference, Nacos/Apollo compatibility, and shared SDKs (`pfauth`, `pform`, `pfinertia`, `pfcrypto`).
+- 📗 **[Multi-Host Scaling, Outbound Proxy & AI CLI Guide](docs/scaling-and-proxy-guide.md)** · **[AI Agent & Developer Blueprint (`AGENTS.md`)](AGENTS.md)** · **[Docs Hub](docs/README.md)**.

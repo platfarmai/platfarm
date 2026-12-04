@@ -44,7 +44,7 @@
 | **网关挂载** | `mount.path`, `strip_path`, `public_routes`, `admin_routes`, `website` | 禁止占用保留前缀 `/auth`、`/platform`、`/internal`、`/docs`；`website: true` 独占根路径 `/` |
 | **认证与授权** | `auth.required`, `accept_service_tokens`, `roles`, `exposes.scopes`, `open_api` | L1 网关验签、L2 网关 Scope/Admin 拦截、L3 业务细粒度语义 |
 | **运行与代理** | `runtime.port`, `health`, `healthcheck`, `drain_seconds`, `outbound_proxy`, `extra_networks`, `env` | `outbound_proxy: optional\|required` 自动接入 `proxy-net` 并合成防误伤 `NO_PROXY`（仅限第一方） |
-| **数据隔离** | `data.database`, `data.table_prefix` | 强制 `pf_` 前缀一服务一库；第一方服务必须附带 `migrations/*.sql` |
+| **数据隔离** | `data.database`, `data.schema`, `data.table_prefix` | 默认共享单实例 `DATABASE_URL` 并按服务自动隔离独立 PostgreSQL Schema（`?search_path=svc_<name>`）；支持显式 `<SVC>_DATABASE_URL` 无缝覆盖独立物理库 |
 | **第三方沙箱** | `source.image`, `source.digest`, `permissions.needs_identity`, `permissions.calls`, `permissions.egress`, `resources` | 镜像 Digest + Cosign 锁定；出网仅允许走 Squid 域名白名单代理 |
 | **内嵌管理台** | `admin_ui.path`, `embed`, `title`, `icon` | 自动注册进 `/platform/console/` 左侧栏，享受同源免二次登录 |
 
@@ -68,7 +68,7 @@
 | 命令 | 说明 |
 | :--- | :--- |
 | `pctl init [dir]` | 无源码部署（Path B）初始化：生成 `.keys/` 密钥对与最小 `gateway/kong.yml` |
-| `pctl new <id> [--lang go\|rust\|py\|php]` | 从模板生成第一方服务骨架（默认 Go）并注入对应语言 SDK |
+| `pctl new <id> [--full] [--lang go\|rust\|py\|php] [--out <dir>]` | 生成多语言服务或 `--full` 全栈工程（`pfauth` + `pform` + `pfinertia` + Vue 3 + `pf-ui`），支持 `--out` 输出到外部独立业务仓并自动挂载 SDK |
 | `pctl sync` | 校验全部清单 → 生成 `gateway/kong.yml`（含 `*_UPSTREAMS` 上游池）、`docker-compose.services.yml`、`gateway/egress-*.conf`、`docs/index.json` 并分发 `services/*/sdk/` |
 | `pctl reload` | 调用 Kong Admin `:8001/config` 执行声明式路由内存级零停机热重载 |
 | `pctl check [--e2e]` | 静态校验清单与 SDK 漂移；`--e2e` 在运行容器内执行契约测试三件套 |
@@ -89,8 +89,9 @@
 | 模块 | 路径 | 核心能力 |
 | :--- | :--- | :--- |
 | **Go 认证 SDK** | [`sdk/go/pfauth`](../sdk/go/pfauth) | RS256 公钥验签、多密钥轮换、通配服务白名单与 OBO 身份提取 |
-| **Go ORM SDK** | [`sdk/go/pform`](../sdk/go/pform) | GORM 封装（PostgreSQL 连接池保护 + 纯 Go SQLite 内存单测）、PostgreSQL `pg_advisory_lock` 并发迁移锁、`Repo[T]` 泛型仓储 |
-| **Go Inertia SDK** | [`sdk/go/pfinertia`](../sdk/go/pfinertia) | Gin + Inertia.js 服务端渲染适配、Vite Manifest 静态资源注入、局部重载与 Flash Cookie |
+| **Go ORM SDK** | [`sdk/go/pform`](../sdk/go/pform) | GORM 封装（单库多 Schema 自动创建与隔离 + 纯 Go `:memory:` SQLite 毫秒级单测自动适配 Postgres DDL）、`(db, schema)` 级 `pg_advisory_lock` 并发迁移锁、`Repo[T]` 泛型仓储 |
+| **Go Inertia SDK** | [`sdk/go/pfinertia`](../sdk/go/pfinertia) | Gin + Inertia.js 服务端渲染适配、`DefaultPFUIHead`、`MountConsole`、局部重载与 Flash Cookie |
+| **Go 接口加解密 SDK** | [`sdk/go/pfcrypto`](../sdk/go/pfcrypto) | ECDH P-256 + HKDF-SHA256 + AES-256-GCM 双向报文加解密与 Nonce 防重放中间件；**默认南北向公网按需/强制密文，东西向内网（私网直连或验签 `service` JWT）明文零损耗直通** |
 | **可观测与前端加解密** | [`sdk/go/metrics`](../sdk/go/metrics) · [`otelx`](../sdk/go/otelx) · [`sdk/js`](../sdk/js) | Prometheus 指标、OTLP 追踪、浏览器 WebCrypto 透明解密（`pfInstallFetch`） |
 | **多语言验签 SDK** | [`sdk/py`](../sdk/py) · [`sdk/php`](../sdk/php) · [`sdk/rust`](../sdk/rust) | Python / PHP / Rust 标准六步验签实现 |
 | **服务与全栈模板** | [`templates/`](../templates) | `go` / `rust` / `py` / `php` 后端模板 + [`web-inertia-vue`](../templates/web-inertia-vue) 全栈管理台脚手架 |
@@ -105,12 +106,12 @@ platform/auth/                唯一极薄身份底座（Go）
 platform/ai-cli-worker/       按需安装官方 CLI 与 Web Console 真 PTY 沙箱守护进程（Go + Node 22）
 platform/ui/                  零依赖统一设计系统 pf-ui（CSS 令牌 + Web Components + Tailwind）
 sdk/                          Go / JS / Python / PHP / Rust 官方共享 SDK
-services/svc-*/               13 个第一方能力服务（各自独立 pf_* 库 + migrations/ + tests/contract/）
+services/svc-*/               13 个第一方能力服务（默认共享单库独立 Schema svc_* + migrations/ + tests/contract/）
 tools/pctl/                   平台编排 CLI 与管理控制台服务端（子模块 platfarmai/pctl）
 deploy/                       镜像发布编排、出网代理配置模板、Postgres 初始化脚本与 K8s 清单
 ```
 
 1. **生成文件严禁手改**：`gateway/kong.yml` 与 `docker-compose.services.yml` 只能由清单变更 + `pctl sync` 生成（CI 自动防漂移校验）。
-2. **一服务一库强隔离**：每个服务仅连接自己的 `pf_*` 数据库，跨服务协作一律走 API。
-3. **契约不过不上线**：未通过无 Token `401` / 有效 Token `200` / 篡改 Token `401` 契约三件套的服务自动拦截。
-4. **容器运行态无状态化**：业务状态必须落入数据库、对象存储、Redis 或显式声明的专属数据卷，确保核心服务随时可多机多副本水平扩展。
+2. **一服务一 Schema/库强隔离**：每个服务默认隔离在专属 PostgreSQL Schema（或显式独立库）内，严禁跨服务直查数据库表，跨服务协作一律走内网明文高速 API。
+3. **南北向加密 × 东西向内网明文**：报文加解密仅针对经过公网网关的南北向外部调用开启，内网微服务互调（`core-net` 直连或 `service` Token）保持原生明文避免无谓 CPU 损耗。
+4. **契约不过不上线 & 容器无状态化**：未通过 `401 / 200 / 401` 契约三件套的服务自动拦截；业务状态统一落数据库、S3 或 Redis，支撑多机多副本水平扩展。

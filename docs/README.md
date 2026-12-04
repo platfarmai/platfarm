@@ -8,6 +8,7 @@
 
 | 文档 | 说明 |
 | :--- | :--- |
+| **[最新架构全景与核心链路逻辑图解](architecture-overview.zh-CN.md)** | **推荐首读**：四层总体拓扑、南北向加密 × 东西向明文判定树、单库多 Schema 隔离、OAuth 跳板、防超退与热插拔时序图 |
 | **[技术契约与内部机制参考手册](technical-reference.zh-CN.md)** · [EN](technical-reference.md) | `/auth` 完整接口、JWT 验签、`service.yaml` 全部字段、`pctl` 全命令集、Nacos/Apollo 双向互通协议与多语言 SDK |
 | **[多机分布式部署、代理网络与 AI CLI 实战指南](scaling-and-proxy-guide.zh-CN.md)** · [EN](scaling-and-proxy-guide.md) | 单机 `--scale`、多台裸机 `*_UPSTREAMS` 集群、Kubernetes、三种出网代理模式与 AI CLI 网页终端授权 |
 | [Docker Compose 快速使用说明](docker-compose-quickstart.zh-CN.md) · [EN](docker-compose-quickstart.md) | **Path A（源码构建）** 与 **Path B（拉取预构建镜像 + `pctl init`）** 一页式启动与排错指南 |

@@ -32,7 +32,7 @@ This document consolidates PlatFarm's wire contracts, manifest specification, `p
 | **Routing** | `mount.path`, `strip_path`, `public_routes`, `admin_routes`, `website` | Reserved prefixes `/auth`, `/platform`, `/internal`, `/docs` are forbidden |
 | **Access Control** | `auth.required`, `accept_service_tokens`, `roles`, `exposes.scopes`, `open_api` | Enforces L1 JWT, L2 gateway scope/admin gates, and L3 service semantics |
 | **Runtime & Proxy** | `runtime.port`, `health`, `healthcheck`, `drain_seconds`, `outbound_proxy`, `extra_networks`, `env` | `outbound_proxy: optional\|required` attaches `proxy-net` and injects auto-synthesized `NO_PROXY` (first-party only) |
-| **Data Isolation** | `data.database`, `data.table_prefix` | Enforces `pf_` per-service database isolation; first-party DB services require `migrations/*.sql` |
+| **Data Isolation** | `data.database`, `data.schema`, `data.table_prefix` | Shares single root `DATABASE_URL` by default with automatic per-service PostgreSQL schema isolation (`?search_path=svc_<name>`); supports optional `<SVC>_DATABASE_URL` dedicated DB overrides |
 | **Sandbox** | `source.image`, `source.digest`, `permissions.needs_identity`, `permissions.calls`, `permissions.egress`, `resources` | Digest + Cosign pinned; outbound traffic restricted to Squid domain allowlists |
 | **Embedded Console** | `admin_ui.path`, `embed`, `title`, `icon` | Registers in `/platform/console/` sidebar with same-origin Cookie SSO |
 
@@ -56,7 +56,7 @@ This document consolidates PlatFarm's wire contracts, manifest specification, `p
 | Command | Purpose |
 | :--- | :--- |
 | `pctl init [dir]` | Bootstrap Path B (image-only) directory with `.keys/` and minimal `gateway/kong.yml` |
-| `pctl new <id> [--lang go\|rust\|py\|php]` | Scaffold a first-party service and stage its language SDK |
+| `pctl new <id> [--full] [--lang go\|rust\|py\|php] [--out <dir>]` | Scaffold a polyglot API service or `--full` Go + `pform` + `pfinertia` + Vue 3 project (supports `--out` into standalone external repos) |
 | `pctl sync` | Validate manifests → generate `gateway/kong.yml` (including multi-host `*_UPSTREAMS`), `docker-compose.services.yml`, Squid egress configs, `docs/index.json`, and stage SDKs |
 | `pctl reload` | Push updated declarative routes to Kong `:8001/config` in-memory with zero connection drops |
 | `pctl check [--e2e]` | Static manifest & SDK drift check; `--e2e` runs contract tests inside live containers |
@@ -71,6 +71,6 @@ This document consolidates PlatFarm's wire contracts, manifest specification, `p
 
 ## 5. Shared SDKs & Engineering Rules
 
-- **Go SDKs**: [`sdk/go/pfauth`](../sdk/go/pfauth) · [`sdk/go/pform`](../sdk/go/pform) (bounded connection pools + PostgreSQL `pg_advisory_lock` migrations + pure-Go SQLite test parity) · [`sdk/go/pfinertia`](../sdk/go/pfinertia) · [`sdk/go/metrics`](../sdk/go/metrics) · [`sdk/go/otelx`](../sdk/go/otelx)
+- **Go SDKs**: [`sdk/go/pfauth`](../sdk/go/pfauth) · [`sdk/go/pform`](../sdk/go/pform) (single-DB multi-schema auto-isolation + per-schema `pg_advisory_lock` migrations + pure-Go `:memory:` SQLite DDL parity) · [`sdk/go/pfinertia`](../sdk/go/pfinertia) · [`sdk/go/pfcrypto`](../sdk/go/pfcrypto) (ECDH P-256 / PSK + AES-256-GCM + anti-replay middleware with **automatic East-West internal plaintext fast path**) · [`sdk/go/metrics`](../sdk/go/metrics) · [`sdk/go/otelx`](../sdk/go/otelx)
 - **Polyglot & Browser SDKs**: [`sdk/js`](../sdk/js) · [`sdk/py`](../sdk/py) · [`sdk/php`](../sdk/php) · [`sdk/rust`](../sdk/rust)
-- **Four Hard Rules**: (1) Never hand-edit `gateway/kong.yml` or `docker-compose.services.yml`; (2) One service, one `pf_*` database; (3) Contract-test trio (`401` / `200` / `401`) is mandatory before traffic cutover; (4) Stateless containers for horizontal scaling.
+- **Engineering Hard Rules**: (1) Never hand-edit `gateway/kong.yml` or `docker-compose.services.yml`; (2) Strict per-service schema/DB isolation (never query across another service's schema); (3) North-South public encryption vs East-West internal plaintext fast path; (4) Mandatory `401 / 200 / 401` contract gate and stateless containers for multi-host scaling.

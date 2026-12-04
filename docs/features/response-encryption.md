@@ -82,3 +82,23 @@ pfInstallFetch(() => sessionStorage.getItem("pf_data_key"));
 - **This repo path (SDK + docs):** client decrypt helper and the public wire/config contract above.
 - **pctl (`tools/pctl/crypto.go`):** generates the Kong/Lua encrypt plugin from manifests + `PF_DATA_SECRET` / `PF_CRYPTO`. Orchestrator-owned; do not edit by hand under `gateway/`.
 - **Auth:** issues `dataKey` on login (and refresh, if configured) using the same HKDF inputs as the gateway.
+
+---
+
+## 7. Bi-Directional Encryption (`svc-crypto` & `sdk/go/pfcrypto`) and East-West Plaintext Fast Path
+
+When you also need **encrypted request payloads, URL path hiding, and anti-replay protection** (or zero-cookie partner encryption):
+
+1. **Zero-Code Gateway Tunnel (`svc-crypto` plugin, `POST /api/crypto/tunnel`)**:
+   - External clients fetch an active P-256 public key via `GET /api/crypto/public/handshake`, derive directional keys (`HKDF-SHA256`), and wrap `{ method, path, headers, body }` + `ts` + `nonce` in a full-ciphertext envelope.
+   - `svc-crypto` terminates encryption at the edge and forwards **plaintext HTTP** over the isolated internal network.
+2. **In-Process Go Middleware (`sdk/go/pfcrypto`)**:
+   - Services using `pfcrypto.Middleware(pfcrypto.Config{ RequireExternalEncryption: true, AlwaysEncryptResponse: true, ... })` enforce `X-PF-Encrypted: 1` ONLY on **North-South external requests** arriving through Kong (`X-Forwarded-*` present).
+   - **East-West Internal Plaintext Rule**: Both Kong's gateway Lua plugin (`claims.tokenType ~= "access"`) and `pfcrypto.Middleware` (`IsInternalEastWestRequest`: direct private/loopback `core-net` peers without `X-Forwarded-*` headers, OR RS256-verified `pf-auth` `tokenType="service"` JWTs) **automatically bypass forced encryption and response buffering**, keeping internal microservice-to-microservice calls at native plaintext speed with zero CPU overhead.
+
+```mermaid
+flowchart LR
+    Ext["External Client (Public Network)"] -->|"ECDH / PSK + AES-256-GCM + Nonce"| Edge["Kong :18000 / svc-crypto / pfcrypto.Middleware"]
+    Edge -->|"Decrypted Business Request"| SvcA["Internal Service A"]
+    SvcA -->|"core-net Private Peer or RS256 service JWT (Plaintext Fast Path, 0 Crypto CPU)"| SvcB["Internal Service B"]
+```
