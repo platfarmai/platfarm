@@ -437,10 +437,10 @@ func TestExternalRedirectAllowlistHMACAndAESGCMAndTicketMode(t *testing.T) {
 }
 
 func TestProfileAvatarExtraErrorRedirectAndJSONTokenStyle(t *testing.T) {
+	gin.SetMode(gin.TestMode)
 	t.Setenv("OAUTH_SECRET_KEY", "test-secret-key-for-avatar-and-json-token")
 	t.Setenv("SELF_URL", "http://platfarm.test")
-	authOverride := stubAdminAuth(t)
-	defer authOverride()
+	adminJWT := setupTestAdminJWT(t)
 
 	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -482,7 +482,18 @@ func TestProfileAvatarExtraErrorRedirectAndJSONTokenStyle(t *testing.T) {
 	}))
 	defer mockUpstream.Close()
 
-	db := openTestOAuthDB(t)
+	origOverride := outboundHTTPOverride
+	outboundHTTPOverride = mockUpstream.Client()
+	defer func() { outboundHTTPOverride = origOverride }()
+
+	db, err := pform.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initOAuthDB(db); err != nil {
+		t.Fatal(err)
+	}
+	st = newStore(db)
 	r := newRouter(db)
 
 	// 1. Configure Discord & custom JSON-token OAuth2 provider + broker client
@@ -490,6 +501,7 @@ func TestProfileAvatarExtraErrorRedirectAndJSONTokenStyle(t *testing.T) {
 		raw, _ := json.Marshal(body)
 		req := httptest.NewRequest(http.MethodPut, path, bytes.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+adminJWT)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 		if w.Code != http.StatusOK {
