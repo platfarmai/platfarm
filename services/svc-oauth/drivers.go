@@ -1,0 +1,451 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+)
+
+var oidcDiscoveryCache sync.Map // issuerURL -> oidcDiscoveryDoc
+
+type oidcDiscoveryDoc struct {
+	AuthorizationEndpoint string `json:"authorization_endpoint"`
+	TokenEndpoint         string `json:"token_endpoint"`
+	UserinfoEndpoint      string `json:"userinfo_endpoint"`
+}
+
+func buildDriverFromRow(row OAuthProviderRow, secret string) (Provider, error) {
+	switch strings.ToLower(strings.TrimSpace(row.Driver)) {
+	case "wechat":
+		return &wechatProvider{
+			appID:  strings.TrimSpace(row.ClientID),
+			secret: strings.TrimSpace(secret),
+		}, nil
+	case "github":
+		scopes := strings.TrimSpace(row.Scopes)
+		if scopes == "" {
+			scopes = "read:user user:email"
+		}
+		return &githubProvider{
+			id:           row.ID,
+			clientID:     strings.TrimSpace(row.ClientID),
+			clientSecret: strings.TrimSpace(secret),
+			scopes:       scopes,
+			useProxy:     row.UseProxy,
+		}, nil
+	case "google":
+		scopes := strings.TrimSpace(row.Scopes)
+		if scopes == "" {
+			scopes = "openid email profile"
+		}
+		return &standardOAuth2Provider{
+			id:          row.ID,
+			clientID:    strings.TrimSpace(row.ClientID),
+			secret:      strings.TrimSpace(secret),
+			scopes:      scopes,
+			authURL:     firstNonEmpty(row.AuthURL, "https://accounts.google.com/o/oauth2/v2/auth"),
+			tokenURL:    firstNonEmpty(row.TokenURL, "https://oauth2.googleapis.com/token"),
+			userInfoURL: firstNonEmpty(row.UserInfoURL, "https://openidconnect.googleapis.com/v1/userinfo"),
+			idFields:    splitCSVOrDefault(row.IDField, "sub", "id"),
+			nameFields:  splitCSVOrDefault(row.NameField, "name", "email", "given_name"),
+			emailFields: splitCSVOrDefault(row.EmailField, "email"),
+			useProxy:    firstNonEmpty(row.UseProxy, "auto"),
+			authStyle:   "post",
+			extraAuth:   map[string]string{"access_type": "online"},
+		}, nil
+	case "discord":
+		scopes := strings.TrimSpace(row.Scopes)
+		if scopes == "" {
+			scopes = "identify email"
+		}
+		return &standardOAuth2Provider{
+			id:          row.ID,
+			clientID:    strings.TrimSpace(row.ClientID),
+			secret:      strings.TrimSpace(secret),
+			scopes:      scopes,
+			authURL:     firstNonEmpty(row.AuthURL, "https://discord.com/api/oauth2/authorize"),
+			tokenURL:    firstNonEmpty(row.TokenURL, "https://discord.com/api/oauth2/token"),
+			userInfoURL: firstNonEmpty(row.UserInfoURL, "https://discord.com/api/users/@me"),
+			idFields:    splitCSVOrDefault(row.IDField, "id"),
+			nameFields:  splitCSVOrDefault(row.NameField, "global_name", "username"),
+			emailFields: splitCSVOrDefault(row.EmailField, "email"),
+			useProxy:    firstNonEmpty(row.UseProxy, "auto"),
+			authStyle:   "post",
+			extraAuth:   map[string]string{"prompt": "none"},
+		}, nil
+	case "feishu":
+		return &feishuProvider{
+			id:        row.ID,
+			appID:     strings.TrimSpace(row.ClientID),
+			appSecret: strings.TrimSpace(secret),
+			scopes:    strings.TrimSpace(row.Scopes),
+			authURL:   firstNonEmpty(row.AuthURL, "https://open.feishu.cn/open-apis/authen/v1/authorize"),
+			tokenURL:  firstNonEmpty(row.TokenURL, "https://open.feishu.cn/open-apis/authen/v2/oauth/token"),
+			userURL:   firstNonEmpty(row.UserInfoURL, "https://open.feishu.cn/open-apis/authen/v1/user_info"),
+			useProxy:  firstNonEmpty(row.UseProxy, "direct"),
+		}, nil
+	case "oidc", "oauth2":
+		return &standardOAuth2Provider{
+			id:          row.ID,
+			isOIDC:      strings.EqualFold(row.Driver, "oidc"),
+			issuerURL:   strings.TrimRight(strings.TrimSpace(row.IssuerURL), "/"),
+			clientID:    strings.TrimSpace(row.ClientID),
+			secret:      strings.TrimSpace(secret),
+			scopes:      firstNonEmpty(row.Scopes, "openid profile email"),
+			authURL:     strings.TrimSpace(row.AuthURL),
+			tokenURL:    strings.TrimSpace(row.TokenURL),
+			userInfoURL: strings.TrimSpace(row.UserInfoURL),
+			idFields:    splitCSVOrDefault(row.IDField, "sub", "id", "user_id", "uid", "data.id", "data.sub"),
+			nameFields:  splitCSVOrDefault(row.NameField, "name", "preferred_username", "global_name", "username", "login", "nickname", "email", "data.name", "data.username"),
+			emailFields: splitCSVOrDefault(row.EmailField, "email", "data.email"),
+			useProxy:    firstNonEmpty(row.UseProxy, "auto"),
+			authStyle:   firstNonEmpty(row.AuthStyle, "post"),
+		}, nil
+	default:
+		return nil, fmt.Errorf("unsupported oauth driver %q", row.Driver)
+	}
+}
+
+// standardOAuth2Provider 同时支撑 Google、Discord 以及任意零代码自定义 OAuth2 / OIDC 平台（如 LinuxDo、Twitch、GitLab、Keycloak、Okta）。
+type standardOAuth2Provider struct {
+	id          string
+	isOIDC      bool
+	issuerURL   string
+	clientID    string
+	secret      string
+	scopes      string
+	authURL     string
+	tokenURL    string
+	userInfoURL string
+	idFields    []string
+	nameFields  []string
+	emailFields []string
+	useProxy    string
+	authStyle   string // post | basic
+	extraAuth   map[string]string
+}
+
+func (p *standardOAuth2Provider) ID() string { return p.id }
+
+func (p *standardOAuth2Provider) ensureEndpoints() error {
+	if p.authURL != "" && p.tokenURL != "" && p.userInfoURL != "" {
+		return nil
+	}
+	if !p.isOIDC || p.issuerURL == "" {
+		return fmt.Errorf("%s: missing authUrl/tokenUrl/userInfoUrl", p.id)
+	}
+	if cached, ok := oidcDiscoveryCache.Load(p.issuerURL); ok {
+		doc := cached.(oidcDiscoveryDoc)
+		p.authURL = firstNonEmpty(p.authURL, doc.AuthorizationEndpoint)
+		p.tokenURL = firstNonEmpty(p.tokenURL, doc.TokenEndpoint)
+		p.userInfoURL = firstNonEmpty(p.userInfoURL, doc.UserinfoEndpoint)
+		return nil
+	}
+	discURL := p.issuerURL + "/.well-known/openid-configuration"
+	resp, err := oauthHTTPClient(discURL, p.useProxy).Get(discURL)
+	if err != nil {
+		return fmt.Errorf("%s oidc discovery: %w", p.id, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("%s oidc discovery HTTP %d", p.id, resp.StatusCode)
+	}
+	var doc oidcDiscoveryDoc
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); err != nil {
+		return fmt.Errorf("%s oidc discovery decode: %w", p.id, err)
+	}
+	oidcDiscoveryCache.Store(p.issuerURL, doc)
+	p.authURL = firstNonEmpty(p.authURL, doc.AuthorizationEndpoint)
+	p.tokenURL = firstNonEmpty(p.tokenURL, doc.TokenEndpoint)
+	p.userInfoURL = firstNonEmpty(p.userInfoURL, doc.UserinfoEndpoint)
+	if p.authURL == "" || p.tokenURL == "" || p.userInfoURL == "" {
+		return fmt.Errorf("%s: incomplete oidc discovery document", p.id)
+	}
+	return nil
+}
+
+func (p *standardOAuth2Provider) Start(state string) (string, error) {
+	if p.clientID == "" || p.secret == "" {
+		return "", misconfig(p.id)
+	}
+	if err := p.ensureEndpoints(); err != nil {
+		return "", err
+	}
+	q := url.Values{
+		"client_id":     {p.clientID},
+		"redirect_uri":  {callbackURLFor(p.id)},
+		"response_type": {"code"},
+		"state":         {state},
+	}
+	if strings.TrimSpace(p.scopes) != "" {
+		q.Set("scope", strings.TrimSpace(p.scopes))
+	}
+	for k, v := range p.extraAuth {
+		q.Set(k, v)
+	}
+	sep := "?"
+	if strings.Contains(p.authURL, "?") {
+		sep = "&"
+	}
+	return p.authURL + sep + q.Encode(), nil
+}
+
+func (p *standardOAuth2Provider) Callback(code string) (*ExternalProfile, error) {
+	if p.clientID == "" || p.secret == "" {
+		return nil, misconfig(p.id)
+	}
+	if err := p.ensureEndpoints(); err != nil {
+		return nil, err
+	}
+	form := url.Values{
+		"grant_type":   {"authorization_code"},
+		"code":         {code},
+		"redirect_uri": {callbackURLFor(p.id)},
+	}
+	if !strings.EqualFold(p.authStyle, "basic") {
+		form.Set("client_id", p.clientID)
+		form.Set("client_secret", p.secret)
+	}
+	req, err := http.NewRequest(http.MethodPost, p.tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("%s token req: %w", p.id, err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	if strings.EqualFold(p.authStyle, "basic") {
+		req.SetBasicAuth(p.clientID, p.secret)
+	}
+	resp, err := oauthHTTPClient(p.tokenURL, p.useProxy).Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%s token exchange: %w", p.id, err)
+	}
+	defer resp.Body.Close()
+	rawTok, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("%s token read: %w", p.id, err)
+	}
+	var tok struct {
+		AccessToken string `json:"access_token"`
+		Error       string `json:"error"`
+		ErrorDesc   string `json:"error_description"`
+	}
+	if err := json.Unmarshal(rawTok, &tok); err != nil {
+		return nil, fmt.Errorf("%s token decode (HTTP %d): %w", p.id, resp.StatusCode, err)
+	}
+	if tok.Error != "" {
+		return nil, fmt.Errorf("%s token error: %s (%s)", p.id, tok.Error, tok.ErrorDesc)
+	}
+	if tok.AccessToken == "" {
+		return nil, fmt.Errorf("%s token: empty access_token (HTTP %d)", p.id, resp.StatusCode)
+	}
+
+	ureq, err := http.NewRequest(http.MethodGet, p.userInfoURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%s userinfo req: %w", p.id, err)
+	}
+	ureq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	ureq.Header.Set("Accept", "application/json")
+	uresp, err := oauthHTTPClient(p.userInfoURL, p.useProxy).Do(ureq)
+	if err != nil {
+		return nil, fmt.Errorf("%s userinfo: %w", p.id, err)
+	}
+	defer uresp.Body.Close()
+	rawUser, err := io.ReadAll(io.LimitReader(uresp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("%s userinfo read: %w", p.id, err)
+	}
+	if uresp.StatusCode >= 300 {
+		return nil, fmt.Errorf("%s userinfo HTTP %d: %s", p.id, uresp.StatusCode, string(rawUser))
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(rawUser, &doc); err != nil {
+		return nil, fmt.Errorf("%s userinfo decode: %w", p.id, err)
+	}
+
+	sub := extractJSONPathFirst(doc, p.idFields...)
+	if sub == "" {
+		return nil, fmt.Errorf("%s userinfo: could not extract user id from fields %v", p.id, p.idFields)
+	}
+	name := extractJSONPathFirst(doc, p.nameFields...)
+	if name == "" {
+		name = p.id + "_" + sub
+	}
+	email := extractJSONPathFirst(doc, p.emailFields...)
+
+	return &ExternalProfile{
+		Provider:    p.id,
+		Subject:     sub,
+		DisplayName: name,
+		Email:       email,
+	}, nil
+}
+
+// feishuProvider 飞书 / Lark 开放平台网页登录驱动（v2 token + v1 user_info，优先取 union_id）。
+type feishuProvider struct {
+	id        string
+	appID     string
+	appSecret string
+	scopes    string
+	authURL   string
+	tokenURL  string
+	userURL   string
+	useProxy  string
+}
+
+func (p *feishuProvider) ID() string { return p.id }
+
+func (p *feishuProvider) Start(state string) (string, error) {
+	if p.appID == "" || p.appSecret == "" {
+		return "", misconfig(p.id)
+	}
+	q := url.Values{
+		"client_id":     {p.appID},
+		"app_id":        {p.appID},
+		"redirect_uri":  {callbackURLFor(p.id)},
+		"response_type": {"code"},
+		"state":         {state},
+	}
+	if p.scopes != "" {
+		q.Set("scope", p.scopes)
+	}
+	return p.authURL + "?" + q.Encode(), nil
+}
+
+func (p *feishuProvider) Callback(code string) (*ExternalProfile, error) {
+	if p.appID == "" || p.appSecret == "" {
+		return nil, misconfig(p.id)
+	}
+	payload, _ := json.Marshal(map[string]string{
+		"grant_type":    "authorization_code",
+		"client_id":     p.appID,
+		"client_secret": p.appSecret,
+		"code":          code,
+		"redirect_uri":  callbackURLFor(p.id),
+	})
+	req, err := http.NewRequest(http.MethodPost, p.tokenURL, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	resp, err := oauthHTTPClient(p.tokenURL, p.useProxy).Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("feishu token: %w", err)
+	}
+	defer resp.Body.Close()
+	var tok struct {
+		Code        int    `json:"code"`
+		AccessToken string `json:"access_token"`
+		ErrDesc     string `json:"error_description"`
+		Msg         string `json:"msg"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tok); err != nil {
+		return nil, fmt.Errorf("feishu token decode: %w", err)
+	}
+	if tok.Code != 0 || tok.AccessToken == "" {
+		return nil, fmt.Errorf("feishu token error code=%d msg=%s %s", tok.Code, tok.Msg, tok.ErrDesc)
+	}
+
+	ureq, _ := http.NewRequest(http.MethodGet, p.userURL, nil)
+	ureq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	uresp, err := oauthHTTPClient(p.userURL, p.useProxy).Do(ureq)
+	if err != nil {
+		return nil, fmt.Errorf("feishu userinfo: %w", err)
+	}
+	defer uresp.Body.Close()
+	var u struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			UnionID string `json:"union_id"`
+			OpenID  string `json:"open_id"`
+			Name    string `json:"name"`
+			Email   string `json:"email"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(uresp.Body, 1<<20)).Decode(&u); err != nil {
+		return nil, fmt.Errorf("feishu userinfo decode: %w", err)
+	}
+	sub := firstNonEmpty(u.Data.UnionID, u.Data.OpenID)
+	if u.Code != 0 || sub == "" {
+		return nil, fmt.Errorf("feishu userinfo code=%d msg=%s", u.Code, u.Msg)
+	}
+	return &ExternalProfile{
+		Provider:    p.id,
+		Subject:     sub,
+		DisplayName: firstNonEmpty(u.Data.Name, "feishu_"+sub),
+		Email:       u.Data.Email,
+	}, nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func splitCSVOrDefault(raw string, defaults ...string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return defaults
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return defaults
+	}
+	return out
+}
+
+// extractJSONPathFirst 支持按点号路径（如 "sub"、"id"、"data.user.id"）依次尝试提取非空字符串值。
+func extractJSONPathFirst(doc map[string]any, paths ...string) string {
+	for _, p := range paths {
+		cur := any(doc)
+		ok := true
+		for _, seg := range strings.Split(strings.TrimSpace(p), ".") {
+			m, isMap := cur.(map[string]any)
+			if !isMap {
+				ok = false
+				break
+			}
+			next, exists := m[seg]
+			if !exists || next == nil {
+				ok = false
+				break
+			}
+			cur = next
+		}
+		if !ok || cur == nil {
+			continue
+		}
+		switch v := cur.(type) {
+		case string:
+			if strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		case float64:
+			if v == float64(int64(v)) {
+				return fmt.Sprintf("%d", int64(v))
+			}
+			return fmt.Sprintf("%v", v)
+		case json.Number:
+			return v.String()
+		default:
+			s := strings.TrimSpace(fmt.Sprint(v))
+			if s != "" && s != "<nil>" {
+				return s
+			}
+		}
+	}
+	return ""
+}

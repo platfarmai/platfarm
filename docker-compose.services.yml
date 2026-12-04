@@ -261,13 +261,22 @@ services:
       all_proxy: ${PF_OUTBOUND_PROXY:-}
       NO_PROXY: localhost,127.0.0.1,::1,host.docker.internal,gateway,auth,console,postgres,plugin-pg,redis,minio,loki,promtail,prometheus,grafana,outbound-proxy,ai-cli-worker,.internal,.local,svc-ai,svc-audit,svc-billing,svc-config,svc-data,svc-demo,svc-file,svc-grants,svc-jobs,svc-notify,svc-oauth,svc-openapi,svc-users
       no_proxy: localhost,127.0.0.1,::1,host.docker.internal,gateway,auth,console,postgres,plugin-pg,redis,minio,loki,promtail,prometheus,grafana,outbound-proxy,ai-cli-worker,.internal,.local,svc-ai,svc-audit,svc-billing,svc-config,svc-data,svc-demo,svc-file,svc-grants,svc-jobs,svc-notify,svc-oauth,svc-openapi,svc-users
+      OAUTH_DATABASE_URL: ${SVC_OAUTH_OAUTH_DATABASE_URL:-${OAUTH_DATABASE_URL}}
+      OAUTH_SECRET_KEY: ${SVC_OAUTH_OAUTH_SECRET_KEY:-${OAUTH_SECRET_KEY}}
+      SELF_URL: ${SVC_OAUTH_SELF_URL:-${SELF_URL}}
       PF_CLIENT_ID: ${SVC_OAUTH_PF_CLIENT_ID:-${PF_CLIENT_ID}}
       PF_CLIENT_SECRET: ${SVC_OAUTH_PF_CLIENT_SECRET:-${PF_CLIENT_SECRET}}
+      GOOGLE_CLIENT_ID: ${SVC_OAUTH_GOOGLE_CLIENT_ID:-${GOOGLE_CLIENT_ID}}
+      GOOGLE_CLIENT_SECRET: ${SVC_OAUTH_GOOGLE_CLIENT_SECRET:-${GOOGLE_CLIENT_SECRET}}
+      DISCORD_CLIENT_ID: ${SVC_OAUTH_DISCORD_CLIENT_ID:-${DISCORD_CLIENT_ID}}
+      DISCORD_CLIENT_SECRET: ${SVC_OAUTH_DISCORD_CLIENT_SECRET:-${DISCORD_CLIENT_SECRET}}
       GITHUB_CLIENT_ID: ${SVC_OAUTH_GITHUB_CLIENT_ID:-${GITHUB_CLIENT_ID}}
       GITHUB_CLIENT_SECRET: ${SVC_OAUTH_GITHUB_CLIENT_SECRET:-${GITHUB_CLIENT_SECRET}}
       WECHAT_APPID: ${SVC_OAUTH_WECHAT_APPID:-${WECHAT_APPID}}
       WECHAT_SECRET: ${SVC_OAUTH_WECHAT_SECRET:-${WECHAT_SECRET}}
       WECHAT_STUB: ${SVC_OAUTH_WECHAT_STUB:-${WECHAT_STUB}}
+      FEISHU_APP_ID: ${SVC_OAUTH_FEISHU_APP_ID:-${FEISHU_APP_ID}}
+      FEISHU_APP_SECRET: ${SVC_OAUTH_FEISHU_APP_SECRET:-${FEISHU_APP_SECRET}}
       PF_REDIS_URL: ${PF_REDIS_URL:-redis://redis:6379/0}
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro

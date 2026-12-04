@@ -1,8 +1,9 @@
-# svc-oauth：第三方登录能力服务（specs/changes/001）
-# 整个挂载点公开：OAuth 舞步全程处于未登录态；安全性由 state/一次性兑换码保证
+# svc-oauth：可插拔第三方与自定义 OIDC/OAuth2 登录中心
+# 内置 Google、Discord、GitHub、微信开放平台、飞书预设渠道，同时支持后台零代码新增任意 OAuth2 / OIDC 平台；
+# 网关层保持公开挂载以放行未登录态授权舞步，管理后台与配置 API 在服务内强校验 admin JWT / pf_access Cookie。
 manifest: v1
 id: svc-oauth
-version: 0.2.0
+version: 0.3.0
 lang: go
 
 mount:
@@ -14,21 +15,38 @@ auth:
   accept_service_tokens: []
 
 limits:
-  rate_per_minute: 60
+  rate_per_minute: 120
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "第三方登录"
 
 runtime:
   port: 8080
   health: /healthz
-  outbound_proxy: optional
+  outbound_proxy: optional  # 海外 Google / Discord / GitHub 自动走平台出网代理，国内微信/飞书自动直连
   env:
+    - OAUTH_DATABASE_URL
+    - OAUTH_SECRET_KEY
+    - SELF_URL
     - PF_CLIENT_ID
     - PF_CLIENT_SECRET
+    - GOOGLE_CLIENT_ID
+    - GOOGLE_CLIENT_SECRET
+    - DISCORD_CLIENT_ID
+    - DISCORD_CLIENT_SECRET
     - GITHUB_CLIENT_ID
     - GITHUB_CLIENT_SECRET
     - WECHAT_APPID
     - WECHAT_SECRET
     - WECHAT_STUB
+    - FEISHU_APP_ID
+    - FEISHU_APP_SECRET
     - PF_REDIS_URL
+
+data:
+  database: pf_svc_oauth
 
 test:
   command: /contract-test

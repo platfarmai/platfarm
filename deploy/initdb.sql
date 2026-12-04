@@ -4,6 +4,7 @@
 CREATE DATABASE pf_svc_file OWNER platfarm;
 CREATE DATABASE pf_svc_notify OWNER platfarm;
 CREATE DATABASE pf_svc_users OWNER platfarm;
+CREATE DATABASE pf_svc_oauth OWNER platfarm;
 CREATE DATABASE pf_svc_jobs OWNER platfarm;
 CREATE DATABASE pf_svc_grants OWNER platfarm;
 CREATE DATABASE pf_od_data OWNER platfarm;

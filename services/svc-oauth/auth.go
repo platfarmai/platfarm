@@ -1,7 +1,9 @@
 package main
 
 import (
+	"net/http"
 	"os"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/platfarmai/sdk/go/pfauth"
@@ -19,6 +21,26 @@ func tryLoadPub() {
 	}
 }
 
+// identity 同时支持 Authorization: Bearer 头与同源管理壳携带的 pf_access HttpOnly Cookie。
 func identity(c *gin.Context) (*Claims, error) {
-	return pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
+	authz := strings.TrimSpace(c.GetHeader("Authorization"))
+	if authz == "" {
+		if ck, err := c.Cookie("pf_access"); err == nil && strings.TrimSpace(ck) != "" {
+			authz = "Bearer " + strings.TrimSpace(ck)
+		}
+	}
+	return pfauth.Identity(authz, c.GetHeader("X-PF-User-Token"))
+}
+
+func requireAdmin(c *gin.Context) (*Claims, bool) {
+	claims, err := identity(c)
+	if err != nil || claims == nil {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return nil, false
+	}
+	if claims.Role != "admin" {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin role required"})
+		return nil, false
+	}
+	return claims, true
 }

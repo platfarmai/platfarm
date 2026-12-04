@@ -21,7 +21,7 @@
 | :--- | :--- | :--- | :--- |
 | Identity / Tenants / SSO / RS256 JWT | `auth` | `/auth`, `/oauth` | Issues 2h `access` tokens, internal `service` tokens (`client_credentials`), and partner `app` tokens |
 | User Profile / TOTP 2FA | `svc-users` | `/api/users` | User directory, password reset, MFA |
-| Social / OIDC Login | `svc-oauth` | `/api/oauth` | GitHub / Google / Feishu / OIDC providers |
+| Social / Custom OIDC & OAuth2 Login | `svc-oauth` | `/api/oauth` | Built-in **Google, Discord, GitHub, WeChat, Feishu** + zero-code custom OAuth2/OIDC providers in `/api/oauth/console` & `GET /api/oauth/providers` |
 | Cross-Service RBAC Grants | `svc-grants` | `/api/grants` | Assigns `roles.vocabulary` declared in each service manifest |
 | Dynamic Config & Secret Vault | `svc-config` | `/api/config` | PostgreSQL + AES-256-GCM vault; two-way Nacos (`/v1/cs/configs`) & Apollo (`/configs/...`) interop |
 | Compliance Audit Trail | `svc-audit` | `/api/audit` | Cluster-wide append-only audit log (`exposes.scopes: [read, write]`) |
