@@ -1,8 +1,12 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
+	"testing/fstest"
+
+	"github.com/platfarmai/sdk/go/pform"
 )
 
 func TestAppCanReadDataset(t *testing.T) {
@@ -67,5 +71,26 @@ func TestSealOpenRoundTrip(t *testing.T) {
 	// 空串
 	if s, err := seal(""); err != nil || s != "" {
 		t.Fatalf("empty seal = %q, %v", s, err)
+	}
+}
+
+func TestPformSQLiteAndTablePrefix(t *testing.T) {
+	t.Setenv("PF_TABLE_PREFIX", "od_")
+	if got := tableName("dataset"); got != "od_dataset" {
+		t.Fatalf("tableName = %q, want od_dataset", got)
+	}
+	_ = os.Unsetenv("PF_TABLE_PREFIX")
+
+	gdb, err := pform.Open(":memory:")
+	if err != nil {
+		t.Fatalf("pform.Open: %v", err)
+	}
+	sqlFS := fstest.MapFS{
+		"001_init.sql": &fstest.MapFile{
+			Data: []byte(`CREATE TABLE IF NOT EXISTS dataset (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '');`),
+		},
+	}
+	if err := pform.MigrateSQL(gdb, sqlFS, "."); err != nil {
+		t.Fatalf("pform.MigrateSQL: %v", err)
 	}
 }

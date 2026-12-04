@@ -22,6 +22,7 @@ var (
 )
 
 func main() {
+	tryLoadPub()
 	registerProvider(newMockProvider())
 	registerProvider(newGitHubProvider())
 	registerProvider(newWeChatProvider())

@@ -10,3 +10,12 @@ export function formatNum(n) {
   if (n == null || Number.isNaN(Number(n))) return "—";
   return Number(n).toLocaleString("zh-CN");
 }
+
+export async function confirmDanger(msg) {
+  if (typeof pfConfirm === "function") return pfConfirm(msg, { danger: true });
+  return window.confirm(msg);
+}
+
+export function toastOk(msg) {
+  if (typeof pfToast === "function") pfToast(msg, "ok");
+}

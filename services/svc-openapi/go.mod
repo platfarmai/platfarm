@@ -1,10 +1,12 @@
 module platfarm/svc-openapi
 
-go 1.26.10
+go 1.25.0
 
 require (
 	github.com/gin-gonic/gin v1.10.0
-	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/golang-jwt/jwt/v5 v5.2.1
+	github.com/platfarmai/sdk/go/pfauth v0.0.0
+	github.com/platfarmai/sdk/go/pfinertia v0.0.0
 )
 
 require (
@@ -34,4 +36,9 @@ require (
 	golang.org/x/text v0.15.0 // indirect
 	google.golang.org/protobuf v1.34.1 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
+)
+
+replace (
+	github.com/platfarmai/sdk/go/pfauth => ./sdk/pfauth
+	github.com/platfarmai/sdk/go/pfinertia => ./sdk/pfinertia
 )

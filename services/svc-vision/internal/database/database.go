@@ -4,19 +4,19 @@ import (
 	"fmt"
 	"os"
 
-	"gorm.io/driver/postgres"
+	"github.com/platfarmai/sdk/go/pform"
+	"github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
 	"platfarm/svc-vision/internal/config"
-
-	"github.com/sirupsen/logrus"
 )
 
 var DB *gorm.DB
 
-// Init 连接 PlatFarm 分配的独立 Postgres 库（DSN 由环境变量 VISION_DATABASE_URL 提供）。
-// schema 由 specs/015 迁移运行器（根包 migrate.go）在启动时自应用，此处不做 AutoMigrate。
+// Init 通过 sdk/go/pform 连接 PlatFarm 分配的独立 Postgres 库（或测试 SQLite 库），
+// DSN 由环境变量 VISION_DATABASE_URL 提供。
+// schema 由 specs/015 迁移运行器（根包 migrate.go 委托 pform.MigrateSQL）在启动时自应用。
 func Init(cfg *config.Config) error {
 	dsn := os.Getenv("VISION_DATABASE_URL")
 	if dsn == "" {
@@ -24,20 +24,15 @@ func Init(cfg *config.Config) error {
 	}
 
 	var err error
-	DB, err = gorm.Open(postgres.Open(dsn), &gorm.Config{
-		Logger:      logger.Default.LogMode(logLevel(cfg.Logging.Level)),
-		PrepareStmt: true,
-	})
+	DB, err = pform.Open(
+		dsn,
+		pform.WithGormConfig(&gorm.Config{PrepareStmt: true}),
+		pform.WithLogLevel(logLevel(cfg.Logging.Level)),
+		pform.WithMaxConns(10, 20),
+	)
 	if err != nil {
 		return fmt.Errorf("failed to connect to database: %w", err)
 	}
-
-	sqlDB, err := DB.DB()
-	if err != nil {
-		return fmt.Errorf("failed to get underlying connection: %w", err)
-	}
-	sqlDB.SetMaxOpenConns(20)
-	sqlDB.SetMaxIdleConns(10)
 
 	logrus.Info("database connection established")
 	return nil

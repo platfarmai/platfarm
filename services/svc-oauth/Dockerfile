@@ -1,6 +1,7 @@
-FROM golang:1.26.10-alpine AS build
+FROM golang:1.25-alpine AS build
 WORKDIR /src
 ENV GOPROXY="https://goproxy.cn|https://proxy.golang.org|direct"
+ENV GOTOOLCHAIN=auto
 COPY . .
 RUN go mod tidy \
     && CGO_ENABLED=0 go build -o /out/server . \

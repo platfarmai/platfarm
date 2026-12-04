@@ -1,10 +1,17 @@
 <script setup>
-import { ref, onMounted, computed } from "vue";
+import { ref, watch, onMounted, computed } from "vue";
+import { router } from "@inertiajs/vue3";
 import { api, toastErr } from "./api.js";
 import Overview from "./views/Overview.vue";
 import Timeline from "./views/Timeline.vue";
 import Issues from "./views/Issues.vue";
 import Trends from "./views/Trends.vue";
+
+const props = defineProps({
+  initialMe: { type: Object, default: null },
+  initialRepos: { type: Array, default: null },
+  initialTab: { type: String, default: "overview" },
+});
 
 const TABS = [
   { id: "overview", label: "总览" },
@@ -13,10 +20,13 @@ const TABS = [
   { id: "trends", label: "趋势报告" },
 ];
 
-const view = ref("overview");
-const me = ref(null);
-const repos = ref([]);
-const bootLoading = ref(true);
+const view = ref(props.initialTab || "overview");
+const me = ref(props.initialMe || null);
+const repos = ref(Array.isArray(props.initialRepos) ? [...props.initialRepos] : []);
+const bootLoading = ref(!props.initialMe);
+
+watch(() => props.initialMe, (v) => { if (v) me.value = v; });
+watch(() => props.initialRepos, (v) => { if (Array.isArray(v)) repos.value = [...v]; });
 
 const isAdmin = computed(() => me.value?.role === "admin");
 
@@ -43,12 +53,28 @@ async function boot() {
   bootLoading.value = false;
 }
 
+function refreshAll() {
+  router.reload({
+    only: ["initialMe", "initialRepos"],
+    preserveState: true,
+    preserveScroll: true,
+    onSuccess: () => {
+      if (!me.value) boot();
+    },
+    onError: () => boot(),
+  });
+}
+
 function onTab(name) {
   view.value = name;
   if (name !== "overview") loadRepos();
 }
 
-onMounted(boot);
+onMounted(() => {
+  if (!me.value) {
+    boot();
+  }
+});
 </script>
 
 <template>
@@ -59,7 +85,7 @@ onMounted(boot);
         <pf-badge v-if="isAdmin" tone="info">admin</pf-badge>
       </span>
       <pf-theme-toggle></pf-theme-toggle>
-      <pf-button variant="default" size="sm" @click="boot">刷新</pf-button>
+      <pf-button variant="default" size="sm" @click="refreshAll">刷新</pf-button>
     </pf-topbar>
 
     <div class="pf-container">

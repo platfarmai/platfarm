@@ -14,6 +14,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/platfarmai/sdk/go/pfauth"
+	// 按需启用平台第一方 ORM 与 Inertia.js 控制台 SDK（已由 pctl sync 预置 replace 到 ./sdk/*）：
+	// "github.com/platfarmai/sdk/go/pform"
+	// "github.com/platfarmai/sdk/go/pfinertia"
 )
 
 const mount = "__MOUNT__"
@@ -23,12 +26,15 @@ const mount = "__MOUNT__"
 var draining atomic.Bool
 
 // tableName 给业务表名加上可选前缀（specs/007）。默认空 → 原样返回。
-// 用法：tableName("users") → "users" 或 "cms_users"。
+// 使用 pform.Open(dsn) 时会自动读取 PF_TABLE_PREFIX 注入 GORM NamingStrategy。
 func tableName(name string) string { return os.Getenv("PF_TABLE_PREFIX") + name }
 
 // 若服务声明 data.database（自有库），须遵循 specs/015 迁移规范：
-// migrations/NNN_name.sql（append-only）+ 启动时自应用（参考 services/svc-file/migrate.go），
-// 否则 pctl check 拒绝。裸模板不带数据库依赖，故不含 runner。
+// migrations/NNN_name.sql（append-only）+ 启动时自应用：
+//   db, err := pform.Open(os.Getenv("DATABASE_URL"))
+//   err = pform.MigrateSQL(db, migrationsFS, "migrations") // 或 pform.AutoMigrate(db, &MyModel{})
+//   repo := pform.NewRepo[MyModel](db)
+// 若服务挂载 Inertia.js 管理后台，可使用 pfinertia.New(pfinertia.Config{BasePath: mount + "/admin", ...})。
 
 func identity(c *gin.Context) (*pfauth.Claims, error) {
 	return pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))

@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,82 +14,56 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/platfarmai/sdk/go/pform"
+	"gorm.io/gorm"
 )
 
-var db *pgxpool.Pool
+//go:embed migrations/*.sql
+var migrationsFS embed.FS
 
-const ddl = `
-CREATE TABLE IF NOT EXISTS dataset (
-	id             text NOT NULL PRIMARY KEY,
-	name           text NOT NULL DEFAULT '',
-	source         text NOT NULL DEFAULT '',
-	webhook_secret text NOT NULL,
-	pk_field       text NOT NULL DEFAULT 'id',
-	index_rules    jsonb NOT NULL DEFAULT '[]',
-	enabled        boolean NOT NULL DEFAULT true,
-	created_at     timestamptz NOT NULL DEFAULT now(),
-	updated_at     timestamptz NOT NULL DEFAULT now()
-);
+var (
+	db    *pgxpool.Pool
+	ormDB *gorm.DB
+)
 
-CREATE TABLE IF NOT EXISTS record (
-	dataset    text NOT NULL,
-	pk         text NOT NULL,
-	payload    jsonb NOT NULL,
-	updated_at timestamptz NOT NULL DEFAULT now(),
-	PRIMARY KEY (dataset, pk)
-);
-
-CREATE TABLE IF NOT EXISTS record_index (
-	dataset text NOT NULL,
-	pk      text NOT NULL,
-	field   text NOT NULL,
-	k       text NOT NULL DEFAULT '',
-	num     numeric NULL,
-	txt     text NULL,
-	PRIMARY KEY (dataset, pk, field, k)
-);
-CREATE INDEX IF NOT EXISTS idx_ri_num ON record_index (dataset, field, k, num);
-CREATE INDEX IF NOT EXISTS idx_ri_txt ON record_index (dataset, field, txt);
-
--- 投递去重（X-MMOM-Delivery）：重复投递返回首次结果，不重复写入
-CREATE TABLE IF NOT EXISTS delivery (
-	dataset    text NOT NULL,
-	delivery   text NOT NULL,
-	result     jsonb NOT NULL,
-	created_at timestamptz NOT NULL DEFAULT now(),
-	PRIMARY KEY (dataset, delivery)
-);
-
--- 管理操作审计
-CREATE TABLE IF NOT EXISTS dataset_audit (
-	id         bigserial PRIMARY KEY,
-	dataset    text NOT NULL,
-	actor      text NOT NULL,
-	action     text NOT NULL,
-	detail     jsonb NOT NULL DEFAULT '{}',
-	created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS idx_audit_ds ON dataset_audit (dataset, created_at DESC);
-
--- 留存策略 + 出站变更通知（P1）
-ALTER TABLE dataset ADD COLUMN IF NOT EXISTS retention_days int NOT NULL DEFAULT 0;
-ALTER TABLE dataset ADD COLUMN IF NOT EXISTS notify_url text NOT NULL DEFAULT '';
-ALTER TABLE dataset ADD COLUMN IF NOT EXISTS notify_secret text NOT NULL DEFAULT '';
-`
+func initORM(dsn string) (*gorm.DB, error) {
+	gdb, err := pform.Open(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err := pform.MigrateSQL(gdb, migrationsFS, "migrations"); err != nil {
+		return nil, err
+	}
+	return gdb, nil
+}
 
 func mustInitDB() {
 	url := os.Getenv("DATA_DATABASE_URL")
 	if url == "" {
 		log.Fatal("DATA_DATABASE_URL required")
 	}
+	gdb, err := initORM(url)
+	if err != nil {
+		log.Fatalf("orm init & migrate: %v", err)
+	}
+	ormDB = gdb
+
 	pool, err := pgxpool.New(context.Background(), url)
 	if err != nil {
 		log.Fatalf("db connect: %v", err)
 	}
-	if _, err := pool.Exec(context.Background(), ddl); err != nil {
-		log.Fatalf("db migrate: %v", err)
-	}
 	db = pool
+}
+
+func closeDB() {
+	if db != nil {
+		db.Close()
+	}
+	if ormDB != nil {
+		if sqlDB, err := ormDB.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	}
 }
 
 // Dataset 数据集配置——结构不进代码，全部可在后台编辑。

@@ -14,33 +14,96 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/platfarmai/sdk/go/pform"
+	"gorm.io/gorm"
 )
 
 const mount = "/api/notify"
 
 var (
-	db       *pgxpool.Pool
-	draining atomic.Bool
+	ormDB     *gorm.DB
+	notifRepo *pform.Repo[Notification]
+	draining  atomic.Bool
 )
 
-func main() {
-	mustLoadPub()
-	ctx := context.Background()
+// Notification 对应 notifications 通知统一表（pform GORM 模型）。
+type Notification struct {
+	ID            int64      `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	Channel       string     `gorm:"column:channel;not null" json:"channel"`
+	Recipient     string     `gorm:"column:recipient;not null" json:"recipient"`
+	Subject       string     `gorm:"column:subject;not null;default:''" json:"subject"`
+	Body          string     `gorm:"column:body;not null;default:''" json:"body"`
+	Status        string     `gorm:"column:status;not null;default:'pending'" json:"status"`
+	Attempts      int        `gorm:"column:attempts;not null;default:0" json:"attempts"`
+	LastError     string     `gorm:"column:last_error;not null;default:''" json:"lastError"`
+	NextAttemptAt time.Time  `gorm:"column:next_attempt_at;not null" json:"-"`
+	CreatedBy     string     `gorm:"column:created_by;not null;default:''" json:"createdBy"`
+	TenantID      int        `gorm:"column:tenant_id;not null;default:0" json:"-"`
+	CreatedAt     time.Time  `gorm:"column:created_at;autoCreateTime" json:"-"`
+	SentAt        *time.Time `gorm:"column:sent_at" json:"-"`
+}
 
-	pool, err := pgxpool.New(ctx, mustEnv("NOTIFY_DATABASE_URL"))
-	if err != nil {
-		log.Fatalf("db: %v", err)
+func (Notification) TableName() string {
+	return pform.TableName("notifications")
+}
+
+type inboxRowDTO struct {
+	ID        int64  `json:"id"`
+	Subject   string `json:"subject"`
+	Body      string `json:"body"`
+	Status    string `json:"status"`
+	CreatedAt string `json:"createdAt"`
+}
+
+type outboxRowDTO struct {
+	ID        int64  `json:"id"`
+	Channel   string `json:"channel"`
+	Recipient string `json:"recipient"`
+	Subject   string `json:"subject"`
+	Status    string `json:"status"`
+	Attempts  int    `json:"attempts"`
+	LastError string `json:"lastError"`
+	CreatedBy string `json:"createdBy"`
+	CreatedAt string `json:"createdAt"`
+}
+
+func formatTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
 	}
-	db = pool
-	waitDB(ctx)
-	if err := runMigrations(ctx, db); err != nil {
-		log.Fatalf("migrate: %v", err)
+	return t.UTC().Format(time.RFC3339)
+}
+
+func (n Notification) toInboxDTO() inboxRowDTO {
+	return inboxRowDTO{
+		ID:        n.ID,
+		Subject:   n.Subject,
+		Body:      n.Body,
+		Status:    n.Status,
+		CreatedAt: formatTime(n.CreatedAt),
 	}
+}
 
-	wctx, wcancel := context.WithCancel(ctx)
-	go deliveryWorker(wctx)
+func (n Notification) toOutboxDTO() outboxRowDTO {
+	return outboxRowDTO{
+		ID:        n.ID,
+		Channel:   n.Channel,
+		Recipient: n.Recipient,
+		Subject:   n.Subject,
+		Status:    n.Status,
+		Attempts:  n.Attempts,
+		LastError: n.LastError,
+		CreatedBy: n.CreatedBy,
+		CreatedAt: formatTime(n.CreatedAt),
+	}
+}
 
+func initStore(db *gorm.DB) {
+	ormDB = db
+	notifRepo = pform.NewRepo[Notification](db)
+}
+
+func buildRouter() *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -52,6 +115,8 @@ func main() {
 		}
 		c.JSON(200, gin.H{"ok": true})
 	})
+
+	mountNotifyConsole(r)
 
 	r.GET(mount+"/me", func(c *gin.Context) {
 		claims, err := identity(c)
@@ -73,9 +138,42 @@ func main() {
 	})
 	api.POST("/send", handleSend)
 	api.GET("/mine", handleMine)
-	api.POST("/:id/read", handleMarkRead)
 	api.GET("/outbox", handleOutbox)
+	// Dispatch POST /api/notify/:id/:action so /api/notify/console/retry and /api/notify/:id/read coexist cleanly in Gin
+	r.POST(mount+"/:id/:action", func(c *gin.Context) {
+		if c.Param("id") == "console" && c.Param("action") == "retry" {
+			handleConsoleRetry(c)
+			return
+		}
+		if c.Param("action") == "read" {
+			claims, err := identity(c)
+			if err != nil {
+				c.AbortWithStatusJSON(401, gin.H{"error": err.Error()})
+				return
+			}
+			c.Set("claims", claims)
+			handleMarkRead(c)
+			return
+		}
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+	})
+	return r
+}
 
+func main() {
+	mustLoadPub()
+	ctx := context.Background()
+
+	db := openDBWithRetry(ctx, mustEnv("NOTIFY_DATABASE_URL"))
+	initStore(db)
+	if err := runMigrations(ctx, ormDB); err != nil {
+		log.Fatalf("migrate: %v", err)
+	}
+
+	wctx, wcancel := context.WithCancel(ctx)
+	go deliveryWorker(wctx)
+
+	r := buildRouter()
 	srv := &http.Server{Addr: ":8080", Handler: r}
 	go func() {
 		log.Println("svc-notify listening on :8080")
@@ -141,44 +239,40 @@ func handleSend(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "channel must be email|webhook|inbox"})
 		return
 	}
-	var id int64
-	err := db.QueryRow(c.Request.Context(),
-		`INSERT INTO notifications (channel, recipient, subject, body, status, created_by, tenant_id)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-		in.Channel, in.To, in.Subject, in.Body, status, sender, claimsOf(c).TenantId).Scan(&id)
-	if err != nil {
+	n := &Notification{
+		Channel:       in.Channel,
+		Recipient:     in.To,
+		Subject:       in.Subject,
+		Body:          in.Body,
+		Status:        status,
+		Attempts:      0,
+		NextAttemptAt: time.Now(),
+		CreatedBy:     sender,
+		TenantID:      claims.TenantId,
+	}
+	if err := notifRepo.Create(c.Request.Context(), n); err != nil {
 		c.JSON(500, gin.H{"error": "insert failed"})
 		return
 	}
-	c.JSON(200, gin.H{"id": id, "status": status})
+	c.JSON(200, gin.H{"id": n.ID, "status": status})
 }
 
 func handleMine(c *gin.Context) {
 	claims := claimsOf(c)
-	rows, err := db.Query(c.Request.Context(),
-		`SELECT id, subject, body, status, created_at::text FROM notifications
-		 WHERE channel='inbox' AND recipient=$1
-		   AND (tenant_id=$2 OR $2=0 OR tenant_id=0)
-		 ORDER BY id DESC LIMIT 100`,
-		strconv.Itoa(claims.UserId), claims.TenantId)
+	rows, err := notifRepo.All(c.Request.Context(), func(q *gorm.DB) *gorm.DB {
+		q = q.Where("channel = ? AND recipient = ?", "inbox", strconv.Itoa(claims.UserId))
+		if claims.TenantId != 0 {
+			q = q.Where("(tenant_id = ? OR tenant_id = 0)", claims.TenantId)
+		}
+		return q.Order("id DESC").Limit(100)
+	})
 	if err != nil {
 		c.JSON(500, gin.H{"error": "query failed"})
 		return
 	}
-	defer rows.Close()
-	type msg struct {
-		ID        int64  `json:"id"`
-		Subject   string `json:"subject"`
-		Body      string `json:"body"`
-		Status    string `json:"status"`
-		CreatedAt string `json:"createdAt"`
-	}
-	items := []msg{}
-	for rows.Next() {
-		var m msg
-		if rows.Scan(&m.ID, &m.Subject, &m.Body, &m.Status, &m.CreatedAt) == nil {
-			items = append(items, m)
-		}
+	items := make([]inboxRowDTO, 0, len(rows))
+	for _, m := range rows {
+		items = append(items, m.toInboxDTO())
 	}
 	c.JSON(200, gin.H{"items": items})
 }
@@ -190,11 +284,13 @@ func handleMarkRead(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "bad id"})
 		return
 	}
-	tag, err := db.Exec(c.Request.Context(),
-		`UPDATE notifications SET status='read' WHERE id=$1 AND channel='inbox' AND recipient=$2
-		   AND (tenant_id=$3 OR $3=0 OR tenant_id=0)`,
-		id, strconv.Itoa(claims.UserId), claims.TenantId)
-	if err != nil || tag.RowsAffected() == 0 {
+	q := ormDB.WithContext(c.Request.Context()).Model(&Notification{}).
+		Where("id = ? AND channel = ? AND recipient = ?", id, "inbox", strconv.Itoa(claims.UserId))
+	if claims.TenantId != 0 {
+		q = q.Where("(tenant_id = ? OR tenant_id = 0)", claims.TenantId)
+	}
+	res := q.Updates(map[string]any{"status": "read"})
+	if res.Error != nil || res.RowsAffected == 0 {
 		c.JSON(404, gin.H{"error": "message not found"})
 		return
 	}
@@ -208,49 +304,43 @@ func handleOutbox(c *gin.Context) {
 		c.JSON(403, gin.H{"error": "admin required"})
 		return
 	}
-	rows, err := db.Query(c.Request.Context(),
-		`SELECT id, channel, recipient, subject, status, attempts, last_error, created_by, created_at::text
-		 FROM notifications WHERE channel IN ('email','webhook')
-		   AND (tenant_id=$1 OR $1=0)
-		 ORDER BY id DESC LIMIT 100`, claims.TenantId)
+	rows, err := notifRepo.All(c.Request.Context(), func(q *gorm.DB) *gorm.DB {
+		q = q.Where("channel IN ?", []string{"email", "webhook"})
+		if claims.TenantId != 0 {
+			q = q.Where("tenant_id = ?", claims.TenantId)
+		}
+		return q.Order("id DESC").Limit(100)
+	})
 	if err != nil {
 		c.JSON(500, gin.H{"error": "query failed"})
 		return
 	}
-	defer rows.Close()
-	type row struct {
-		ID        int64  `json:"id"`
-		Channel   string `json:"channel"`
-		Recipient string `json:"recipient"`
-		Subject   string `json:"subject"`
-		Status    string `json:"status"`
-		Attempts  int    `json:"attempts"`
-		LastError string `json:"lastError"`
-		CreatedBy string `json:"createdBy"`
-		CreatedAt string `json:"createdAt"`
-	}
-	items := []row{}
-	for rows.Next() {
-		var m row
-		if rows.Scan(&m.ID, &m.Channel, &m.Recipient, &m.Subject, &m.Status, &m.Attempts,
-			&m.LastError, &m.CreatedBy, &m.CreatedAt) == nil {
-			items = append(items, m)
-		}
+	items := make([]outboxRowDTO, 0, len(rows))
+	for _, m := range rows {
+		items = append(items, m.toOutboxDTO())
 	}
 	c.JSON(200, gin.H{"items": items})
 }
 
 // ── infra helpers ────────────────────────────────────────────
 
-func waitDB(ctx context.Context) {
+func openDBWithRetry(ctx context.Context, dsn string) *gorm.DB {
+	var lastErr error
 	for i := 0; i < 30; i++ {
-		if err := db.Ping(ctx); err == nil {
-			return
+		db, err := pform.Open(dsn)
+		if err == nil {
+			if sqlDB, sErr := db.DB(); sErr == nil && sqlDB.PingContext(ctx) == nil {
+				return db
+			} else if sErr != nil {
+				err = sErr
+			}
 		}
-		log.Printf("waiting for database (%d/30)", i+1)
+		lastErr = err
+		log.Printf("waiting for database (%d/30): %v", i+1, err)
 		time.Sleep(2 * time.Second)
 	}
-	log.Fatal("database unreachable")
+	log.Fatalf("database unreachable: %v", lastErr)
+	return nil
 }
 
 func mustEnv(name string) string {

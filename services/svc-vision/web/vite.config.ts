@@ -49,7 +49,9 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    assetsDir: 'static',
+    assetsDir: 'assets',
+    emptyOutDir: true,
+    manifest: true,
     sourcemap: false,
     minify: 'esbuild',
   },

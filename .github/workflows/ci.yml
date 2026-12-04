@@ -39,6 +39,47 @@ jobs:
       - name: 服务清单校验（pctl check）
         run: ./tools/pctl/pctl check
 
+  framework:
+    name: 框架 SDK 与基础服务回归
+    runs-on: ubuntu-latest
+    env:
+      GOMAXPROCS: "4"
+      CGO_ENABLED: "0"
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        module:
+          - sdk/go/pfauth
+          - sdk/go/pform
+          - sdk/go/pfinertia
+          - services/svc-ai
+          - services/svc-data
+          - services/svc-file
+          - services/svc-gitpulse
+          - services/svc-grants
+          - services/svc-jobs
+          - services/svc-notify
+          - services/svc-oauth
+          - services/svc-openapi
+          - services/svc-users
+          - services/svc-vision
+          - services/svc-site
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+      - name: 准备共享 SDK 构建副本
+        if: startsWith(matrix.module, 'services/')
+        run: |
+          mkdir -p "${{ matrix.module }}/sdk"
+          cp -r sdk/go/* "${{ matrix.module }}/sdk/"
+      - name: 单元与接口回归测试
+        working-directory: ${{ matrix.module }}
+        run: go test -p 2 -parallel 2 -count=1 ./...
+
   # 支付中心：处理资金，必须在 CI 里连真实 Postgres 跑全量测试。
   # 没设 PAY_TEST_DATABASE_URL 时 TestMain 会让所有数据库用例静默 Skip（假绿），所以这里显式设置；
   # 设置后每次运行都会重建 schema，因此只能指向一次性的服务容器，不要指向任何共享库。

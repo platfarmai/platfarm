@@ -18,6 +18,11 @@ auth:
 limits:
   rate_per_minute: 120
 
+admin_ui:
+  path: /console
+  embed: true
+  title: "消息通知"
+
 exposes:
   scopes:
     - { name: send, desc: 发送通知（email/webhook/站内信） }

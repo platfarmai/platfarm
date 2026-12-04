@@ -1,72 +1,118 @@
-// specs/015 迁移规范：migrations/NNN_name.sql，启动时按序自应用（append-only）。
+// specs/015 迁移规范：migrations/NNN_name.sql，启动时经 pform.MigrateSQL 按序自应用（append-only）。
 package main
 
 import (
-	"context"
 	"embed"
-	"fmt"
-	"sort"
-	"strconv"
+	"io/fs"
+	"regexp"
 	"strings"
+	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/platfarmai/sdk/go/pform"
+	"gorm.io/gorm"
 )
 
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
-func runMigrations(ctx context.Context, db *pgxpool.Pool) error {
-	if _, err := db.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
-		version    INT PRIMARY KEY,
-		name       TEXT NOT NULL,
-		applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-	)`); err != nil {
-		return err
-	}
-	entries, err := migrationsFS.ReadDir("migrations")
-	if err != nil {
-		return err
-	}
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		names = append(names, e.Name())
-	}
-	sort.Strings(names)
+// Provider represents an upstream LLM gateway provider (Anthropic / OpenAI).
+type Provider struct {
+	ID        int64     `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	Name      string    `gorm:"column:name;not null;uniqueIndex" json:"name"`
+	Kind      string    `gorm:"column:kind;not null;default:'anthropic'" json:"kind"`
+	BaseURL   string    `gorm:"column:base_url;not null;default:'https://api.anthropic.com'" json:"baseUrl"`
+	APIKey    string    `gorm:"column:api_key;not null" json:"-"`
+	Enabled   bool      `gorm:"column:enabled;not null;default:true" json:"enabled"`
+	CreatedAt time.Time `gorm:"column:created_at;autoCreateTime" json:"createdAt"`
+}
 
-	for _, name := range names {
-		version, verr := strconv.Atoi(strings.SplitN(name, "_", 2)[0])
-		if verr != nil {
-			return fmt.Errorf("migration %s: 文件名须以数字序号开头", name)
-		}
-		var applied bool
-		if err := db.QueryRow(ctx,
-			`SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)`, version).Scan(&applied); err != nil {
-			return err
-		}
-		if applied {
-			continue
-		}
-		sql, err := migrationsFS.ReadFile("migrations/" + name)
-		if err != nil {
-			return err
-		}
-		tx, err := db.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, string(sql)); err != nil {
-			_ = tx.Rollback(ctx)
-			return fmt.Errorf("migration %s: %w", name, err)
-		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO schema_migrations (version, name) VALUES ($1,$2)`, version, name); err != nil {
-			_ = tx.Rollback(ctx)
-			return err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return err
-		}
-		fmt.Printf("migration applied: %s\n", name)
+func (Provider) TableName() string { return pform.TableName("providers") }
+
+// ModelAlias maps a logical model alias to a specific Provider and upstream model name.
+type ModelAlias struct {
+	ID         int64     `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	Alias      string    `gorm:"column:alias;not null;uniqueIndex" json:"alias"`
+	ProviderID int64     `gorm:"column:provider_id;not null;index" json:"providerId"`
+	Model      string    `gorm:"column:model;not null" json:"model"`
+	Enabled    bool      `gorm:"column:enabled;not null;default:true" json:"enabled"`
+	CreatedAt  time.Time `gorm:"column:created_at;autoCreateTime" json:"createdAt"`
+}
+
+func (ModelAlias) TableName() string { return pform.TableName("model_aliases") }
+
+// VirtualKey represents a pfk-* virtual API key stored in the ai_keys table.
+type VirtualKey struct {
+	ID         int64      `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	Name       string     `gorm:"column:name;not null;uniqueIndex" json:"name"`
+	KeyHash    string     `gorm:"column:key_hash;not null;uniqueIndex" json:"-"`
+	Enabled    bool       `gorm:"column:enabled;not null;default:true" json:"enabled"`
+	CreatedAt  time.Time  `gorm:"column:created_at;autoCreateTime" json:"createdAt"`
+	LastUsedAt *time.Time `gorm:"column:last_used_at" json:"lastUsedAt"`
+}
+
+func (VirtualKey) TableName() string { return pform.TableName("ai_keys") }
+
+// UsageLog records per-call token consumption, status code, and latency in the usage table.
+type UsageLog struct {
+	ID           int64     `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	KeyName      string    `gorm:"column:key_name;not null;index:idx_usage_key,priority:1" json:"keyName"`
+	Alias        string    `gorm:"column:alias;not null;default:''" json:"alias"`
+	Provider     string    `gorm:"column:provider;not null" json:"provider"`
+	Model        string    `gorm:"column:model;not null" json:"model"`
+	InputTokens  int       `gorm:"column:input_tokens;not null;default:0" json:"inputTokens"`
+	OutputTokens int       `gorm:"column:output_tokens;not null;default:0" json:"outputTokens"`
+	Status       int       `gorm:"column:status;not null" json:"status"`
+	LatencyMs    int       `gorm:"column:latency_ms;not null;default:0" json:"latencyMs"`
+	CreatedAt    time.Time `gorm:"column:created_at;autoCreateTime;index:idx_usage_time;index:idx_usage_key,priority:2" json:"createdAt"`
+}
+
+func (UsageLog) TableName() string { return pform.TableName("usage") }
+
+func runMigrations(ormDB *gorm.DB) error {
+	return pform.MigrateSQL(ormDB, migrationSource(ormDB, migrationsFS), "migrations")
+}
+
+var addColumnIfNotExistsRe = regexp.MustCompile(`(?i)ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+(\w+)([^;]*);`)
+
+type sqliteCompatFS struct {
+	base fs.FS
+	db   *gorm.DB
+}
+
+func migrationSource(db *gorm.DB, src fs.FS) fs.FS {
+	if db != nil && db.Dialector != nil && db.Dialector.Name() == "sqlite" {
+		return &sqliteCompatFS{base: src, db: db}
 	}
-	return nil
+	return src
+}
+
+func (s *sqliteCompatFS) Open(name string) (fs.File, error) {
+	return s.base.Open(name)
+}
+
+func (s *sqliteCompatFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	return fs.ReadDir(s.base, name)
+}
+
+func (s *sqliteCompatFS) ReadFile(name string) ([]byte, error) {
+	raw, err := fs.ReadFile(s.base, name)
+	if err != nil {
+		return nil, err
+	}
+	sql := string(raw)
+	sql = strings.ReplaceAll(sql, "BIGSERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
+	sql = strings.ReplaceAll(sql, "TIMESTAMPTZ", "DATETIME")
+	sql = strings.ReplaceAll(sql, "DEFAULT now()", "DEFAULT CURRENT_TIMESTAMP")
+	sql = addColumnIfNotExistsRe.ReplaceAllStringFunc(sql, func(m string) string {
+		sub := addColumnIfNotExistsRe.FindStringSubmatch(m)
+		if len(sub) == 4 {
+			table, col, rest := sub[1], sub[2], sub[3]
+			if s.db.Migrator().HasColumn(table, col) {
+				return "-- column " + col + " already exists;"
+			}
+			return "ALTER TABLE " + table + " ADD COLUMN " + col + rest + ";"
+		}
+		return m
+	})
+	return []byte(sql), nil
 }

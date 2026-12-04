@@ -12,5 +12,19 @@ export default defineConfig({
       },
     }),
   ],
-  build: { outDir: "dist", emptyOutDir: true },
+  build: {
+    outDir: "dist",
+    emptyOutDir: true,
+    manifest: true,
+    rollupOptions: {
+      input: "src/main.js",
+    },
+  },
+  server: {
+    proxy: {
+      "/api": "http://localhost:18000",
+      "/auth": "http://localhost:18000",
+      "/platform": "http://localhost:18000",
+    },
+  },
 });

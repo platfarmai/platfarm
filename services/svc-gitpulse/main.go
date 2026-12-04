@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"embed"
 	"io/fs"
 	"log"
 	"net/http"
@@ -15,11 +16,10 @@ import (
 	"syscall"
 	"time"
 
-	"embed"
-
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/platfarmai/sdk/go/pfauth"
+	"github.com/platfarmai/sdk/go/pfinertia"
 )
 
 const (
@@ -29,6 +29,10 @@ const (
 
 //go:embed all:web/dist
 var distFS embed.FS
+
+const pfUIHeadHTML = `<link rel="stylesheet" href="/platform/ui/v1/pf-ui.css">` + "\n  " +
+	`<link rel="stylesheet" href="/platform/ui/v1/tw.css">` + "\n  " +
+	`<script src="/platform/ui/v1/pf-ui.js" defer></script>`
 
 var draining atomic.Bool
 
@@ -51,34 +55,7 @@ func requireAdmin(c *gin.Context) {
 	}
 }
 
-func main() {
-	pfauth.Load()
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	dbURL := os.Getenv("GITPULSE_DATABASE_URL")
-	if dbURL == "" {
-		log.Fatal("GITPULSE_DATABASE_URL 未配置")
-	}
-	db, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		log.Fatalf("db connect: %v", err)
-	}
-	defer db.Close()
-	if err := runMigrations(ctx, db); err != nil {
-		log.Fatalf("migrations: %v", err)
-	}
-
-	ai := newAIClient()
-	if ai.enabled() {
-		log.Printf("AI enabled: model=%s", ai.model)
-	} else {
-		log.Printf("AI disabled（未配置 ANTHROPIC_API_KEY）：仅规则分析")
-	}
-	startPoller(ctx, db, ai)
-
-	gin.SetMode(gin.ReleaseMode)
+func buildRouter(db *pgxpool.Pool, ai *aiClient) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery())
 
@@ -119,7 +96,45 @@ func main() {
 	api.POST("/issues/:id/matches/:matchId/confirm", confirmMatchHandler(db))
 	api.POST("/issues/:id/matches/:matchId/reject", rejectMatchHandler(db))
 
-	mountConsole(r)
+	mountConsole(r, db)
+	return r
+}
+
+func main() {
+	pfauth.Load()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	dbURL := os.Getenv("GITPULSE_DATABASE_URL")
+	if dbURL == "" {
+		log.Fatal("GITPULSE_DATABASE_URL 未配置")
+	}
+	var err error
+	ormDB, err = initORM(ctx, dbURL)
+	if err != nil {
+		log.Fatalf("orm init & migrations: %v", err)
+	}
+	if sqlDB, err := ormDB.DB(); err == nil {
+		defer sqlDB.Close()
+	}
+
+	db, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		log.Fatalf("db connect: %v", err)
+	}
+	defer db.Close()
+
+	ai := newAIClient()
+	if ai.enabled() {
+		log.Printf("AI enabled: model=%s", ai.model)
+	} else {
+		log.Printf("AI disabled（未配置 ANTHROPIC_API_KEY）：仅规则分析")
+	}
+	startPoller(ctx, db, ai)
+
+	gin.SetMode(gin.ReleaseMode)
+	r := buildRouter(db, ai)
 
 	srv := &http.Server{Addr: ":8080", Handler: r}
 	go func() {
@@ -141,36 +156,66 @@ func main() {
 	_ = srv.Shutdown(sctx)
 }
 
-// ── 内嵌管理台 SPA（同 svc-users 模式）────────────────
+// ── Inertia.js 管理台控制台 ────────────────────────────
 
-func mountConsole(r *gin.Engine) {
+func mountConsole(r *gin.Engine, db *pgxpool.Pool) {
 	sub, err := fs.Sub(distFS, "web/dist")
 	if err != nil {
 		panic(err)
 	}
-	fileServer := http.FileServer(http.FS(sub))
-	serveIndex := func(c *gin.Context) {
-		data, err := fs.ReadFile(sub, "index.html")
-		if err != nil {
-			c.String(http.StatusInternalServerError, "console 未构建")
-			return
-		}
-		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
+
+	engine := pfinertia.New(pfinertia.Config{
+		RootTitle: "GitPulse 控制台",
+		BasePath:  consolePrefix,
+		DistFS:    sub,
+		EntryName: "index.html",
+		HeadHTML:  pfUIHeadHTML,
+	})
+	engine.MountStatic(r)
+
+	renderConsole := func(c *gin.Context) {
+		claims, authErr := pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
+		tab := c.DefaultQuery("tab", "overview")
+
+		engine.Render(c, "Console", pfinertia.Props{
+			"initialTab": tab,
+			"initialMe": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
+				if authErr != nil || claims == nil {
+					return nil, nil
+				}
+				return gin.H{
+					"service":  "svc-gitpulse",
+					"userId":   claims.UserId,
+					"username": claims.Username,
+					"role":     claims.Role,
+				}, nil
+			}),
+			"initialRepos": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
+				if authErr != nil || claims == nil {
+					return nil, nil
+				}
+				repos, err := loadRepos(ctx.Request.Context(), db, false)
+				if err != nil || repos == nil {
+					return []Repo{}, nil
+				}
+				return repos, nil
+			}),
+		})
 	}
-	serve := func(c *gin.Context) {
-		rel := strings.TrimPrefix(strings.TrimPrefix(c.Request.URL.Path, consolePrefix), "/")
-		if rel == "" {
-			serveIndex(c)
+
+	consoleMW := engine.Middleware()
+	r.GET(consolePrefix, consoleMW, renderConsole)
+	r.GET(consolePrefix+"/", consoleMW, renderConsole)
+	r.NoRoute(func(c *gin.Context) {
+		if (c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead) &&
+			strings.HasPrefix(c.Request.URL.Path, consolePrefix+"/") &&
+			!strings.HasPrefix(c.Request.URL.Path, consolePrefix+"/assets/") {
+			consoleMW(c)
+			if !c.IsAborted() {
+				renderConsole(c)
+			}
 			return
 		}
-		if st, err := fs.Stat(sub, rel); err != nil || st.IsDir() {
-			serveIndex(c)
-			return
-		}
-		req := c.Request.Clone(c.Request.Context())
-		req.URL.Path = "/" + rel
-		fileServer.ServeHTTP(c.Writer, req)
-	}
-	r.GET(consolePrefix, func(c *gin.Context) { c.Redirect(http.StatusMovedPermanently, consolePrefix+"/") })
-	r.GET(consolePrefix+"/*filepath", serve)
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+	})
 }

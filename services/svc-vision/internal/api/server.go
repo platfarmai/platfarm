@@ -30,6 +30,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/platfarmai/sdk/go/pfauth"
+	"github.com/platfarmai/sdk/go/pfinertia"
 
 	"platfarm/svc-vision/internal/alert"
 	"platfarm/svc-vision/internal/camera"
@@ -134,8 +135,8 @@ func (s *Server) setupRoutes() {
 	// 版本信息（网关已对非公开路由强制 JWT）。
 	g.GET("/version", s.getVersion)
 
-	// 内嵌控制台 SPA（service.yaml public_routes: GET /console/*）。
-	s.mountConsole(g)
+	// 内嵌控制台（service.yaml public_routes: GET /console/*），由 pfinertia 注入 Vite manifest 与初始 props。
+	s.mountConsole(r, g)
 
 	secured := g.Group("")
 	secured.Use(s.authMiddleware(), s.writeGuard())
@@ -252,37 +253,73 @@ func (s *Server) setupRoutes() {
 	s.router = r
 }
 
-// mountConsole 将内嵌 web/dist 以 SPA 方式挂到 /api/vision/console/*filepath（index.html 回退）。
-func (s *Server) mountConsole(g *gin.RouterGroup) {
+// mountConsole 通过 sdk/go/pfinertia 挂载 /api/vision/console 控制台及 Vite 构建资产（含 Vue Router 子路径回退）。
+func (s *Server) mountConsole(r *gin.Engine, g *gin.RouterGroup) {
 	if s.dist == nil {
 		return
 	}
-	fileServer := http.FileServer(http.FS(s.dist))
-	serveIndex := func(c *gin.Context) {
-		data, err := fs.ReadFile(s.dist, "index.html")
-		if err != nil {
-			c.String(http.StatusInternalServerError, "index missing")
-			return
-		}
+	consolePrefix := mount + "/console"
+	engine := pfinertia.New(pfinertia.Config{
+		RootTitle: "Vision",
+		BasePath:  consolePrefix,
+		DistFS:    s.dist,
+		EntryName: "index.html",
+		HeadHTML:  `<link rel="stylesheet" href="/platform/ui/v1/pf-ui.css">`,
+	})
+	engine.MountStatic(r)
+
+	renderConsole := func(c *gin.Context) {
 		c.Header("Cache-Control", "no-cache, no-store, must-revalidate")
-		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
+		claims, authErr := pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
+
+		engine.Render(c, "Console", pfinertia.Props{
+			"service": "svc-vision",
+			"version": gin.H{
+				"version":   s.version,
+				"buildTime": s.buildTime,
+				"gitCommit": s.gitCommit,
+				"name":      s.cfg.Server.Name,
+			},
+			"initialUser": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
+				if authErr != nil || claims == nil {
+					return nil, nil
+				}
+				return gin.H{
+					"userId":   strconv.Itoa(claims.UserId),
+					"username": claims.Username,
+					"role":     claims.Role,
+					"tenantId": strconv.Itoa(claims.TenantId),
+				}, nil
+			}),
+			"initialMediaToken": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
+				if authErr != nil || claims == nil {
+					return nil, nil
+				}
+				expTime := time.Now().Add(mediaTokenTTL).UTC()
+				tok := s.makeMediaToken(claims.Username, mapRole(claims.Role), expTime.Unix())
+				return gin.H{
+					"token":     tok,
+					"expiresAt": expTime.Format(time.RFC3339),
+				}, nil
+			}),
+		})
 	}
-	serve := func(c *gin.Context) {
-		rel := strings.TrimPrefix(c.Param("filepath"), "/")
-		if rel == "" {
-			serveIndex(c)
+
+	consoleMW := engine.Middleware()
+	g.GET("/console", consoleMW, renderConsole)
+	g.GET("/console/", consoleMW, renderConsole)
+	r.NoRoute(func(c *gin.Context) {
+		if (c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead) &&
+			strings.HasPrefix(c.Request.URL.Path, consolePrefix+"/") &&
+			!strings.HasPrefix(c.Request.URL.Path, consolePrefix+"/assets/") {
+			consoleMW(c)
+			if !c.IsAborted() {
+				renderConsole(c)
+			}
 			return
 		}
-		if st, err := fs.Stat(s.dist, rel); err != nil || st.IsDir() {
-			serveIndex(c)
-			return
-		}
-		req := c.Request.Clone(c.Request.Context())
-		req.URL.Path = "/" + rel
-		fileServer.ServeHTTP(c.Writer, req)
-	}
-	g.GET("/console", func(c *gin.Context) { c.Redirect(http.StatusMovedPermanently, mount+"/console/") })
-	g.GET("/console/*filepath", serve)
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+	})
 }
 
 func (s *Server) loggerMiddleware() gin.HandlerFunc {

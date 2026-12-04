@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/minio/minio-go/v7"
+	"gorm.io/gorm"
 )
 
 const (
@@ -33,33 +34,24 @@ func orphanSweeper(ctx context.Context) {
 }
 
 func sweepOrphans(ctx context.Context) (int, error) {
-	rows, err := db.Query(ctx,
-		`SELECT id, storage_key FROM files WHERE created_at < now()-$1::interval ORDER BY id LIMIT $2`,
-		sweepMinAge.String(), sweepBatch)
+	cutoff := time.Now().Add(-sweepMinAge)
+	cands, err := fileRepo.All(ctx, func(q *gorm.DB) *gorm.DB {
+		return q.Where("created_at < ?", cutoff).Order("id ASC").Limit(sweepBatch)
+	})
 	if err != nil {
 		return 0, err
 	}
-	type cand struct {
-		id  int64
-		key string
-	}
-	var cands []cand
-	for rows.Next() {
-		var c cand
-		if rows.Scan(&c.id, &c.key) == nil {
-			cands = append(cands, c)
-		}
-	}
-	rows.Close()
 
 	removed := 0
 	for _, c := range cands {
-		if _, err := s3.StatObject(ctx, bucket, c.key, minio.StatObjectOptions{}); err == nil {
-			continue // 对象存在，正常文件
-		} else if resp := minio.ToErrorResponse(err); resp.Code != "NoSuchKey" && resp.StatusCode != 404 {
-			continue // 存储不可用等非缺失错误：跳过，下轮再看
+		if s3 != nil {
+			if _, err := s3.StatObject(ctx, bucket, c.StorageKey, minio.StatObjectOptions{}); err == nil {
+				continue // 对象存在，正常文件
+			} else if resp := minio.ToErrorResponse(err); resp.Code != "NoSuchKey" && resp.StatusCode != 404 {
+				continue // 存储不可用等非缺失错误：跳过，下轮再看
+			}
 		}
-		if _, err := db.Exec(ctx, `DELETE FROM files WHERE id=$1`, c.id); err == nil {
+		if err := fileRepo.Delete(ctx, c.ID); err == nil {
 			removed++
 		}
 	}

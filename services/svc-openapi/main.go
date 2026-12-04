@@ -1,6 +1,6 @@
 // svc-openapi — open-platform admin console (specs/010).
 // Proxies the auth internal apps API (service token + admin OBO) and serves an
-// embedded Vue SPA under /api/openapi/console. Admin-only.
+// Inertia.js + Vue 3 console under /api/openapi/console via sdk/go/pfinertia. Admin-only.
 package main
 
 import (
@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/platfarmai/sdk/go/pfinertia"
 )
 
 //go:embed all:web/dist
@@ -22,21 +23,21 @@ var distFS embed.FS
 
 const consolePrefix = "/api/openapi/console"
 
-func main() {
-	mustLoadPub()
-	ac := newAuthClient()
+const pfUIHeadHTML = `<link rel="stylesheet" href="/platform/ui/v1/pf-ui.css">` + "\n  " +
+	`<link rel="stylesheet" href="/platform/ui/v1/tw.css">` + "\n  " +
+	`<script src="/platform/ui/v1/pf-ui.js" defer></script>`
 
-	gin.SetMode(gin.ReleaseMode)
+func buildRouter(ac *authClient) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery())
 
-	r.GET("/healthz", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
-	r.GET("/readyz", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
+	r.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+	r.GET("/readyz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
 
-	mountConsole(r)
+	mountConsole(r, ac)
 
 	api := r.Group("/api/openapi", requireAdmin)
-	api.GET("/scopes", func(c *gin.Context) { c.JSON(200, scopeCatalog()) })
+	api.GET("/scopes", func(c *gin.Context) { c.JSON(http.StatusOK, scopeCatalog()) })
 	api.GET("/apps", proxyList(ac))
 	api.POST("/apps", proxyBody(ac, http.MethodPost, func(c *gin.Context) string { return "/internal/auth/apps" }))
 	api.PATCH("/apps/:key", proxyBody(ac, http.MethodPatch, func(c *gin.Context) string {
@@ -46,6 +47,16 @@ func main() {
 		return "/internal/auth/apps/" + c.Param("key") + "/rotate"
 	}))
 	api.GET("/usage", handleUsage) // 用量视图（specs/013）
+
+	return r
+}
+
+func main() {
+	mustLoadPub()
+	ac := newAuthClient()
+
+	gin.SetMode(gin.ReleaseMode)
+	r := buildRouter(ac)
 
 	log.Println("svc-openapi listening on :8080")
 	log.Fatal(r.Run(":8080"))
@@ -106,38 +117,86 @@ func parseScopeCatalog(raw string) []scopeEntry {
 	return out
 }
 
-// ── embedded SPA ─────────────────────────────────────────────
+// ── Inertia.js Console ───────────────────────────────────────
 
-func mountConsole(r *gin.Engine) {
+func mountConsole(r *gin.Engine, ac *authClient) {
 	sub, err := fs.Sub(distFS, "web/dist")
 	if err != nil {
 		panic(err)
 	}
-	fileServer := http.FileServer(http.FS(sub))
-	serveIndex := func(c *gin.Context) {
-		data, err := fs.ReadFile(sub, "index.html")
-		if err != nil {
-			c.String(500, "index missing")
-			return
+
+	engine := pfinertia.New(pfinertia.Config{
+		RootTitle: "PlatFarm Open API",
+		BasePath:  consolePrefix,
+		DistFS:    sub,
+		EntryName: "index.html",
+		HeadHTML:  pfUIHeadHTML,
+	})
+	engine.MountStatic(r)
+
+	renderConsole := func(c *gin.Context) {
+		rawTok, claims, authErr := extractAdmin(c)
+		window := c.DefaultQuery("window", "24h")
+
+		var authProp any
+		if authErr == nil && claims != nil {
+			authProp = gin.H{
+				"userId":   claims.UserId,
+				"username": claims.Username,
+				"role":     claims.Role,
+			}
 		}
-		c.Data(200, "text/html; charset=utf-8", data)
+
+		engine.Render(c, "Console", pfinertia.Props{
+			"auth":   authProp,
+			"scopes": scopeCatalog(),
+			"apps": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
+				if authErr != nil || ac == nil {
+					return []any{}, nil
+				}
+				status, out, callErr := ac.call(http.MethodGet, "/internal/auth/apps", rawTok, nil)
+				if callErr != nil || status < 200 || status >= 300 {
+					return []any{}, nil
+				}
+				var apps []any
+				if err := json.Unmarshal(out, &apps); err != nil || apps == nil {
+					return []any{}, nil
+				}
+				return apps, nil
+			}),
+			"usage": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
+				_, payload := queryUsage(window)
+				return payload, nil
+			}),
+			"quota": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
+				return gin.H{
+					"defaultRatePerMin": 60,
+					"window":            window,
+					"lokiEnabled":       lokiURL() != "",
+				}, nil
+			}),
+		})
 	}
-	serve := func(c *gin.Context) {
-		rel := strings.TrimPrefix(strings.TrimPrefix(c.Request.URL.Path, consolePrefix), "/")
-		if rel == "" {
-			serveIndex(c)
+
+	consoleMW := engine.Middleware()
+	r.GET(consolePrefix, requireAdmin, consoleMW, renderConsole)
+	r.GET(consolePrefix+"/", requireAdmin, consoleMW, renderConsole)
+	r.NoRoute(func(c *gin.Context) {
+		if (c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead) &&
+			strings.HasPrefix(c.Request.URL.Path, consolePrefix+"/") &&
+			!strings.HasPrefix(c.Request.URL.Path, consolePrefix+"/assets/") {
+			requireAdmin(c)
+			if c.IsAborted() {
+				return
+			}
+			consoleMW(c)
+			if !c.IsAborted() {
+				renderConsole(c)
+			}
 			return
 		}
-		if st, err := fs.Stat(sub, rel); err != nil || st.IsDir() {
-			serveIndex(c)
-			return
-		}
-		req := c.Request.Clone(c.Request.Context())
-		req.URL.Path = "/" + rel
-		fileServer.ServeHTTP(c.Writer, req)
-	}
-	r.GET(consolePrefix, func(c *gin.Context) { c.Redirect(301, consolePrefix+"/") })
-	r.GET(consolePrefix+"/*filepath", serve)
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+	})
 }
 
 // ── tiny JSON helpers (avoid a struct just to read one field) ──

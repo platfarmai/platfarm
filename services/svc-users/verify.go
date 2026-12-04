@@ -1,27 +1,31 @@
 // 邮箱验证流（specs/021）：登录用户为自己账号上的邮箱做归属验证。
-// 码在本服务生成校验（reset_codes 表 purpose=verify），邮件经 svc-notify，
+// 码在本服务生成校验（reset_codes 表 purpose=verify，pform + ResetCode），邮件经 svc-notify，
 // 结论经 auth 内网 set-email-verified 记录（附录 G 模式）。
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/platfarmai/sdk/go/pfauth"
+	"github.com/platfarmai/sdk/go/pform"
+	"gorm.io/gorm"
 )
 
 // requireUser 任意登录用户（access token）→ claims；失败已写响应。
 func requireUser(c *gin.Context) *Claims {
-	h := c.GetHeader("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
+	raw := extractUserToken(c)
+	if raw == "" {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing bearer token"})
 		return nil
 	}
-	claims, err := pfauth.Verify(strings.TrimPrefix(h, "Bearer "))
+	claims, err := pfauth.Verify(raw)
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return nil
@@ -29,18 +33,18 @@ func requireUser(c *gin.Context) *Claims {
 	return claims
 }
 
-func initVerify(r *gin.Engine, ac *authClient) {
-	if resetDB == nil { // 与找回密码共用库；未配置则同样降级
+func initVerify(r *gin.Engine, ac *authClient, resetRepo *pform.Repo[ResetCode]) {
+	if resetRepo == nil { // 与找回密码共用库；未配置则同样降级
 		unavailable := func(c *gin.Context) { c.JSON(503, gin.H{"error": "email verification not configured"}) }
 		r.POST("/api/users/verify-email/send", unavailable)
 		r.POST("/api/users/verify-email/confirm", unavailable)
 		return
 	}
-	r.POST("/api/users/verify-email/send", handleVerifySend(ac))
-	r.POST("/api/users/verify-email/confirm", handleVerifyConfirm(ac))
+	r.POST("/api/users/verify-email/send", handleVerifySend(ac, resetRepo))
+	r.POST("/api/users/verify-email/confirm", handleVerifyConfirm(ac, resetRepo))
 }
 
-func handleVerifySend(ac *authClient) gin.HandlerFunc {
+func handleVerifySend(ac *authClient, resetRepo *pform.Repo[ResetCode]) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := requireUser(c)
 		if claims == nil {
@@ -70,25 +74,33 @@ func handleVerifySend(ac *authClient) gin.HandlerFunc {
 			c.JSON(200, gin.H{"ok": true, "note": "already verified"})
 			return
 		}
-		var recent int
-		_ = resetDB.QueryRow(c.Request.Context(),
-			`SELECT count(*) FROM reset_codes
-			 WHERE user_id=$1 AND purpose='verify' AND created_at > now()-interval '1 hour'`,
-			u.ID).Scan(&recent)
+
+		ctx := c.Request.Context()
+		cutoff := time.Now().Add(-1 * time.Hour)
+		recent, _ := resetRepo.Count(ctx, func(q *gorm.DB) *gorm.DB {
+			return q.Where("user_id = ? AND purpose = ? AND created_at > ?", u.ID, "verify", cutoff)
+		})
 		if recent >= maxCodesPerHour {
 			c.JSON(429, gin.H{"error": "too many codes, try later"})
 			return
 		}
+
 		code := randomCode()
-		if _, err := resetDB.Exec(c.Request.Context(),
-			`INSERT INTO reset_codes (user_id, email, code_hash, purpose, expires_at)
-			 VALUES ($1,$2,$3,'verify',now()+$4::interval)`,
-			u.ID, u.Email, hashCode(code), resetTTL.String()); err != nil {
+		now := time.Now()
+		if err := resetRepo.Create(ctx, &ResetCode{
+			UserID:    u.ID,
+			Email:     u.Email,
+			CodeHash:  hashCode(code),
+			Purpose:   "verify",
+			ExpiresAt: now.Add(resetTTL),
+			CreatedAt: now,
+		}); err != nil {
 			c.JSON(500, gin.H{"error": "store failed"})
 			return
 		}
 		payload, _ := json.Marshal(map[string]string{
-			"channel": "email", "to": u.Email,
+			"channel": "email",
+			"to":      u.Email,
 			"subject": "Platfarm 邮箱验证码",
 			"body":    "您的邮箱验证码是 " + code + "，15 分钟内有效。",
 		})
@@ -99,7 +111,7 @@ func handleVerifySend(ac *authClient) gin.HandlerFunc {
 	}
 }
 
-func handleVerifyConfirm(ac *authClient) gin.HandlerFunc {
+func handleVerifyConfirm(ac *authClient, resetRepo *pform.Repo[ResetCode]) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := requireUser(c)
 		if claims == nil {
@@ -110,31 +122,29 @@ func handleVerifyConfirm(ac *authClient) gin.HandlerFunc {
 			c.JSON(400, gin.H{"error": "code required"})
 			return
 		}
-		var id int64
-		var userID, attempts int
-		var codeHash string
-		err := resetDB.QueryRow(c.Request.Context(),
-			`SELECT id, user_id, code_hash, attempts FROM reset_codes
-			 WHERE user_id=$1 AND purpose='verify' AND NOT used AND expires_at > now()
-			 ORDER BY id DESC LIMIT 1`, claims.UserId).Scan(&id, &userID, &codeHash, &attempts)
-		if err != nil || attempts >= maxResetAttempts {
+		ctx := c.Request.Context()
+		var rc ResetCode
+		err := resetRepo.Query(ctx).
+			Where("user_id = ? AND purpose = ? AND used = ? AND expires_at > ?", claims.UserId, "verify", false, time.Now()).
+			Order("id DESC").
+			First(&rc).Error
+		if err != nil || rc.Attempts >= maxResetAttempts {
 			c.JSON(401, gin.H{"error": "invalid or expired code"})
 			return
 		}
-		if codeHash != hashCode(in.Code) {
-			_, _ = resetDB.Exec(c.Request.Context(),
-				`UPDATE reset_codes SET attempts=attempts+1 WHERE id=$1`, id)
+		if subtle.ConstantTimeCompare([]byte(rc.CodeHash), []byte(hashCode(in.Code))) != 1 {
+			_ = resetRepo.Updates(ctx, rc.ID, map[string]any{"attempts": rc.Attempts + 1})
 			c.JSON(401, gin.H{"error": "invalid or expired code"})
 			return
 		}
 		status, body, err := ac.callService(http.MethodPost,
-			fmt.Sprintf("/internal/auth/users/%d/set-email-verified", userID), nil)
+			fmt.Sprintf("/internal/auth/users/%d/set-email-verified", rc.UserID), nil)
 		if err != nil || status != 200 {
 			log.Printf("set-email-verified failed: status=%d err=%v body=%s", status, err, body)
 			c.JSON(502, gin.H{"error": "verification update failed"})
 			return
 		}
-		_, _ = resetDB.Exec(c.Request.Context(), `UPDATE reset_codes SET used=true WHERE id=$1`, id)
+		_ = resetRepo.Updates(ctx, rc.ID, map[string]any{"used": true})
 		c.JSON(200, gin.H{"ok": true, "note": "email verified"})
 	}
 }

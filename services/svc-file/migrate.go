@@ -1,73 +1,114 @@
-// specs/015 迁移规范参考实现：migrations/NNN_name.sql，启动时按序自应用（append-only）。
-// 每个文件一个事务；版本记入 schema_migrations。改过已应用文件 = 违规，用新文件向前修。
+// specs/015 迁移规范实现：基于 sdk/go/pform 的 MigrateSQL 按序应用 migrations/NNN_*.sql。
 package main
 
 import (
+	"bytes"
 	"context"
 	"embed"
-	"fmt"
-	"sort"
-	"strconv"
+	"io"
+	"io/fs"
+	"regexp"
 	"strings"
+	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/platfarmai/sdk/go/pform"
+	"gorm.io/gorm"
 )
 
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
-func runMigrations(ctx context.Context, db *pgxpool.Pool) error {
-	if _, err := db.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
-		version    INT PRIMARY KEY,
-		name       TEXT NOT NULL,
-		applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-	)`); err != nil {
-		return err
+func runMigrations(ctx context.Context, ormDB *gorm.DB) error {
+	targetFS := fs.FS(migrationsFS)
+	if ormDB != nil && ormDB.Dialector.Name() == "sqlite" {
+		targetFS = &sqliteCompatFS{base: migrationsFS, db: ormDB}
 	}
-	entries, err := migrationsFS.ReadDir("migrations")
-	if err != nil {
-		return err
-	}
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		names = append(names, e.Name())
-	}
-	sort.Strings(names)
-
-	for _, name := range names {
-		version, verr := strconv.Atoi(strings.SplitN(name, "_", 2)[0])
-		if verr != nil {
-			return fmt.Errorf("migration %s: 文件名须以数字序号开头", name)
-		}
-		var applied bool
-		if err := db.QueryRow(ctx,
-			`SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)`, version).Scan(&applied); err != nil {
-			return err
-		}
-		if applied {
-			continue
-		}
-		sql, err := migrationsFS.ReadFile("migrations/" + name)
-		if err != nil {
-			return err
-		}
-		tx, err := db.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, string(sql)); err != nil {
-			_ = tx.Rollback(ctx)
-			return fmt.Errorf("migration %s: %w", name, err)
-		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO schema_migrations (version, name) VALUES ($1,$2)`, version, name); err != nil {
-			_ = tx.Rollback(ctx)
-			return err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return err
-		}
-		fmt.Printf("migration applied: %s\n", name)
-	}
-	return nil
+	return pform.MigrateSQLContext(ctx, ormDB, targetFS, "migrations")
 }
+
+var (
+	reBigSerialPK   = regexp.MustCompile(`(?i)\bBIGSERIAL\s+PRIMARY\s+KEY\b`)
+	reTimestamptz   = regexp.MustCompile(`(?i)\bTIMESTAMPTZ\b`)
+	reDefaultNow    = regexp.MustCompile(`(?i)\bDEFAULT\s+now\(\)`)
+	reAddColIfNotEx = regexp.MustCompile(`(?im)^\s*ALTER\s+TABLE\s+([a-zA-Z0-9_]+)\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+([a-zA-Z0-9_]+)\s+([^;]+);?`)
+)
+
+// sqliteCompatFS 在纯 Go SQLite (:memory: / 文件) 模式下透明适配 PostgreSQL DDL，
+// 保持 migrations/*.sql 原文件 append-only 不被修改（PostgreSQL 原样执行）。
+type sqliteCompatFS struct {
+	base fs.FS
+	db   *gorm.DB
+}
+
+func (s *sqliteCompatFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	return fs.ReadDir(s.base, name)
+}
+
+func (s *sqliteCompatFS) Open(name string) (fs.File, error) {
+	f, err := s.base.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || info.IsDir() || !strings.HasSuffix(strings.ToLower(name), ".sql") {
+		return f, nil
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	adapted := adaptPostgresSQLForSQLite(s.db, string(raw))
+	return &memSQLFile{
+		Reader:  bytes.NewReader([]byte(adapted)),
+		name:    info.Name(),
+		size:    int64(len(adapted)),
+		modTime: info.ModTime(),
+	}, nil
+}
+
+func adaptPostgresSQLForSQLite(db *gorm.DB, sqlText string) string {
+	out := reBigSerialPK.ReplaceAllString(sqlText, "INTEGER PRIMARY KEY AUTOINCREMENT")
+	out = reTimestamptz.ReplaceAllString(out, "DATETIME")
+	out = reDefaultNow.ReplaceAllString(out, "DEFAULT CURRENT_TIMESTAMP")
+	out = reAddColIfNotEx.ReplaceAllStringFunc(out, func(match string) string {
+		sub := reAddColIfNotEx.FindStringSubmatch(match)
+		if len(sub) < 4 {
+			return match
+		}
+		tbl, col, rest := sub[1], sub[2], strings.TrimSpace(sub[3])
+		if sqliteHasColumn(db, tbl, col) {
+			return "SELECT 1;"
+		}
+		return "ALTER TABLE " + tbl + " ADD COLUMN " + col + " " + rest + ";"
+	})
+	return out
+}
+
+func sqliteHasColumn(db *gorm.DB, table, column string) bool {
+	if db == nil {
+		return false
+	}
+	var cnt int64
+	query := "SELECT COUNT(1) FROM pragma_table_info('" + table + "') WHERE LOWER(name) = LOWER(?)"
+	if err := db.Raw(query, column).Scan(&cnt).Error; err != nil {
+		return false
+	}
+	return cnt > 0
+}
+
+type memSQLFile struct {
+	*bytes.Reader
+	name    string
+	size    int64
+	modTime time.Time
+}
+
+func (m *memSQLFile) Stat() (fs.FileInfo, error) { return m, nil }
+func (m *memSQLFile) Close() error               { return nil }
+func (m *memSQLFile) Name() string               { return m.name }
+func (m *memSQLFile) Size() int64                { return m.size }
+func (m *memSQLFile) Mode() fs.FileMode          { return 0o444 }
+func (m *memSQLFile) ModTime() time.Time         { return m.modTime }
+func (m *memSQLFile) IsDir() bool                { return false }
+func (m *memSQLFile) Sys() any                   { return nil }

@@ -3,6 +3,7 @@ package models
 import (
 	"time"
 
+	"github.com/platfarmai/sdk/go/pform"
 	"gorm.io/gorm"
 )
 
@@ -137,11 +138,11 @@ type SystemConfig struct {
 	Desc  string `gorm:"size:200" json:"desc"`
 }
 
-func (Camera) TableName() string       { return "cameras" }
-func (Recording) TableName() string    { return "recordings" }
-func (Snapshot) TableName() string     { return "snapshots" }
-func (Alert) TableName() string        { return "alerts" }
-func (SystemConfig) TableName() string { return "system_configs" }
+func (Camera) TableName() string       { return pform.TableName("cameras") }
+func (Recording) TableName() string    { return pform.TableName("recordings") }
+func (Snapshot) TableName() string     { return pform.TableName("snapshots") }
+func (Alert) TableName() string        { return pform.TableName("alerts") }
+func (SystemConfig) TableName() string { return pform.TableName("system_configs") }
 
 const (
 	CameraStatusOnline  = "online"

@@ -23,6 +23,11 @@ auth:
 limits:
   rate_per_minute: 120
 
+admin_ui:
+  path: /console
+  embed: true
+  title: "权限分配"
+
 exposes:
   scopes:
     - { name: read, desc: 查询角色分配 }

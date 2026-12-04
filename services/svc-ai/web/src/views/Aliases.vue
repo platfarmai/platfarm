@@ -1,78 +1,62 @@
 <script setup>
-import { ref, onMounted, computed } from "vue";
-import { api, toastOk, toastErr, confirmDanger } from "../api.js";
+import { ref, computed, watchEffect } from "vue";
+import { router } from "@inertiajs/vue3";
+import { confirmDanger } from "../utils.js";
 
-const loading = ref(true);
-const aliases = ref([]);
-const providers = ref([]);
+const props = defineProps({
+  aliases: { type: Array, default: () => [] },
+  providers: { type: Array, default: () => [] },
+});
+
+const adminBase = "/api/ai/admin";
 const showAdd = ref(false);
 const saving = ref(false);
 const form = ref({ alias: "", providerId: "", model: "" });
 
-const empty = computed(() => !loading.value && !aliases.value.length);
-const enabledProviders = computed(() => (providers.value || []).filter((p) => p.enabled));
+const empty = computed(() => !props.aliases?.length);
+const enabledProviders = computed(() => (props.providers || []).filter((p) => p.enabled));
 
-async function loadProviders() {
-  const data = await api("GET", "/admin/providers");
-  providers.value = data.providers || [];
+watchEffect(() => {
   if (!form.value.providerId && enabledProviders.value.length) {
     form.value.providerId = String(enabledProviders.value[0].id);
   }
+});
+
+function refresh() {
+  router.reload({ only: ["aliases", "providers"] });
 }
 
-async function load() {
-  loading.value = true;
-  try {
-    const [aliasData] = await Promise.all([
-      api("GET", "/admin/aliases"),
-      loadProviders(),
-    ]);
-    aliases.value = aliasData.aliases || [];
-  } catch (e) {
-    toastErr(e);
-  } finally {
-    loading.value = false;
-  }
-}
-
-async function create() {
-  try {
-    if (!form.value.alias.trim()) throw new Error("别名必填");
-    if (!form.value.providerId) throw new Error("请选择 Provider");
-    if (!form.value.model.trim()) throw new Error("真实模型必填");
-    saving.value = true;
-    await api("POST", "/admin/aliases", {
+function create() {
+  if (!form.value.alias.trim() || !form.value.providerId || !form.value.model.trim()) return;
+  saving.value = true;
+  router.post(
+    `${adminBase}/aliases`,
+    {
       alias: form.value.alias.trim(),
       providerId: Number(form.value.providerId),
       model: form.value.model.trim(),
-    });
-    toastOk("别名已添加");
-    showAdd.value = false;
-    form.value = {
-      alias: "",
-      providerId: enabledProviders.value[0] ? String(enabledProviders.value[0].id) : "",
-      model: "",
-    };
-    await load();
-  } catch (e) {
-    toastErr(e);
-  } finally {
-    saving.value = false;
-  }
+    },
+    {
+      preserveScroll: true,
+      onSuccess: () => {
+        showAdd.value = false;
+        form.value = {
+          alias: "",
+          providerId: enabledProviders.value[0] ? String(enabledProviders.value[0].id) : "",
+          model: "",
+        };
+      },
+      onFinish: () => {
+        saving.value = false;
+      },
+    }
+  );
 }
 
 async function remove(a) {
   if (!(await confirmDanger(`删除别名「${a.alias}」？`))) return;
-  try {
-    await api("DELETE", `/admin/aliases/${a.id}`);
-    toastOk("已删除");
-    await load();
-  } catch (e) {
-    toastErr(e);
-  }
+  router.delete(`${adminBase}/aliases/${a.id}`, { preserveScroll: true });
 }
-
-onMounted(load);
 </script>
 
 <template>
@@ -82,7 +66,7 @@ onMounted(load);
     </p>
 
     <div class="pf-toolbar mb-4">
-      <pf-button variant="default" size="sm" @click="load">刷新</pf-button>
+      <pf-button variant="default" size="sm" @click="refresh">刷新</pf-button>
       <pf-button variant="primary" size="sm" @click="showAdd = !showAdd">
         {{ showAdd ? "收起表单" : "添加别名" }}
       </pf-button>
@@ -117,12 +101,7 @@ onMounted(load);
       </form>
     </div>
 
-    <div v-if="loading" class="pf-card flex items-center gap-3">
-      <pf-spinner></pf-spinner>
-      <span class="pf-muted">加载别名…</span>
-    </div>
-
-    <div v-else-if="empty" class="pf-card">
+    <div v-if="empty" class="pf-card">
       <pf-empty>暂无模型别名。</pf-empty>
     </div>
 

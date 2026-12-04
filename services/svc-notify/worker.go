@@ -1,5 +1,5 @@
-// outbox 投递 worker：FOR UPDATE SKIP LOCKED 取件（多副本安全），指数退避，5 次后置 failed。
-// SMTP_HOST 未配置 = dev 模式：email 只记日志即算送达（本地开发不外发）。
+// outbox 投递 worker：Postgres 下 FOR UPDATE SKIP LOCKED 取件（多副本安全），SQLite 下单机事务回退；
+// 指数退避，5 次后置 failed。SMTP_HOST 未配置 = dev 模式：email 只记日志即算送达（本地开发不外发）。
 package main
 
 import (
@@ -14,6 +14,10 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/platfarmai/sdk/go/pform"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -37,61 +41,63 @@ func deliveryWorker(ctx context.Context) {
 }
 
 func deliverBatch(ctx context.Context) error {
-	tx, err := db.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	return pform.Transaction(ctx, ormDB, func(tx *gorm.DB) error {
+		now := time.Now()
+		q := tx.Model(&Notification{}).
+			Where("status = ? AND next_attempt_at <= ?", "pending", now).
+			Order("id ASC").
+			Limit(10)
+		if ormDB.Dialector.Name() == "postgres" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
+		}
 
-	rows, err := tx.Query(ctx,
-		`SELECT id, channel, recipient, subject, body, attempts FROM notifications
-		 WHERE status='pending' AND next_attempt_at <= now()
-		 ORDER BY id LIMIT 10 FOR UPDATE SKIP LOCKED`)
-	if err != nil {
-		return err
-	}
-	type job struct {
-		id                               int64
-		channel, recipient, subject, body string
-		attempts                          int
-	}
-	var jobs []job
-	for rows.Next() {
-		var j job
-		if rows.Scan(&j.id, &j.channel, &j.recipient, &j.subject, &j.body, &j.attempts) == nil {
-			jobs = append(jobs, j)
-		}
-	}
-	rows.Close()
-
-	for _, j := range jobs {
-		var derr error
-		switch j.channel {
-		case "email":
-			derr = sendEmail(j.recipient, j.subject, j.body)
-		case "webhook":
-			derr = sendWebhook(ctx, j.recipient, j.subject, j.body)
-		default:
-			derr = fmt.Errorf("unknown channel %q", j.channel)
-		}
-		if derr == nil {
-			_, err = tx.Exec(ctx,
-				`UPDATE notifications SET status='sent', sent_at=now(), last_error='' WHERE id=$1`, j.id)
-		} else if j.attempts+1 >= maxAttempts {
-			_, err = tx.Exec(ctx,
-				`UPDATE notifications SET status='failed', attempts=$2, last_error=$3 WHERE id=$1`,
-				j.id, j.attempts+1, derr.Error())
-		} else {
-			backoff := time.Duration(1<<uint(j.attempts)) * time.Minute
-			_, err = tx.Exec(ctx,
-				`UPDATE notifications SET attempts=$2, last_error=$3, next_attempt_at=now()+$4::interval WHERE id=$1`,
-				j.id, j.attempts+1, derr.Error(), backoff.String())
-		}
-		if err != nil {
+		var jobs []Notification
+		if err := q.Find(&jobs).Error; err != nil {
 			return err
 		}
-	}
-	return tx.Commit(ctx)
+
+		txNotifs := notifRepo.WithTx(tx)
+		for _, j := range jobs {
+			var derr error
+			switch j.Channel {
+			case "email":
+				derr = sendEmail(j.Recipient, j.Subject, j.Body)
+			case "webhook":
+				derr = sendWebhook(ctx, j.Recipient, j.Subject, j.Body)
+			default:
+				derr = fmt.Errorf("unknown channel %q", j.Channel)
+			}
+
+			finishedAt := time.Now()
+			if derr == nil {
+				if err := txNotifs.Updates(ctx, j.ID, map[string]any{
+					"status":     "sent",
+					"sent_at":    finishedAt,
+					"last_error": "",
+				}); err != nil {
+					return err
+				}
+			} else if j.Attempts+1 >= maxAttempts {
+				if err := txNotifs.Updates(ctx, j.ID, map[string]any{
+					"status":     "failed",
+					"attempts":   j.Attempts + 1,
+					"last_error": derr.Error(),
+				}); err != nil {
+					return err
+				}
+			} else {
+				backoff := time.Duration(1<<uint(j.Attempts)) * time.Minute
+				if err := txNotifs.Updates(ctx, j.ID, map[string]any{
+					"attempts":        j.Attempts + 1,
+					"last_error":      derr.Error(),
+					"next_attempt_at": finishedAt.Add(backoff),
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func sendEmail(to, subject, body string) error {
