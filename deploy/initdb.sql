@@ -1,14 +1,5 @@
--- Platfarm bundled-db 首次初始化（docker-entrypoint-initdb.d，仅新数据卷生效）。
--- 第一方服务的自有库（specs/015：一服务一库，pf_ 前缀）。
--- 存量卷 / 外部数据库模式：手工执行等价语句（见 .env.example 模式 B/C 注释）。
-CREATE DATABASE pf_svc_file OWNER platfarm;
-CREATE DATABASE pf_svc_notify OWNER platfarm;
-CREATE DATABASE pf_svc_users OWNER platfarm;
-CREATE DATABASE pf_svc_oauth OWNER platfarm;
-CREATE DATABASE pf_svc_jobs OWNER platfarm;
-CREATE DATABASE pf_svc_grants OWNER platfarm;
-CREATE DATABASE pf_od_data OWNER platfarm;
-CREATE DATABASE pf_svc_ai OWNER platfarm;
-CREATE DATABASE pf_svc_config OWNER platfarm;
-CREATE DATABASE pf_svc_audit OWNER platfarm;
-CREATE DATABASE pf_svc_billing OWNER platfarm;
+-- PlatFarm bundled-db 初始化脚本（docker-entrypoint-initdb.d）。
+-- 默认采用「单实例单数据库（POSTGRES_DB=pf_auth）+ 每服务独立 PostgreSQL Schema（search_path）」隔离架构：
+-- 各服务与插件在启动时由 sdk/go/pform 自动执行 CREATE SCHEMA IF NOT EXISTS "<svc>" 并应用各自迁移，
+-- 无需手工预先执行任何 CREATE DATABASE 语句！
+SELECT 1;

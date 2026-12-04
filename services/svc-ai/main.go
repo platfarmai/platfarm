@@ -92,10 +92,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	dbURL := os.Getenv("AI_DATABASE_URL")
-	if dbURL == "" {
-		log.Fatal("AI_DATABASE_URL 未配置")
-	}
+	dbURL := pform.MustEnvDSN("AI_DATABASE_URL")
 	ormDB, err := pform.Open(dbURL)
 	if err != nil {
 		log.Fatalf("db connect: %v", err)

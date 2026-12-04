@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"os"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -38,10 +37,7 @@ func initORM(dsn string) (*gorm.DB, error) {
 }
 
 func mustInitDB() {
-	url := os.Getenv("DATA_DATABASE_URL")
-	if url == "" {
-		log.Fatal("DATA_DATABASE_URL required")
-	}
+	url := pform.MustEnvDSN("DATA_DATABASE_URL")
 	gdb, err := initORM(url)
 	if err != nil {
 		log.Fatalf("orm init & migrate: %v", err)

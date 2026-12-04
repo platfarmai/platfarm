@@ -40,7 +40,7 @@ var (
 
 func main() {
 	mustLoadPub()
-	ormDB := openDBWithRetry(mustEnv("BILLING_DATABASE_URL"))
+	ormDB := openDBWithRetry(pform.MustEnvDSN("BILLING_DATABASE_URL"))
 	if err := runMigrations(ormDB); err != nil {
 		log.Fatalf("migrate: %v", err)
 	}

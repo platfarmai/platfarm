@@ -34,7 +34,7 @@ var draining atomic.Bool
 
 func main() {
 	mustLoadPub()
-	ormDB := openDBWithRetry(mustEnv("AUDIT_DATABASE_URL"))
+	ormDB := openDBWithRetry(pform.MustEnvDSN("AUDIT_DATABASE_URL"))
 	if err := runMigrations(ormDB); err != nil {
 		log.Fatalf("migrate: %v", err)
 	}

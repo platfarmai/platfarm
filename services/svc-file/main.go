@@ -160,7 +160,7 @@ func main() {
 	mustLoadPub()
 	ctx := context.Background()
 
-	db := openDBWithRetry(ctx, mustEnv("FILE_DATABASE_URL"))
+	db := openDBWithRetry(ctx, pform.MustEnvDSN("FILE_DATABASE_URL"))
 	initStore(db)
 	if err := runMigrations(ctx, ormDB); err != nil {
 		log.Fatalf("migrate: %v", err)

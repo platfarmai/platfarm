@@ -21,7 +21,7 @@
 | :--- | :--- | :--- | :--- |
 | Identity / Tenants / SSO / RS256 JWT | `auth` | `/auth`, `/oauth` | Issues 2h `access` tokens, internal `service` tokens (`client_credentials`), and partner `app` tokens |
 | User Profile / TOTP 2FA | `svc-users` | `/api/users` | User directory, password reset, MFA |
-| Social / Custom OIDC & OAuth2 Login | `svc-oauth` | `/api/oauth` | Built-in **Google, Discord, GitHub, WeChat, Feishu** + zero-code custom OAuth2/OIDC providers in `/api/oauth/console` & `GET /api/oauth/providers` |
+| Social / Custom OIDC & OAuth2 Broker | `svc-oauth` | `/api/oauth` | Built-in **Google, Discord, GitHub, WeChat, Feishu** + zero-code custom OAuth2/OIDC + allowlisted external URL redirect broker (HMAC-SHA256 + AES-256-GCM) |
 | Cross-Service RBAC Grants | `svc-grants` | `/api/grants` | Assigns `roles.vocabulary` declared in each service manifest |
 | Dynamic Config & Secret Vault | `svc-config` | `/api/config` | PostgreSQL + AES-256-GCM vault; two-way Nacos (`/v1/cs/configs`) & Apollo (`/configs/...`) interop |
 | Compliance Audit Trail | `svc-audit` | `/api/audit` | Cluster-wide append-only audit log (`exposes.scopes: [read, write]`) |
@@ -59,9 +59,11 @@ E:\work\platfarm\tools\pctl\pctl.exe new svc-<name> --lang go --out E:\work\<my-
 
 Located at `sdk/go/pform` (auto-staged into `./sdk/pform` by `pctl new` / `pctl sync`):
 
-1. **Zero-CGO Dual Driver (`PostgreSQL` in prod + pure-Go `SQLite` in unit tests)**:
-   - `dsn := pform.EnvDSN("<SVC>_DATABASE_URL")` — reads `<SVC>_DATABASE_URL` and automatically falls back to `DATABASE_URL` (which `pctl install` injects for isolated plugins).
-   - `db, err := pform.Open(dsn)` — auto-detects `postgres://` vs `:memory:` / `sqlite://path.db` (enables WAL + `busy_timeout=5000`, respects `PF_TABLE_PREFIX`, `PF_DB_MAX_OPEN_CONNS`).
+1. **Zero-CGO Dual Driver + Single-DB Multi-Schema Auto-Isolation**:
+   - `dsn := pform.MustEnvDSN("<SVC>_DATABASE_URL")` (or `pform.EnvDSN(...)`):
+     - By default, all services in a PlatFarm instance share the single root `DATABASE_URL`, and `pctl` injects `PF_SHARED_DATABASE_URL` + `PF_DB_SCHEMA=svc_<name>` (`?search_path=svc_<name>`).
+     - `pform.Open(dsn)` automatically executes `CREATE SCHEMA IF NOT EXISTS "svc_<name>"` on startup — **zero manual `CREATE DATABASE` required**, while keeping `schema_migrations` and tables 100% isolated per service!
+     - If `<SVC>_DATABASE_URL` is explicitly set in `.env`, that dedicated database overrides the shared DB seamlessly.
 2. **Multi-Host Safe Append-Only Migrations (`specs/015`)**:
    - Place `001_init.sql`, `002_xxx.sql` in `migrations/` and embed via `//go:embed migrations/*.sql`.
    - Call `pform.MigrateSQL(db, migrationsFS, "migrations")` on startup:
@@ -115,7 +117,7 @@ Located at `sdk/go/pfinertia` + `templates/web-inertia-vue` (auto-wired by `pctl
 
 ## 6. Hard Production & Multi-Host Rules
 
-1. **One Service, One Database**: `data.database` MUST start with `pf_` (or instance prefix like `pf_od_*`, `pf_gs_*`). Never connect across another service's database.
+1. **Single Database, Per-Service Schema Isolation**: A PlatFarm instance needs ONLY ONE PostgreSQL database (`DATABASE_URL`). Each service declares `data.database: pf_svc_<name>` (or `data.schema: svc_<name>`) and automatically isolates its tables inside its own PostgreSQL `Schema` (`?search_path=svc_<name>`), while allowing optional `<SVC>_DATABASE_URL` dedicated DB overrides at any time. Never query across another service's schema.
 2. **Stateless Containers**: Never persist business files or encryption keys on local container filesystem (`/data/*.key`). Store files in `svc-file` (S3/MinIO) and cluster secrets in `svc-config` or DB-backed AES-256-GCM (`_pf_cluster_kv`).
 3. **Zero-Downtime Operations**: Use `pctl install <dir|image>`, `pctl enable|disable <id>`, and `pctl reload` (updates Kong memory via `:8001/config` without restarting gateway containers).
 4. **Outbound Proxy**: Overseas APIs (`Stripe`, `OpenAI`, `GitHub`, etc.) use `runtime.outbound_proxy: optional` (first-party) or `permissions.egress: [...]` (third-party Squid allowlist auto-chained to `PF_OUTBOUND_PROXY`), while domestic endpoints (`*.cn`, WeChat Pay, Alipay) connect directly.

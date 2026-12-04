@@ -31,6 +31,8 @@ services:
     build: ./services/svc-ai
     environment:
       JWT_EXTRA_PUB_DIR: /pf/jwt-extra
+      PF_SHARED_DATABASE_URL: ${DATABASE_URL:-}
+      PF_DB_SCHEMA: svc_ai
       PF_OUTBOUND_PROXY: ${PF_OUTBOUND_PROXY:-}
       HTTP_PROXY: ${PF_OUTBOUND_PROXY:-}
       HTTPS_PROXY: ${PF_OUTBOUND_PROXY:-}
@@ -40,14 +42,14 @@ services:
       all_proxy: ${PF_OUTBOUND_PROXY:-}
       NO_PROXY: localhost,127.0.0.1,::1,host.docker.internal,gateway,auth,console,postgres,plugin-pg,redis,minio,loki,promtail,prometheus,grafana,outbound-proxy,ai-cli-worker,.internal,.local,svc-ai,svc-audit,svc-billing,svc-config,svc-data,svc-demo,svc-file,svc-grants,svc-jobs,svc-notify,svc-oauth,svc-openapi,svc-users
       no_proxy: localhost,127.0.0.1,::1,host.docker.internal,gateway,auth,console,postgres,plugin-pg,redis,minio,loki,promtail,prometheus,grafana,outbound-proxy,ai-cli-worker,.internal,.local,svc-ai,svc-audit,svc-billing,svc-config,svc-data,svc-demo,svc-file,svc-grants,svc-jobs,svc-notify,svc-oauth,svc-openapi,svc-users
-      AI_DATABASE_URL: ${SVC_AI_AI_DATABASE_URL:-${AI_DATABASE_URL}}
-      AI_SEED_ANTHROPIC_KEY: ${SVC_AI_AI_SEED_ANTHROPIC_KEY:-${AI_SEED_ANTHROPIC_KEY}}
-      AI_SEED_ANTHROPIC_BASE_URL: ${SVC_AI_AI_SEED_ANTHROPIC_BASE_URL:-${AI_SEED_ANTHROPIC_BASE_URL}}
-      AI_CLI_WORKER_URL: ${SVC_AI_AI_CLI_WORKER_URL:-${AI_CLI_WORKER_URL}}
-      AI_CLI_WORKER_TOKEN: ${SVC_AI_AI_CLI_WORKER_TOKEN:-${AI_CLI_WORKER_TOKEN}}
-      PF_PROXY_CONTROLLER_URL: ${SVC_AI_PF_PROXY_CONTROLLER_URL:-${PF_PROXY_CONTROLLER_URL}}
-      PF_PROXY_SECRET: ${SVC_AI_PF_PROXY_SECRET:-${PF_PROXY_SECRET}}
-      AUDIT_INTERNAL_URL: ${SVC_AI_AUDIT_INTERNAL_URL:-${AUDIT_INTERNAL_URL}}
+      AI_DATABASE_URL: ${SVC_AI_AI_DATABASE_URL:-${AI_DATABASE_URL:-}}
+      AI_SEED_ANTHROPIC_KEY: ${SVC_AI_AI_SEED_ANTHROPIC_KEY:-${AI_SEED_ANTHROPIC_KEY:-}}
+      AI_SEED_ANTHROPIC_BASE_URL: ${SVC_AI_AI_SEED_ANTHROPIC_BASE_URL:-${AI_SEED_ANTHROPIC_BASE_URL:-}}
+      AI_CLI_WORKER_URL: ${SVC_AI_AI_CLI_WORKER_URL:-${AI_CLI_WORKER_URL:-}}
+      AI_CLI_WORKER_TOKEN: ${SVC_AI_AI_CLI_WORKER_TOKEN:-${AI_CLI_WORKER_TOKEN:-}}
+      PF_PROXY_CONTROLLER_URL: ${SVC_AI_PF_PROXY_CONTROLLER_URL:-${PF_PROXY_CONTROLLER_URL:-}}
+      PF_PROXY_SECRET: ${SVC_AI_PF_PROXY_SECRET:-${PF_PROXY_SECRET:-}}
+      AUDIT_INTERNAL_URL: ${SVC_AI_AUDIT_INTERNAL_URL:-${AUDIT_INTERNAL_URL:-}}
       PF_ACCEPT_SERVICE_TOKENS: '*'
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
@@ -69,8 +71,10 @@ services:
     build: ./services/svc-audit
     environment:
       JWT_EXTRA_PUB_DIR: /pf/jwt-extra
-      AUDIT_DATABASE_URL: ${SVC_AUDIT_AUDIT_DATABASE_URL:-${AUDIT_DATABASE_URL}}
-      AUDIT_INTERNAL_TOKEN: ${SVC_AUDIT_AUDIT_INTERNAL_TOKEN:-${AUDIT_INTERNAL_TOKEN}}
+      PF_SHARED_DATABASE_URL: ${DATABASE_URL:-}
+      PF_DB_SCHEMA: svc_audit
+      AUDIT_DATABASE_URL: ${SVC_AUDIT_AUDIT_DATABASE_URL:-${AUDIT_DATABASE_URL:-}}
+      AUDIT_INTERNAL_TOKEN: ${SVC_AUDIT_AUDIT_INTERNAL_TOKEN:-${AUDIT_INTERNAL_TOKEN:-}}
       PF_ACCEPT_SERVICE_TOKENS: '*'
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
@@ -88,7 +92,9 @@ services:
     build: ./services/svc-billing
     environment:
       JWT_EXTRA_PUB_DIR: /pf/jwt-extra
-      BILLING_DATABASE_URL: ${SVC_BILLING_BILLING_DATABASE_URL:-${BILLING_DATABASE_URL}}
+      PF_SHARED_DATABASE_URL: ${DATABASE_URL:-}
+      PF_DB_SCHEMA: svc_billing
+      BILLING_DATABASE_URL: ${SVC_BILLING_BILLING_DATABASE_URL:-${BILLING_DATABASE_URL:-}}
       PF_ACCEPT_SERVICE_TOKENS: '*'
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
@@ -106,18 +112,20 @@ services:
     build: ./services/svc-config
     environment:
       JWT_EXTRA_PUB_DIR: /pf/jwt-extra
-      CONFIG_DATABASE_URL: ${SVC_CONFIG_CONFIG_DATABASE_URL:-${CONFIG_DATABASE_URL}}
-      CONFIG_SECRET_KEY: ${SVC_CONFIG_CONFIG_SECRET_KEY:-${CONFIG_SECRET_KEY}}
-      CONFIG_BACKEND: ${SVC_CONFIG_CONFIG_BACKEND:-${CONFIG_BACKEND}}
-      NACOS_ADDR: ${SVC_CONFIG_NACOS_ADDR:-${NACOS_ADDR}}
-      NACOS_NAMESPACE: ${SVC_CONFIG_NACOS_NAMESPACE:-${NACOS_NAMESPACE}}
-      NACOS_USERNAME: ${SVC_CONFIG_NACOS_USERNAME:-${NACOS_USERNAME}}
-      NACOS_PASSWORD: ${SVC_CONFIG_NACOS_PASSWORD:-${NACOS_PASSWORD}}
-      APOLLO_CONFIG_URL: ${SVC_CONFIG_APOLLO_CONFIG_URL:-${APOLLO_CONFIG_URL}}
-      APOLLO_PORTAL_URL: ${SVC_CONFIG_APOLLO_PORTAL_URL:-${APOLLO_PORTAL_URL}}
-      APOLLO_APP_ID: ${SVC_CONFIG_APOLLO_APP_ID:-${APOLLO_APP_ID}}
-      APOLLO_CLUSTER: ${SVC_CONFIG_APOLLO_CLUSTER:-${APOLLO_CLUSTER}}
-      APOLLO_TOKEN: ${SVC_CONFIG_APOLLO_TOKEN:-${APOLLO_TOKEN}}
+      PF_SHARED_DATABASE_URL: ${DATABASE_URL:-}
+      PF_DB_SCHEMA: svc_config
+      CONFIG_DATABASE_URL: ${SVC_CONFIG_CONFIG_DATABASE_URL:-${CONFIG_DATABASE_URL:-}}
+      CONFIG_SECRET_KEY: ${SVC_CONFIG_CONFIG_SECRET_KEY:-${CONFIG_SECRET_KEY:-}}
+      CONFIG_BACKEND: ${SVC_CONFIG_CONFIG_BACKEND:-${CONFIG_BACKEND:-}}
+      NACOS_ADDR: ${SVC_CONFIG_NACOS_ADDR:-${NACOS_ADDR:-}}
+      NACOS_NAMESPACE: ${SVC_CONFIG_NACOS_NAMESPACE:-${NACOS_NAMESPACE:-}}
+      NACOS_USERNAME: ${SVC_CONFIG_NACOS_USERNAME:-${NACOS_USERNAME:-}}
+      NACOS_PASSWORD: ${SVC_CONFIG_NACOS_PASSWORD:-${NACOS_PASSWORD:-}}
+      APOLLO_CONFIG_URL: ${SVC_CONFIG_APOLLO_CONFIG_URL:-${APOLLO_CONFIG_URL:-}}
+      APOLLO_PORTAL_URL: ${SVC_CONFIG_APOLLO_PORTAL_URL:-${APOLLO_PORTAL_URL:-}}
+      APOLLO_APP_ID: ${SVC_CONFIG_APOLLO_APP_ID:-${APOLLO_APP_ID:-}}
+      APOLLO_CLUSTER: ${SVC_CONFIG_APOLLO_CLUSTER:-${APOLLO_CLUSTER:-}}
+      APOLLO_TOKEN: ${SVC_CONFIG_APOLLO_TOKEN:-${APOLLO_TOKEN:-}}
       PF_ACCEPT_SERVICE_TOKENS: '*'
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
@@ -135,8 +143,10 @@ services:
     build: ./services/svc-data
     environment:
       JWT_EXTRA_PUB_DIR: /pf/jwt-extra
-      DATA_DATABASE_URL: ${SVC_DATA_DATA_DATABASE_URL:-${DATA_DATABASE_URL}}
-      DATA_SECRET_KEY: ${SVC_DATA_DATA_SECRET_KEY:-${DATA_SECRET_KEY}}
+      PF_SHARED_DATABASE_URL: ${DATABASE_URL:-}
+      PF_DB_SCHEMA: svc_data
+      DATA_DATABASE_URL: ${SVC_DATA_DATA_DATABASE_URL:-${DATA_DATABASE_URL:-}}
+      DATA_SECRET_KEY: ${SVC_DATA_DATA_SECRET_KEY:-${DATA_SECRET_KEY:-}}
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
       - ./.keys/jwks-extra:/pf/jwt-extra:ro
@@ -169,12 +179,14 @@ services:
     build: ./services/svc-file
     environment:
       JWT_EXTRA_PUB_DIR: /pf/jwt-extra
-      FILE_DATABASE_URL: ${SVC_FILE_FILE_DATABASE_URL:-${FILE_DATABASE_URL}}
-      S3_ENDPOINT: ${SVC_FILE_S3_ENDPOINT:-${S3_ENDPOINT}}
-      S3_PUBLIC_ENDPOINT: ${SVC_FILE_S3_PUBLIC_ENDPOINT:-${S3_PUBLIC_ENDPOINT}}
-      S3_ACCESS_KEY: ${SVC_FILE_S3_ACCESS_KEY:-${S3_ACCESS_KEY}}
-      S3_SECRET_KEY: ${SVC_FILE_S3_SECRET_KEY:-${S3_SECRET_KEY}}
-      S3_BUCKET: ${SVC_FILE_S3_BUCKET:-${S3_BUCKET}}
+      PF_SHARED_DATABASE_URL: ${DATABASE_URL:-}
+      PF_DB_SCHEMA: svc_file
+      FILE_DATABASE_URL: ${SVC_FILE_FILE_DATABASE_URL:-${FILE_DATABASE_URL:-}}
+      S3_ENDPOINT: ${SVC_FILE_S3_ENDPOINT:-${S3_ENDPOINT:-}}
+      S3_PUBLIC_ENDPOINT: ${SVC_FILE_S3_PUBLIC_ENDPOINT:-${S3_PUBLIC_ENDPOINT:-}}
+      S3_ACCESS_KEY: ${SVC_FILE_S3_ACCESS_KEY:-${S3_ACCESS_KEY:-}}
+      S3_SECRET_KEY: ${SVC_FILE_S3_SECRET_KEY:-${S3_SECRET_KEY:-}}
+      S3_BUCKET: ${SVC_FILE_S3_BUCKET:-${S3_BUCKET:-}}
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
       - ./.keys/jwks-extra:/pf/jwt-extra:ro
@@ -191,7 +203,9 @@ services:
     build: ./services/svc-grants
     environment:
       JWT_EXTRA_PUB_DIR: /pf/jwt-extra
-      GRANTS_DATABASE_URL: ${SVC_GRANTS_GRANTS_DATABASE_URL:-${GRANTS_DATABASE_URL}}
+      PF_SHARED_DATABASE_URL: ${DATABASE_URL:-}
+      PF_DB_SCHEMA: svc_grants
+      GRANTS_DATABASE_URL: ${SVC_GRANTS_GRANTS_DATABASE_URL:-${GRANTS_DATABASE_URL:-}}
       PF_ACCEPT_SERVICE_TOKENS: svc-demo,svc-file,svc-notify,svc-users,svc-openapi,svc-oauth
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
@@ -209,9 +223,11 @@ services:
     build: ./services/svc-jobs
     environment:
       JWT_EXTRA_PUB_DIR: /pf/jwt-extra
-      JOBS_DATABASE_URL: ${SVC_JOBS_JOBS_DATABASE_URL:-${JOBS_DATABASE_URL}}
-      JOBS_CLIENT_ID: ${SVC_JOBS_JOBS_CLIENT_ID:-${JOBS_CLIENT_ID}}
-      JOBS_CLIENT_SECRET: ${SVC_JOBS_JOBS_CLIENT_SECRET:-${JOBS_CLIENT_SECRET}}
+      PF_SHARED_DATABASE_URL: ${DATABASE_URL:-}
+      PF_DB_SCHEMA: svc_jobs
+      JOBS_DATABASE_URL: ${SVC_JOBS_JOBS_DATABASE_URL:-${JOBS_DATABASE_URL:-}}
+      JOBS_CLIENT_ID: ${SVC_JOBS_JOBS_CLIENT_ID:-${JOBS_CLIENT_ID:-}}
+      JOBS_CLIENT_SECRET: ${SVC_JOBS_JOBS_CLIENT_SECRET:-${JOBS_CLIENT_SECRET:-}}
       PF_ACCEPT_SERVICE_TOKENS: svc-file,svc-notify,svc-users
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
@@ -229,12 +245,14 @@ services:
     build: ./services/svc-notify
     environment:
       JWT_EXTRA_PUB_DIR: /pf/jwt-extra
-      NOTIFY_DATABASE_URL: ${SVC_NOTIFY_NOTIFY_DATABASE_URL:-${NOTIFY_DATABASE_URL}}
-      SMTP_HOST: ${SVC_NOTIFY_SMTP_HOST:-${SMTP_HOST}}
-      SMTP_PORT: ${SVC_NOTIFY_SMTP_PORT:-${SMTP_PORT}}
-      SMTP_USER: ${SVC_NOTIFY_SMTP_USER:-${SMTP_USER}}
-      SMTP_PASS: ${SVC_NOTIFY_SMTP_PASS:-${SMTP_PASS}}
-      SMTP_FROM: ${SVC_NOTIFY_SMTP_FROM:-${SMTP_FROM}}
+      PF_SHARED_DATABASE_URL: ${DATABASE_URL:-}
+      PF_DB_SCHEMA: svc_notify
+      NOTIFY_DATABASE_URL: ${SVC_NOTIFY_NOTIFY_DATABASE_URL:-${NOTIFY_DATABASE_URL:-}}
+      SMTP_HOST: ${SVC_NOTIFY_SMTP_HOST:-${SMTP_HOST:-}}
+      SMTP_PORT: ${SVC_NOTIFY_SMTP_PORT:-${SMTP_PORT:-}}
+      SMTP_USER: ${SVC_NOTIFY_SMTP_USER:-${SMTP_USER:-}}
+      SMTP_PASS: ${SVC_NOTIFY_SMTP_PASS:-${SMTP_PASS:-}}
+      SMTP_FROM: ${SVC_NOTIFY_SMTP_FROM:-${SMTP_FROM:-}}
       PF_ACCEPT_SERVICE_TOKENS: svc-users,svc-jobs
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
@@ -252,6 +270,8 @@ services:
     build: ./services/svc-oauth
     environment:
       JWT_EXTRA_PUB_DIR: /pf/jwt-extra
+      PF_SHARED_DATABASE_URL: ${DATABASE_URL:-}
+      PF_DB_SCHEMA: svc_oauth
       PF_OUTBOUND_PROXY: ${PF_OUTBOUND_PROXY:-}
       HTTP_PROXY: ${PF_OUTBOUND_PROXY:-}
       HTTPS_PROXY: ${PF_OUTBOUND_PROXY:-}
@@ -261,22 +281,22 @@ services:
       all_proxy: ${PF_OUTBOUND_PROXY:-}
       NO_PROXY: localhost,127.0.0.1,::1,host.docker.internal,gateway,auth,console,postgres,plugin-pg,redis,minio,loki,promtail,prometheus,grafana,outbound-proxy,ai-cli-worker,.internal,.local,svc-ai,svc-audit,svc-billing,svc-config,svc-data,svc-demo,svc-file,svc-grants,svc-jobs,svc-notify,svc-oauth,svc-openapi,svc-users
       no_proxy: localhost,127.0.0.1,::1,host.docker.internal,gateway,auth,console,postgres,plugin-pg,redis,minio,loki,promtail,prometheus,grafana,outbound-proxy,ai-cli-worker,.internal,.local,svc-ai,svc-audit,svc-billing,svc-config,svc-data,svc-demo,svc-file,svc-grants,svc-jobs,svc-notify,svc-oauth,svc-openapi,svc-users
-      OAUTH_DATABASE_URL: ${SVC_OAUTH_OAUTH_DATABASE_URL:-${OAUTH_DATABASE_URL}}
-      OAUTH_SECRET_KEY: ${SVC_OAUTH_OAUTH_SECRET_KEY:-${OAUTH_SECRET_KEY}}
-      SELF_URL: ${SVC_OAUTH_SELF_URL:-${SELF_URL}}
-      PF_CLIENT_ID: ${SVC_OAUTH_PF_CLIENT_ID:-${PF_CLIENT_ID}}
-      PF_CLIENT_SECRET: ${SVC_OAUTH_PF_CLIENT_SECRET:-${PF_CLIENT_SECRET}}
-      GOOGLE_CLIENT_ID: ${SVC_OAUTH_GOOGLE_CLIENT_ID:-${GOOGLE_CLIENT_ID}}
-      GOOGLE_CLIENT_SECRET: ${SVC_OAUTH_GOOGLE_CLIENT_SECRET:-${GOOGLE_CLIENT_SECRET}}
-      DISCORD_CLIENT_ID: ${SVC_OAUTH_DISCORD_CLIENT_ID:-${DISCORD_CLIENT_ID}}
-      DISCORD_CLIENT_SECRET: ${SVC_OAUTH_DISCORD_CLIENT_SECRET:-${DISCORD_CLIENT_SECRET}}
-      GITHUB_CLIENT_ID: ${SVC_OAUTH_GITHUB_CLIENT_ID:-${GITHUB_CLIENT_ID}}
-      GITHUB_CLIENT_SECRET: ${SVC_OAUTH_GITHUB_CLIENT_SECRET:-${GITHUB_CLIENT_SECRET}}
-      WECHAT_APPID: ${SVC_OAUTH_WECHAT_APPID:-${WECHAT_APPID}}
-      WECHAT_SECRET: ${SVC_OAUTH_WECHAT_SECRET:-${WECHAT_SECRET}}
-      WECHAT_STUB: ${SVC_OAUTH_WECHAT_STUB:-${WECHAT_STUB}}
-      FEISHU_APP_ID: ${SVC_OAUTH_FEISHU_APP_ID:-${FEISHU_APP_ID}}
-      FEISHU_APP_SECRET: ${SVC_OAUTH_FEISHU_APP_SECRET:-${FEISHU_APP_SECRET}}
+      OAUTH_DATABASE_URL: ${SVC_OAUTH_OAUTH_DATABASE_URL:-${OAUTH_DATABASE_URL:-}}
+      OAUTH_SECRET_KEY: ${SVC_OAUTH_OAUTH_SECRET_KEY:-${OAUTH_SECRET_KEY:-}}
+      SELF_URL: ${SVC_OAUTH_SELF_URL:-${SELF_URL:-}}
+      PF_CLIENT_ID: ${SVC_OAUTH_PF_CLIENT_ID:-${PF_CLIENT_ID:-}}
+      PF_CLIENT_SECRET: ${SVC_OAUTH_PF_CLIENT_SECRET:-${PF_CLIENT_SECRET:-}}
+      GOOGLE_CLIENT_ID: ${SVC_OAUTH_GOOGLE_CLIENT_ID:-${GOOGLE_CLIENT_ID:-}}
+      GOOGLE_CLIENT_SECRET: ${SVC_OAUTH_GOOGLE_CLIENT_SECRET:-${GOOGLE_CLIENT_SECRET:-}}
+      DISCORD_CLIENT_ID: ${SVC_OAUTH_DISCORD_CLIENT_ID:-${DISCORD_CLIENT_ID:-}}
+      DISCORD_CLIENT_SECRET: ${SVC_OAUTH_DISCORD_CLIENT_SECRET:-${DISCORD_CLIENT_SECRET:-}}
+      GITHUB_CLIENT_ID: ${SVC_OAUTH_GITHUB_CLIENT_ID:-${GITHUB_CLIENT_ID:-}}
+      GITHUB_CLIENT_SECRET: ${SVC_OAUTH_GITHUB_CLIENT_SECRET:-${GITHUB_CLIENT_SECRET:-}}
+      WECHAT_APPID: ${SVC_OAUTH_WECHAT_APPID:-${WECHAT_APPID:-}}
+      WECHAT_SECRET: ${SVC_OAUTH_WECHAT_SECRET:-${WECHAT_SECRET:-}}
+      WECHAT_STUB: ${SVC_OAUTH_WECHAT_STUB:-${WECHAT_STUB:-}}
+      FEISHU_APP_ID: ${SVC_OAUTH_FEISHU_APP_ID:-${FEISHU_APP_ID:-}}
+      FEISHU_APP_SECRET: ${SVC_OAUTH_FEISHU_APP_SECRET:-${FEISHU_APP_SECRET:-}}
       PF_REDIS_URL: ${PF_REDIS_URL:-redis://redis:6379/0}
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
@@ -297,8 +317,8 @@ services:
     build: ./services/svc-openapi
     environment:
       JWT_EXTRA_PUB_DIR: /pf/jwt-extra
-      OPENAPI_CLIENT_ID: ${SVC_OPENAPI_OPENAPI_CLIENT_ID:-${OPENAPI_CLIENT_ID}}
-      OPENAPI_CLIENT_SECRET: ${SVC_OPENAPI_OPENAPI_CLIENT_SECRET:-${OPENAPI_CLIENT_SECRET}}
+      OPENAPI_CLIENT_ID: ${SVC_OPENAPI_OPENAPI_CLIENT_ID:-${OPENAPI_CLIENT_ID:-}}
+      OPENAPI_CLIENT_SECRET: ${SVC_OPENAPI_OPENAPI_CLIENT_SECRET:-${OPENAPI_CLIENT_SECRET:-}}
       LOKI_URL: ${LOKI_URL:-}
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
@@ -316,10 +336,12 @@ services:
     build: ./services/svc-users
     environment:
       JWT_EXTRA_PUB_DIR: /pf/jwt-extra
-      USERS_CLIENT_ID: ${SVC_USERS_USERS_CLIENT_ID:-${USERS_CLIENT_ID}}
-      USERS_CLIENT_SECRET: ${SVC_USERS_USERS_CLIENT_SECRET:-${USERS_CLIENT_SECRET}}
-      USERS_DATABASE_URL: ${SVC_USERS_USERS_DATABASE_URL:-${USERS_DATABASE_URL}}
-      NOTIFY_URL: ${SVC_USERS_NOTIFY_URL:-${NOTIFY_URL}}
+      PF_SHARED_DATABASE_URL: ${DATABASE_URL:-}
+      PF_DB_SCHEMA: svc_users
+      USERS_CLIENT_ID: ${SVC_USERS_USERS_CLIENT_ID:-${USERS_CLIENT_ID:-}}
+      USERS_CLIENT_SECRET: ${SVC_USERS_USERS_CLIENT_SECRET:-${USERS_CLIENT_SECRET:-}}
+      USERS_DATABASE_URL: ${SVC_USERS_USERS_DATABASE_URL:-${USERS_DATABASE_URL:-}}
+      NOTIFY_URL: ${SVC_USERS_NOTIFY_URL:-${NOTIFY_URL:-}}
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
       - ./.keys/jwks-extra:/pf/jwt-extra:ro

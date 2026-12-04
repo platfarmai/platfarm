@@ -13,7 +13,6 @@ import (
 	"log"
 	"net/http"
 	"net/mail"
-	"os"
 	"strings"
 	"time"
 
@@ -29,9 +28,9 @@ const (
 )
 
 func openUsersDB() *gorm.DB {
-	dbURL := os.Getenv("USERS_DATABASE_URL")
+	dbURL := pform.EnvDSN("USERS_DATABASE_URL")
 	if dbURL == "" {
-		log.Println("USERS_DATABASE_URL unset — password reset & email verify disabled")
+		log.Println("USERS_DATABASE_URL / DATABASE_URL unset — password reset & email verify disabled")
 		return nil
 	}
 	var ormDB *gorm.DB

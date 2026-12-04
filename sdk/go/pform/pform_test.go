@@ -351,9 +351,29 @@ func TestOpenFileSQLiteRespectsPoolEnvDefaults(t *testing.T) {
 
 func TestMigrateSQL_PostgresDDLAutoAdaptsOnSQLiteAndEnvDSN(t *testing.T) {
 	t.Setenv("CUSTOM_SVC_DB_URL", "")
+	t.Setenv("PF_SHARED_DATABASE_URL", "")
+	t.Setenv("PF_DB_SCHEMA", "")
 	t.Setenv("DATABASE_URL", "postgres://u:p@db:5432/pf_test")
 	if got := EnvDSN("CUSTOM_SVC_DB_URL"); got != "postgres://u:p@db:5432/pf_test" {
 		t.Fatalf("expected fallback to DATABASE_URL, got %q", got)
+	}
+
+	// Single-DB multi-schema derivation via PF_SHARED_DATABASE_URL + PF_DB_SCHEMA
+	t.Setenv("PF_SHARED_DATABASE_URL", "postgres://platfarm:pwd@postgres:5432/platfarm?sslmode=disable")
+	t.Setenv("PF_DB_SCHEMA", "svc_oauth")
+	gotSchemaDSN := EnvDSN("CUSTOM_SVC_DB_URL")
+	if gotSchemaDSN != "postgres://platfarm:pwd@postgres:5432/platfarm?search_path=svc_oauth&sslmode=disable" {
+		t.Fatalf("unexpected schema DSN: %q", gotSchemaDSN)
+	}
+	sp, boot := extractPostgresSearchPath(gotSchemaDSN)
+	if sp != "svc_oauth" || boot != "postgres://platfarm:pwd@postgres:5432/platfarm?sslmode=disable" {
+		t.Fatalf("unexpected extractPostgresSearchPath: sp=%q boot=%q", sp, boot)
+	}
+
+	// Explicit dedicated DB override MUST win without forcing PF_DB_SCHEMA onto the dedicated DB
+	t.Setenv("CUSTOM_SVC_DB_URL", "postgres://platfarm:pwd@dedicated:5432/pf_dedicated")
+	if gotOverride := EnvDSN("CUSTOM_SVC_DB_URL"); gotOverride != "postgres://platfarm:pwd@dedicated:5432/pf_dedicated" {
+		t.Fatalf("explicit override should win untouched, got %q", gotOverride)
 	}
 
 	db, err := Open(":memory:")

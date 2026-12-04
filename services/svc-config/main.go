@@ -51,7 +51,7 @@ type configState struct {
 
 func main() {
 	mustLoadPub()
-	ormDB := openDBWithRetry(mustEnv("CONFIG_DATABASE_URL"))
+	ormDB := openDBWithRetry(pform.MustEnvDSN("CONFIG_DATABASE_URL"))
 	if err := runMigrations(ormDB); err != nil {
 		log.Fatalf("migrate: %v", err)
 	}
