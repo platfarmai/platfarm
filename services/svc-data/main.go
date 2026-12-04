@@ -3,128 +3,49 @@ package main
 
 import (
 	"context"
-	"crypto/rsa"
-	"crypto/x509"
-	"encoding/pem"
-	"errors"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/golang-jwt/jwt/v5"
+	"github.com/platfarmai/sdk/go/pfauth"
+	"github.com/platfarmai/sdk/go/pform"
 )
 
-const (
-	mount  = "/api/data"
-	issuer = "pf-auth"
-)
+const mount = "/api/data"
 
-// Claims 契约：docs/architecture-v2.md §2.1
-type Claims struct {
-	TokenType string   `json:"tokenType"`
-	UserId    int      `json:"userId,omitempty"`
-	Username  string   `json:"username,omitempty"`
-	Role      string   `json:"role,omitempty"`
-	TenantId  int      `json:"tenantId"`
-	Svc       string   `json:"svc,omitempty"`
-	AppKey    string   `json:"appKey,omitempty"` // tokenType=app（specs/009）
-	Scopes    []string `json:"scopes,omitempty"`
-	jwt.RegisteredClaims
-}
+// Claims 契约唯一实现见 sdk/go/pfauth（docs/architecture-v2.md §2.1）。
+type Claims = pfauth.Claims
 
-var (
-	pubKey         *rsa.PublicKey
-	acceptServices = map[string]bool{}
-	draining       atomic.Bool
-)
+var draining atomic.Bool
 
-// tableName 给业务表名加上可选前缀（specs/007）。默认空 → 原样返回。
-// 用法：tableName("users") → "users" 或 "cms_users"。
-func tableName(name string) string { return os.Getenv("PF_TABLE_PREFIX") + name }
+// tableName 给业务表名加上可选前缀（specs/007），委托 sdk/go/pform。
+func tableName(name string) string { return pform.TableName(name) }
 
 func mustLoadPub() {
-	path := os.Getenv("JWT_PUBLIC_KEY_FILE")
-	if path == "" {
-		path = "/pf/jwt.pub"
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		log.Fatalf("read public key: %v", err)
-	}
-	block, _ := pem.Decode(raw)
-	if block == nil {
-		log.Fatal("invalid public key PEM")
-	}
-	key, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		log.Fatalf("parse public key: %v", err)
-	}
-	pk, ok := key.(*rsa.PublicKey)
-	if !ok {
-		log.Fatal("public key is not RSA")
-	}
-	pubKey = pk
-	for _, s := range strings.Split(os.Getenv("PF_ACCEPT_SERVICE_TOKENS"), ",") {
-		if s = strings.TrimSpace(s); s != "" {
-			acceptServices[s] = true
-		}
-	}
+	pfauth.Load()
 }
 
 func decode(token string) (*Claims, error) {
-	claims := &Claims{}
-	tok, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodRSA); !ok {
-			return nil, errors.New("unexpected signing method")
-		}
-		return pubKey, nil
-	}, jwt.WithIssuer(issuer))
-	if err != nil || !tok.Valid {
-		return nil, errors.New("invalid token")
-	}
-	return claims, nil
+	return pfauth.Verify(token)
 }
 
-// identity 六步约定 + OBO：access 直接得身份；service 需在白名单，可携 X-PF-User-Token 代表用户。
+// identity 六步约定 + OBO：唯一实现委托 sdk/go/pfauth。
 func identity(c *gin.Context) (*Claims, error) {
-	h := c.GetHeader("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
-		return nil, errors.New("missing bearer token")
-	}
-	claims, err := decode(strings.TrimPrefix(h, "Bearer "))
-	if err != nil {
-		return nil, err
-	}
-	switch claims.TokenType {
-	case "access":
-		return claims, nil
-	case "service":
-		if !acceptServices[claims.Svc] {
-			return nil, errors.New("service caller not allowed")
-		}
-		if userTok := c.GetHeader("X-PF-User-Token"); userTok != "" {
-			uc, uerr := decode(userTok)
-			if uerr != nil || uc.TokenType != "access" {
-				return nil, errors.New("X-PF-User-Token must be an access token")
-			}
-			return uc, nil
-		}
-		return claims, nil
-	}
-	return nil, errors.New("access or service token required")
+	return pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
 }
 
 func main() {
 	mustLoadPub()
 	mustInitSecret()
 	mustInitDB()
+	defer closeDB()
+
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(gin.Recovery())

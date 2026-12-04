@@ -14,13 +14,39 @@ import {
 const ACCESS_KEY = 'pf_access_token'
 const REFRESH_KEY = 'pf_refresh_token'
 
+function readInertiaProps(): Record<string, any> | null {
+  try {
+    const scriptEl = document.querySelector('script[data-page="app"]')
+    if (scriptEl?.textContent) {
+      const parsed = JSON.parse(scriptEl.textContent)
+      return parsed?.props || null
+    }
+    const appEl = document.getElementById('app')
+    const raw = appEl?.getAttribute('data-page')
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      return parsed?.props || null
+    }
+  } catch {
+    // ignore malformed data-page
+  }
+  return null
+}
+
 export const useAuthStore = defineStore('auth', () => {
+  const inertiaProps = readInertiaProps()
+  const hydratedUser = (inertiaProps?.initialUser as VisionUser | undefined) || null
+  const hydratedMedia = inertiaProps?.initialMediaToken as { token?: string; expiresAt?: string } | undefined
+
   const accessToken = ref(localStorage.getItem(ACCESS_KEY) || '')
   const refreshToken = ref(localStorage.getItem(REFRESH_KEY) || '')
-  const user = ref<VisionUser | null>(null)
-  const mediaToken = ref(localStorage.getItem('pf_media_token') || '')
-  const mediaExpiresAt = ref(localStorage.getItem('pf_media_expires') || '')
-  const bootstrapped = ref(false)
+  const user = ref<VisionUser | null>(hydratedUser)
+  const mediaToken = ref(hydratedMedia?.token || localStorage.getItem('pf_media_token') || '')
+  const mediaExpiresAt = ref(hydratedMedia?.expiresAt || localStorage.getItem('pf_media_expires') || '')
+  const bootstrapped = ref(!!hydratedUser)
+  if (hydratedMedia?.token && hydratedMedia?.expiresAt) {
+    persistMediaToken(hydratedMedia.token, hydratedMedia.expiresAt)
+  }
 
   const isLoggedIn = computed(() => !!user.value)
   const isAdmin = computed(() => user.value?.role === 'admin')

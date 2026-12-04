@@ -12,18 +12,47 @@ type Claims = pfauth.Claims
 
 func mustLoadPub() { pfauth.Load() }
 
+func extractUserToken(c *gin.Context) string {
+	h := c.GetHeader("Authorization")
+	if strings.HasPrefix(h, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	}
+	if ck, err := c.Cookie("pf_access"); err == nil && strings.TrimSpace(ck) != "" {
+		return strings.TrimSpace(ck)
+	}
+	return ""
+}
+
 func identity(c *gin.Context) (*Claims, error) {
-	return pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
+	authHeader := c.GetHeader("Authorization")
+	if authHeader == "" {
+		if raw := extractUserToken(c); raw != "" {
+			authHeader = "Bearer " + raw
+		}
+	}
+	return pfauth.Identity(authHeader, c.GetHeader("X-PF-User-Token"))
+}
+
+// consoleClaims resolves optional login claims + raw token for Inertia console rendering.
+func consoleClaims(c *gin.Context) (*Claims, string) {
+	raw := extractUserToken(c)
+	if raw == "" {
+		return nil, ""
+	}
+	claims, err := pfauth.Verify(raw)
+	if err != nil {
+		return nil, ""
+	}
+	return claims, raw
 }
 
 // requireAdmin: platform-admin only; stores the raw user token for OBO forwarding.
 func requireAdmin(c *gin.Context) {
-	h := c.GetHeader("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
+	raw := extractUserToken(c)
+	if raw == "" {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing bearer token"})
 		return
 	}
-	raw := strings.TrimPrefix(h, "Bearer ")
 	claims, err := pfauth.Verify(raw)
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})

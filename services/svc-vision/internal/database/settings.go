@@ -4,10 +4,9 @@ package database
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 
-	"gorm.io/gorm"
+	"github.com/platfarmai/sdk/go/pform"
 	"gorm.io/gorm/clause"
 
 	"platfarm/svc-vision/internal/config"
@@ -42,7 +41,7 @@ func SaveSetting(key string, v any) error {
 func LoadSetting(key string, out any) (bool, error) {
 	var rec models.SystemConfig
 	if err := DB.Where("key = ?", key).First(&rec).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if pform.IsNotFound(err) {
 			return false, nil
 		}
 		return false, err

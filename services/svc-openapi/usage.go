@@ -18,17 +18,18 @@ func lokiURL() string { return os.Getenv("LOKI_URL") }
 
 var httpClient = &http.Client{Timeout: 10 * time.Second}
 
-// handleUsage GET /api/openapi/usage?window=24h
-func handleUsage(c *gin.Context) {
+func queryUsage(window string) (int, gin.H) {
 	base := lokiURL()
 	if base == "" {
-		c.JSON(200, gin.H{"enabled": false, "hint": "启用 observability profile 并设 LOKI_URL"})
-		return
+		return http.StatusOK, gin.H{"enabled": false, "hint": "启用 observability profile 并设 LOKI_URL"}
 	}
-	window := c.DefaultQuery("window", "24h")
+	if window == "" {
+		window = "24h"
+	}
 	dur, err := time.ParseDuration(window)
 	if err != nil || dur <= 0 {
 		dur = 24 * time.Hour
+		window = "24h"
 	}
 	// LogQL：按 pf_app_key label 计数（promtail 已把 pf_app_key 提为 label）
 	query := `sum by (pf_app_key) (count_over_time({container=~"platfarm-gateway.*", pf_app_key!=""} [` + window + `]))`
@@ -43,8 +44,7 @@ func handleUsage(c *gin.Context) {
 
 	resp, err := httpClient.Get(reqURL)
 	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"enabled": true, "error": "loki unreachable: " + err.Error()})
-		return
+		return http.StatusBadGateway, gin.H{"enabled": true, "error": "loki unreachable: " + err.Error()}
 	}
 	defer resp.Body.Close()
 	var lq struct {
@@ -56,8 +56,7 @@ func handleUsage(c *gin.Context) {
 		} `json:"data"`
 	}
 	if json.NewDecoder(resp.Body).Decode(&lq) != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"enabled": true, "error": "loki bad response"})
-		return
+		return http.StatusBadGateway, gin.H{"enabled": true, "error": "loki bad response"}
 	}
 	type row struct {
 		AppKey string  `json:"appKey"`
@@ -75,5 +74,11 @@ func handleUsage(c *gin.Context) {
 		}
 		out = append(out, row{AppKey: r.Metric["pf_app_key"], Count: sum})
 	}
-	c.JSON(200, gin.H{"enabled": true, "window": window, "usage": out})
+	return http.StatusOK, gin.H{"enabled": true, "window": window, "usage": out}
+}
+
+// handleUsage GET /api/openapi/usage?window=24h
+func handleUsage(c *gin.Context) {
+	status, payload := queryUsage(c.DefaultQuery("window", "24h"))
+	c.JSON(status, payload)
 }

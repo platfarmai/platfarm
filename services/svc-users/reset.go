@@ -1,10 +1,9 @@
 // 找回密码流（specs/018）：公开 forgot/reset 两端点。
-// 验证码本地生成与校验（pf_svc_users 库）；邮件经 svc-notify；改密经 auth 内网 set-password。
+// 验证码本地生成与校验（pf_svc_users 库，pform + ResetCode）；邮件经 svc-notify；改密经 auth 内网 set-password。
 // auth 只做兑换（附录 G 模式）——验证是本服务的责任。
 package main
 
 import (
-	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -19,7 +18,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/platfarmai/sdk/go/pform"
+	"gorm.io/gorm"
 )
 
 const (
@@ -28,39 +28,45 @@ const (
 	maxCodesPerHour  = 3
 )
 
-var resetDB *pgxpool.Pool
-
-// initReset 挂载 forgot/reset 公开路由；USERS_DATABASE_URL 未配置时优雅降级为 503。
-func initReset(r *gin.Engine, ac *authClient) {
+func openUsersDB() *gorm.DB {
 	dbURL := os.Getenv("USERS_DATABASE_URL")
 	if dbURL == "" {
-		log.Println("USERS_DATABASE_URL unset — password reset disabled")
+		log.Println("USERS_DATABASE_URL unset — password reset & email verify disabled")
+		return nil
+	}
+	var ormDB *gorm.DB
+	var err error
+	for i := 0; i < 30; i++ {
+		ormDB, err = pform.Open(dbURL)
+		if err == nil {
+			if sqlDB, dbErr := ormDB.DB(); dbErr == nil {
+				if err = sqlDB.Ping(); err == nil {
+					break
+				}
+			}
+		}
+		log.Printf("waiting for database (%d/30)", i+1)
+		time.Sleep(2 * time.Second)
+	}
+	if err != nil || ormDB == nil {
+		log.Fatalf("reset db unreachable: %v", err)
+	}
+	if err := runMigrations(ormDB); err != nil {
+		log.Fatalf("reset migrate: %v", err)
+	}
+	return ormDB
+}
+
+// initReset 挂载 forgot/reset 公开路由；ormDB 为 nil 时优雅降级为 503。
+func initReset(r *gin.Engine, ac *authClient, resetRepo *pform.Repo[ResetCode]) {
+	if resetRepo == nil {
 		unavailable := func(c *gin.Context) { c.JSON(503, gin.H{"error": "password reset not configured"}) }
 		r.POST("/api/users/forgot", unavailable)
 		r.POST("/api/users/reset", unavailable)
 		return
 	}
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		log.Fatalf("reset db: %v", err)
-	}
-	for i := 0; i < 30; i++ {
-		if err = pool.Ping(ctx); err == nil {
-			break
-		}
-		log.Printf("waiting for database (%d/30)", i+1)
-		time.Sleep(2 * time.Second)
-	}
-	if err != nil {
-		log.Fatalf("reset db unreachable: %v", err)
-	}
-	if err := runMigrations(ctx, pool); err != nil {
-		log.Fatalf("reset migrate: %v", err)
-	}
-	resetDB = pool
-	r.POST("/api/users/forgot", handleForgot(ac))
-	r.POST("/api/users/reset", handleReset(ac))
+	r.POST("/api/users/forgot", handleForgot(ac, resetRepo))
+	r.POST("/api/users/reset", handleReset(ac, resetRepo))
 }
 
 func hashCode(code string) string {
@@ -76,7 +82,7 @@ func randomCode() string {
 }
 
 // handleForgot POST /api/users/forgot {email} —— 恒定应答，不暴露账号是否存在。
-func handleForgot(ac *authClient) gin.HandlerFunc {
+func handleForgot(ac *authClient, resetRepo *pform.Repo[ResetCode]) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var in struct{ Email string }
 		if c.ShouldBindJSON(&in) != nil {
@@ -89,13 +95,13 @@ func handleForgot(ac *authClient) gin.HandlerFunc {
 			return
 		}
 		ok := gin.H{"ok": true, "note": "if the address is registered, a code has been sent"}
+		ctx := c.Request.Context()
 
 		// 频控：同邮箱一小时最多 3 个码
-		var recent int
-		_ = resetDB.QueryRow(c.Request.Context(),
-			`SELECT count(*) FROM reset_codes
-			 WHERE email=$1 AND purpose='reset' AND created_at > now()-interval '1 hour'`,
-			email).Scan(&recent)
+		cutoff := time.Now().Add(-1 * time.Hour)
+		recent, _ := resetRepo.Count(ctx, func(q *gorm.DB) *gorm.DB {
+			return q.Where("email = ? AND purpose = ? AND created_at > ?", email, "reset", cutoff)
+		})
 		if recent >= maxCodesPerHour {
 			c.JSON(200, ok)
 			return
@@ -117,14 +123,21 @@ func handleForgot(ac *authClient) gin.HandlerFunc {
 		}
 
 		code := randomCode()
-		if _, err := resetDB.Exec(c.Request.Context(),
-			`INSERT INTO reset_codes (user_id, email, code_hash, expires_at) VALUES ($1,$2,$3,now()+$4::interval)`,
-			u.ID, email, hashCode(code), resetTTL.String()); err != nil {
+		now := time.Now()
+		if err := resetRepo.Create(ctx, &ResetCode{
+			UserID:    u.ID,
+			Email:     email,
+			CodeHash:  hashCode(code),
+			Purpose:   "reset",
+			ExpiresAt: now.Add(resetTTL),
+			CreatedAt: now,
+		}); err != nil {
 			c.JSON(500, gin.H{"error": "store failed"})
 			return
 		}
 		payload, _ := json.Marshal(map[string]string{
-			"channel": "email", "to": email,
+			"channel": "email",
+			"to":      email,
 			"subject": "Platfarm 密码重置验证码",
 			"body":    "您的验证码是 " + code + "，15 分钟内有效。若非本人操作请忽略。",
 		})
@@ -136,7 +149,7 @@ func handleForgot(ac *authClient) gin.HandlerFunc {
 }
 
 // handleReset POST /api/users/reset {email, code, newPassword}。
-func handleReset(ac *authClient) gin.HandlerFunc {
+func handleReset(ac *authClient, resetRepo *pform.Repo[ResetCode]) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var in struct{ Email, Code, NewPassword string }
 		if c.ShouldBindJSON(&in) != nil || in.Code == "" || len(in.NewPassword) < 8 {
@@ -146,32 +159,30 @@ func handleReset(ac *authClient) gin.HandlerFunc {
 		email := strings.ToLower(strings.TrimSpace(in.Email))
 		ctx := c.Request.Context()
 
-		var id int64
-		var userID, attempts int
-		var codeHash string
-		err := resetDB.QueryRow(ctx,
-			`SELECT id, user_id, code_hash, attempts FROM reset_codes
-			 WHERE email=$1 AND purpose='reset' AND NOT used AND expires_at > now()
-			 ORDER BY id DESC LIMIT 1`, email).Scan(&id, &userID, &codeHash, &attempts)
-		if err != nil || attempts >= maxResetAttempts {
+		var rc ResetCode
+		err := resetRepo.Query(ctx).
+			Where("email = ? AND purpose = ? AND used = ? AND expires_at > ?", email, "reset", false, time.Now()).
+			Order("id DESC").
+			First(&rc).Error
+		if err != nil || rc.Attempts >= maxResetAttempts {
 			c.JSON(401, gin.H{"error": "invalid or expired code"})
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(codeHash), []byte(hashCode(in.Code))) != 1 {
-			_, _ = resetDB.Exec(ctx, `UPDATE reset_codes SET attempts=attempts+1 WHERE id=$1`, id)
+		if subtle.ConstantTimeCompare([]byte(rc.CodeHash), []byte(hashCode(in.Code))) != 1 {
+			_ = resetRepo.Updates(ctx, rc.ID, map[string]any{"attempts": rc.Attempts + 1})
 			c.JSON(401, gin.H{"error": "invalid or expired code"})
 			return
 		}
 
 		payload, _ := json.Marshal(map[string]string{"newPassword": in.NewPassword})
 		status, body, err := ac.callService(http.MethodPost,
-			fmt.Sprintf("/internal/auth/users/%d/set-password", userID), payload)
+			fmt.Sprintf("/internal/auth/users/%d/set-password", rc.UserID), payload)
 		if err != nil || status != 200 {
 			log.Printf("set-password failed: status=%d err=%v body=%s", status, err, body)
 			c.JSON(502, gin.H{"error": "password update failed"})
 			return
 		}
-		_, _ = resetDB.Exec(ctx, `UPDATE reset_codes SET used=true WHERE id=$1`, id)
+		_ = resetRepo.Updates(ctx, rc.ID, map[string]any{"used": true})
 		c.JSON(200, gin.H{"ok": true, "note": "password updated, please login"})
 	}
 }

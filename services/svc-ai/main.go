@@ -1,8 +1,9 @@
-// svc-ai — 平台 AI 管理中心（specs/029）：Anthropic Messages 透传网关 + provider/别名/虚拟 key/用量管理。
+// svc-ai — 平台 AI 管理中心（specs/029）：Anthropic/OpenAI 透传网关 + provider/别名/虚拟 key/用量管理（pform + pfinertia）。
 package main
 
 import (
 	"context"
+	"embed"
 	"io/fs"
 	"log"
 	"net/http"
@@ -14,16 +15,17 @@ import (
 	"syscall"
 	"time"
 
-	"embed"
-
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/platfarmai/sdk/go/pfauth"
+	"github.com/platfarmai/sdk/go/pfinertia"
+	"github.com/platfarmai/sdk/go/pform"
+	"gorm.io/gorm"
 )
 
 const (
 	mount         = "/api/ai"
 	consolePrefix = mount + "/console"
+	pfUIHead      = `<link rel="stylesheet" href="/platform/ui/v1/pf-ui.css"><link rel="stylesheet" href="/platform/ui/v1/tw.css"><script type="module" src="/platform/ui/v1/pf-ui.js"></script>`
 )
 
 //go:embed all:web/dist
@@ -31,8 +33,18 @@ var distFS embed.FS
 
 var draining atomic.Bool
 
+func resolveIdentity(c *gin.Context) (*pfauth.Claims, error) {
+	authHeader := c.GetHeader("Authorization")
+	if authHeader == "" {
+		if ck, err := c.Cookie("pf_access"); err == nil && strings.TrimSpace(ck) != "" {
+			authHeader = "Bearer " + strings.TrimSpace(ck)
+		}
+	}
+	return pfauth.Identity(authHeader, c.GetHeader("X-PF-User-Token"))
+}
+
 func requireUser(c *gin.Context) {
-	claims, err := pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
+	claims, err := resolveIdentity(c)
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
@@ -48,21 +60,27 @@ func requireAdmin(c *gin.Context) {
 }
 
 // seedProvider：providers 表为空且配置了种子 key 时自动建默认 provider（dev 降级路径）。
-func seedProvider(ctx context.Context, db *pgxpool.Pool) {
+func seedProvider(ctx context.Context, ormDB *gorm.DB) {
 	key := os.Getenv("AI_SEED_ANTHROPIC_KEY")
 	if key == "" {
 		return
 	}
-	var n int
-	if err := db.QueryRow(ctx, `SELECT count(*) FROM providers`).Scan(&n); err != nil || n > 0 {
+	provRepo := pform.NewRepo[Provider](ormDB)
+	n, err := provRepo.Count(ctx)
+	if err != nil || n > 0 {
 		return
 	}
 	base := os.Getenv("AI_SEED_ANTHROPIC_BASE_URL")
 	if base == "" {
 		base = "https://api.anthropic.com"
 	}
-	if _, err := db.Exec(ctx, `INSERT INTO providers (name, kind, base_url, api_key)
-		VALUES ('anthropic-default','anthropic',$1,$2)`, base, key); err == nil {
+	if err := provRepo.Create(ctx, &Provider{
+		Name:    "anthropic-default",
+		Kind:    "anthropic",
+		BaseURL: base,
+		APIKey:  key,
+		Enabled: true,
+	}); err == nil {
 		log.Println("seeded default anthropic provider from env")
 	}
 }
@@ -77,58 +95,20 @@ func main() {
 	if dbURL == "" {
 		log.Fatal("AI_DATABASE_URL 未配置")
 	}
-	db, err := pgxpool.New(ctx, dbURL)
+	ormDB, err := pform.Open(dbURL)
 	if err != nil {
 		log.Fatalf("db connect: %v", err)
 	}
-	defer db.Close()
-	if err := runMigrations(ctx, db); err != nil {
+	if sqlDB, dbErr := ormDB.DB(); dbErr == nil {
+		defer sqlDB.Close()
+	}
+	if err := runMigrations(ormDB); err != nil {
 		log.Fatalf("migrations: %v", err)
 	}
-	seedProvider(ctx, db)
+	seedProvider(ctx, ormDB)
 
 	gin.SetMode(gin.ReleaseMode)
-	r := gin.New()
-	r.Use(gin.Recovery())
-
-	r.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
-	r.GET("/readyz", func(c *gin.Context) {
-		if draining.Load() {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "draining"})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"ok": true})
-	})
-	r.GET(mount+"/me", func(c *gin.Context) {
-		claims, err := pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
-		if err != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"service": "svc-ai", "userId": claims.UserId,
-			"username": claims.Username, "role": claims.Role})
-	})
-
-	// 网关路径：虚拟 key 鉴权（不依赖平台 JWT，内网直调可用）
-	r.POST(mount+"/v1/messages", proxyMessages(db))
-	r.POST(mount+"/v1/chat/completions", proxyChatCompletions(db))
-	r.POST(mount+"/v1/images/generations", proxyModel(db, "images"))
-
-	admin := r.Group(mount+"/admin", requireUser, requireAdmin)
-	admin.GET("/providers", listProviders(db))
-	admin.POST("/providers", createProvider(db))
-	admin.PATCH("/providers/:id", updateProvider(db))
-	admin.DELETE("/providers/:id", deleteProvider(db))
-	admin.GET("/aliases", listAliases(db))
-	admin.POST("/aliases", createAlias(db))
-	admin.DELETE("/aliases/:id", deleteAlias(db))
-	admin.GET("/keys", listKeys(db))
-	admin.POST("/keys", createKey(db))
-	admin.PATCH("/keys/:id", updateKey(db))
-	admin.DELETE("/keys/:id", deleteKey(db))
-	admin.GET("/usage", usageSummary(db))
-
-	mountConsole(r)
+	r, _ := newRouter(ormDB)
 
 	srv := &http.Server{Addr: ":8080", Handler: r}
 	go func() {
@@ -150,36 +130,130 @@ func main() {
 	_ = srv.Shutdown(sctx)
 }
 
-// ── 内嵌管理台 SPA ───────────────────────────────────
-
-func mountConsole(r *gin.Engine) {
-	sub, err := fs.Sub(distFS, "web/dist")
+func newRouter(ormDB *gorm.DB) (*gin.Engine, *pfinertia.Engine) {
+	subFS, err := fs.Sub(distFS, "web/dist")
 	if err != nil {
 		panic(err)
 	}
-	fileServer := http.FileServer(http.FS(sub))
-	serveIndex := func(c *gin.Context) {
-		data, err := fs.ReadFile(sub, "index.html")
+	inertia := pfinertia.New(pfinertia.Config{
+		RootTitle: "PlatFarm AI 中心",
+		BasePath:  consolePrefix,
+		DistFS:    subFS,
+		EntryName: "src/main.js",
+		HeadHTML:  pfUIHead,
+	})
+
+	r := gin.New()
+	r.Use(gin.Recovery(), inertia.Middleware())
+
+	r.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+	r.GET("/readyz", func(c *gin.Context) {
+		if draining.Load() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "draining"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+	r.GET(mount+"/me", func(c *gin.Context) {
+		claims, err := resolveIdentity(c)
 		if err != nil {
-			c.String(http.StatusInternalServerError, "console 未构建")
+			c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 			return
 		}
-		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
+		c.JSON(http.StatusOK, gin.H{
+			"service":  "svc-ai",
+			"userId":   claims.UserId,
+			"username": claims.Username,
+			"role":     claims.Role,
+		})
+	})
+
+	// 网关路径：虚拟 key 鉴权（不依赖平台 JWT，内网直调可用）
+	r.POST(mount+"/v1/messages", proxyMessages(ormDB))
+	r.POST(mount+"/v1/chat/completions", proxyChatCompletions(ormDB))
+	r.POST(mount+"/v1/images/generations", proxyModel(ormDB, "images"))
+
+	admin := r.Group(mount+"/admin", requireUser, requireAdmin)
+	admin.GET("/providers", listProviders(ormDB))
+	admin.POST("/providers", createProvider(ormDB, inertia))
+	admin.PATCH("/providers/:id", updateProvider(ormDB, inertia))
+	admin.DELETE("/providers/:id", deleteProvider(ormDB, inertia))
+	admin.GET("/aliases", listAliases(ormDB))
+	admin.POST("/aliases", createAlias(ormDB, inertia))
+	admin.DELETE("/aliases/:id", deleteAlias(ormDB, inertia))
+	admin.GET("/keys", listKeys(ormDB))
+	admin.POST("/keys", createKey(ormDB, inertia))
+	admin.PATCH("/keys/:id", updateKey(ormDB, inertia))
+	admin.DELETE("/keys/:id", deleteKey(ormDB, inertia))
+	admin.GET("/usage", usageSummary(ormDB))
+
+	mountConsole(r, inertia, ormDB)
+
+	return r, inertia
+}
+
+// ── Inertia 管理台 SPA ────────────────────────────────
+
+func mountConsole(r *gin.Engine, inertia *pfinertia.Engine, ormDB *gorm.DB) {
+	inertia.MountStatic(r)
+
+	renderConsole := func(c *gin.Context) {
+		claims, err := resolveIdentity(c)
+		authenticated := err == nil && claims != nil
+		isAdmin := authenticated && claims.Role == "admin"
+
+		tab := strings.TrimSpace(c.DefaultQuery("tab", "providers"))
+		switch tab {
+		case "providers", "aliases", "keys", "usage":
+		default:
+			tab = "providers"
+		}
+		days, _ := strconv.Atoi(c.DefaultQuery("days", "7"))
+		if days <= 0 || days > 90 {
+			days = 7
+		}
+
+		authProp := gin.H{
+			"authenticated": authenticated,
+			"isAdmin":       isAdmin,
+		}
+		if authenticated {
+			authProp["userId"] = claims.UserId
+			authProp["username"] = claims.Username
+			authProp["role"] = claims.Role
+		}
+
+		inertia.Render(c, "Console/Index", pfinertia.Props{
+			"auth": authProp,
+			"tab":  tab,
+			"days": days,
+			"providers": pfinertia.LazyOnVisit(func(c *gin.Context) (any, error) {
+				if !isAdmin {
+					return []providerDTO{}, nil
+				}
+				return fetchProviders(c.Request.Context(), ormDB)
+			}),
+			"aliases": pfinertia.LazyOnVisit(func(c *gin.Context) (any, error) {
+				if !isAdmin {
+					return []aliasDTO{}, nil
+				}
+				return fetchAliases(c.Request.Context(), ormDB)
+			}),
+			"keys": pfinertia.LazyOnVisit(func(c *gin.Context) (any, error) {
+				if !isAdmin {
+					return []keyDTO{}, nil
+				}
+				return fetchKeys(c.Request.Context(), ormDB)
+			}),
+			"usage": pfinertia.LazyOnVisit(func(c *gin.Context) (any, error) {
+				if !isAdmin {
+					return gin.H{"byKey": []usageKeyAgg{}, "byModel": []usageModelAgg{}, "recent": []usageRecentRow{}}, nil
+				}
+				return fetchUsageSummary(c.Request.Context(), ormDB, days)
+			}),
+		})
 	}
-	serve := func(c *gin.Context) {
-		rel := strings.TrimPrefix(strings.TrimPrefix(c.Request.URL.Path, consolePrefix), "/")
-		if rel == "" {
-			serveIndex(c)
-			return
-		}
-		if st, err := fs.Stat(sub, rel); err != nil || st.IsDir() {
-			serveIndex(c)
-			return
-		}
-		req := c.Request.Clone(c.Request.Context())
-		req.URL.Path = "/" + rel
-		fileServer.ServeHTTP(c.Writer, req)
-	}
-	r.GET(consolePrefix, func(c *gin.Context) { c.Redirect(http.StatusMovedPermanently, consolePrefix+"/") })
-	r.GET(consolePrefix+"/*filepath", serve)
+
+	r.GET(consolePrefix, renderConsole)
+	r.GET(consolePrefix+"/", renderConsole)
 }

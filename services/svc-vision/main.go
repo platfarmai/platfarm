@@ -56,11 +56,7 @@ func main() {
 	}
 	defer database.Close()
 
-	sqlDB, err := database.GetDB().DB()
-	if err != nil {
-		logrus.Fatalf("failed to acquire sql.DB for migrations: %v", err)
-	}
-	if err := runMigrations(sqlDB); err != nil {
+	if err := runMigrations(database.GetDB()); err != nil {
 		logrus.Fatalf("database migration failed: %v", err)
 	}
 

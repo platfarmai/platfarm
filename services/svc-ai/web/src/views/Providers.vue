@@ -1,51 +1,44 @@
 <script setup>
-import { ref, onMounted, computed } from "vue";
-import { api, toastOk, toastErr, confirmDanger } from "../api.js";
-import { formatAbs } from "../utils.js";
+import { ref, computed } from "vue";
+import { router } from "@inertiajs/vue3";
+import { formatAbs, confirmDanger } from "../utils.js";
 
-const loading = ref(true);
-const providers = ref([]);
+const props = defineProps({
+  providers: { type: Array, default: () => [] },
+});
+
+const adminBase = "/api/ai/admin";
 const showAdd = ref(false);
 const editing = ref(null);
+const saving = ref(false);
 const form = ref({ name: "", kind: "anthropic", baseUrl: "", apiKey: "" });
 const editForm = ref({ baseUrl: "", apiKey: "", enabled: true });
-const saving = ref(false);
 
-const empty = computed(() => !loading.value && !providers.value.length);
+const empty = computed(() => !props.providers?.length);
 
-async function load() {
-  loading.value = true;
-  try {
-    const data = await api("GET", "/admin/providers");
-    providers.value = data.providers || [];
-  } catch (e) {
-    toastErr(e);
-  } finally {
-    loading.value = false;
-  }
+function refresh() {
+  router.reload({ only: ["providers"] });
 }
 
-async function create() {
-  try {
-    if (!form.value.name.trim()) throw new Error("名称必填");
-    if (!form.value.apiKey.trim()) throw new Error("API Key 必填");
-    saving.value = true;
-    const body = {
-      name: form.value.name.trim(),
-      kind: form.value.kind,
-      apiKey: form.value.apiKey,
-    };
-    if (form.value.baseUrl.trim()) body.baseUrl = form.value.baseUrl.trim();
-    await api("POST", "/admin/providers", body);
-    toastOk("Provider 已添加");
-    showAdd.value = false;
-    form.value = { name: "", kind: "anthropic", baseUrl: "", apiKey: "" };
-    await load();
-  } catch (e) {
-    toastErr(e);
-  } finally {
-    saving.value = false;
-  }
+function create() {
+  if (!form.value.name.trim() || !form.value.apiKey.trim()) return;
+  saving.value = true;
+  const body = {
+    name: form.value.name.trim(),
+    kind: form.value.kind,
+    apiKey: form.value.apiKey,
+  };
+  if (form.value.baseUrl.trim()) body.baseUrl = form.value.baseUrl.trim();
+  router.post(`${adminBase}/providers`, body, {
+    preserveScroll: true,
+    onSuccess: () => {
+      showAdd.value = false;
+      form.value = { name: "", kind: "anthropic", baseUrl: "", apiKey: "" };
+    },
+    onFinish: () => {
+      saving.value = false;
+    },
+  });
 }
 
 function openEdit(p) {
@@ -57,54 +50,44 @@ function openEdit(p) {
   };
 }
 
-async function saveEdit() {
-  try {
-    saving.value = true;
-    const body = {
-      baseUrl: editForm.value.baseUrl.trim(),
-      enabled: !!editForm.value.enabled,
-    };
-    if (editForm.value.apiKey.trim()) body.apiKey = editForm.value.apiKey;
-    await api("PATCH", `/admin/providers/${editing.value.id}`, body);
-    toastOk("已更新");
-    editing.value = null;
-    await load();
-  } catch (e) {
-    toastErr(e);
-  } finally {
-    saving.value = false;
-  }
+function saveEdit() {
+  if (!editing.value) return;
+  saving.value = true;
+  const body = {
+    baseUrl: editForm.value.baseUrl.trim(),
+    enabled: !!editForm.value.enabled,
+  };
+  if (editForm.value.apiKey.trim()) body.apiKey = editForm.value.apiKey;
+  router.patch(`${adminBase}/providers/${editing.value.id}`, body, {
+    preserveScroll: true,
+    onSuccess: () => {
+      editing.value = null;
+    },
+    onFinish: () => {
+      saving.value = false;
+    },
+  });
 }
 
-async function toggleEnabled(p) {
-  try {
-    await api("PATCH", `/admin/providers/${p.id}`, { enabled: !p.enabled });
-    toastOk(p.enabled ? "已停用" : "已启用");
-    await load();
-  } catch (e) {
-    toastErr(e);
-  }
+function toggleEnabled(p) {
+  router.patch(`${adminBase}/providers/${p.id}`, { enabled: !p.enabled }, { preserveScroll: true });
 }
 
 async function remove(p) {
   if (!(await confirmDanger(`删除 Provider「${p.name}」？关联别名可能失效。`))) return;
-  try {
-    await api("DELETE", `/admin/providers/${p.id}`);
-    toastOk("已删除");
-    if (editing.value?.id === p.id) editing.value = null;
-    await load();
-  } catch (e) {
-    toastErr(e);
-  }
+  router.delete(`${adminBase}/providers/${p.id}`, {
+    preserveScroll: true,
+    onSuccess: () => {
+      if (editing.value?.id === p.id) editing.value = null;
+    },
+  });
 }
-
-onMounted(load);
 </script>
 
 <template>
   <div>
     <div class="pf-toolbar mb-4">
-      <pf-button variant="default" size="sm" @click="load">刷新</pf-button>
+      <pf-button variant="default" size="sm" @click="refresh">刷新</pf-button>
       <pf-button variant="primary" size="sm" @click="showAdd = !showAdd">
         {{ showAdd ? "收起表单" : "添加 Provider" }}
       </pf-button>
@@ -133,9 +116,11 @@ onMounted(load);
               :placeholder="form.kind === 'openai' ? 'https://api.openai.com/v1' : 'https://api.anthropic.com'"
             />
             <p class="ai-hint">
-              {{ form.kind === "openai"
-                ? "OpenAI 兼容网关（one-api / litellm / apihub 等），URL 需含 /v1"
-                : "Anthropic Messages 协议网关，URL 不含 /v1" }}
+              {{
+                form.kind === "openai"
+                  ? "OpenAI 兼容网关（one-api / litellm / apihub 等），URL 需含 /v1"
+                  : "Anthropic Messages 协议网关，URL 不含 /v1"
+              }}
             </p>
           </div>
           <div class="pf-field">
@@ -184,12 +169,7 @@ onMounted(load);
       </form>
     </div>
 
-    <div v-if="loading" class="pf-card flex items-center gap-3">
-      <pf-spinner></pf-spinner>
-      <span class="pf-muted">加载 Provider…</span>
-    </div>
-
-    <div v-else-if="empty" class="pf-card">
+    <div v-if="empty" class="pf-card">
       <pf-empty>暂无上游 Provider，请先添加。</pf-empty>
     </div>
 

@@ -15,35 +15,159 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/platfarmai/sdk/go/pform"
 	"github.com/robfig/cron/v3"
+	"gorm.io/gorm"
 )
 
 const mount = "/api/jobs"
 
 var (
-	db       *pgxpool.Pool
-	draining atomic.Bool
+	ormDB     *gorm.DB
+	jobRepo   *pform.Repo[Job]
+	schedRepo *pform.Repo[Schedule]
+	draining  atomic.Bool
 )
 
-func main() {
-	mustLoadPub()
-	ctx := context.Background()
+// Job 对应 jobs 异步任务队列表（pform GORM 模型）。
+type Job struct {
+	ID          int64      `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	Type        string     `gorm:"column:type;not null" json:"type"`
+	Payload     string     `gorm:"column:payload;not null;default:''" json:"payload"`
+	Webhook     string     `gorm:"column:webhook;not null" json:"webhook"`
+	Status      string     `gorm:"column:status;not null;default:'pending'" json:"status"`
+	Attempts    int        `gorm:"column:attempts;not null;default:0" json:"attempts"`
+	MaxAttempts int        `gorm:"column:max_attempts;not null;default:5" json:"maxAttempts"`
+	RunAt       time.Time  `gorm:"column:run_at;not null" json:"-"`
+	LastError   string     `gorm:"column:last_error;not null;default:''" json:"lastError"`
+	CreatedBy   string     `gorm:"column:created_by;not null;default:''" json:"createdBy"`
+	TenantID    int        `gorm:"column:tenant_id;not null;default:0" json:"-"`
+	CreatedAt   time.Time  `gorm:"column:created_at;autoCreateTime" json:"-"`
+	DoneAt      *time.Time `gorm:"column:done_at" json:"-"`
+}
 
-	pool, err := pgxpool.New(ctx, mustEnv("JOBS_DATABASE_URL"))
-	if err != nil {
-		log.Fatalf("db: %v", err)
+func (Job) TableName() string {
+	return pform.TableName("jobs")
+}
+
+// Schedule 对应 schedules 定时调度计划表（pform GORM 模型）。
+type Schedule struct {
+	ID        int64      `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	Name      string     `gorm:"column:name;not null;uniqueIndex" json:"name"`
+	Cron      string     `gorm:"column:cron;not null" json:"cron"`
+	Type      string     `gorm:"column:type;not null" json:"type"`
+	Payload   string     `gorm:"column:payload;not null;default:''" json:"payload"`
+	Webhook   string     `gorm:"column:webhook;not null" json:"webhook"`
+	Enabled   bool       `gorm:"column:enabled;not null;default:true" json:"enabled"`
+	LastRunAt *time.Time `gorm:"column:last_run_at" json:"-"`
+	TenantID  int        `gorm:"column:tenant_id;not null;default:0" json:"-"`
+	CreatedAt time.Time  `gorm:"column:created_at;autoCreateTime" json:"-"`
+}
+
+func (Schedule) TableName() string {
+	return pform.TableName("schedules")
+}
+
+type jobDetailDTO struct {
+	ID          int64  `json:"id"`
+	Type        string `json:"type"`
+	Payload     string `json:"payload"`
+	Webhook     string `json:"webhook"`
+	Status      string `json:"status"`
+	Attempts    int    `json:"attempts"`
+	MaxAttempts int    `json:"maxAttempts"`
+	RunAt       string `json:"runAt"`
+	LastError   string `json:"lastError"`
+	CreatedBy   string `json:"createdBy"`
+	CreatedAt   string `json:"createdAt"`
+}
+
+type jobListRowDTO struct {
+	ID          int64  `json:"id"`
+	Type        string `json:"type"`
+	Webhook     string `json:"webhook"`
+	Status      string `json:"status"`
+	Attempts    int    `json:"attempts"`
+	MaxAttempts int    `json:"maxAttempts"`
+	LastError   string `json:"lastError"`
+	CreatedBy   string `json:"createdBy"`
+	CreatedAt   string `json:"createdAt"`
+}
+
+type scheduleRowDTO struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	Cron      string `json:"cron"`
+	Type      string `json:"type"`
+	Payload   string `json:"payload"`
+	Webhook   string `json:"webhook"`
+	Enabled   bool   `json:"enabled"`
+	LastRunAt string `json:"lastRunAt"`
+	CreatedAt string `json:"createdAt"`
+}
+
+func formatTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
 	}
-	db = pool
-	waitDB(ctx)
-	if err := runMigrations(ctx, db); err != nil {
-		log.Fatalf("migrate: %v", err)
+	return t.UTC().Format(time.RFC3339)
+}
+
+func (j Job) toDetailDTO() jobDetailDTO {
+	return jobDetailDTO{
+		ID:          j.ID,
+		Type:        j.Type,
+		Payload:     j.Payload,
+		Webhook:     j.Webhook,
+		Status:      j.Status,
+		Attempts:    j.Attempts,
+		MaxAttempts: j.MaxAttempts,
+		RunAt:       formatTime(j.RunAt),
+		LastError:   j.LastError,
+		CreatedBy:   j.CreatedBy,
+		CreatedAt:   formatTime(j.CreatedAt),
 	}
+}
 
-	wctx, wcancel := context.WithCancel(ctx)
-	go deliveryWorker(wctx)
-	go schedulerWorker(wctx)
+func (j Job) toListRowDTO() jobListRowDTO {
+	return jobListRowDTO{
+		ID:          j.ID,
+		Type:        j.Type,
+		Webhook:     j.Webhook,
+		Status:      j.Status,
+		Attempts:    j.Attempts,
+		MaxAttempts: j.MaxAttempts,
+		LastError:   j.LastError,
+		CreatedBy:   j.CreatedBy,
+		CreatedAt:   formatTime(j.CreatedAt),
+	}
+}
 
+func (s Schedule) toRowDTO() scheduleRowDTO {
+	lastRun := ""
+	if s.LastRunAt != nil && !s.LastRunAt.IsZero() {
+		lastRun = formatTime(*s.LastRunAt)
+	}
+	return scheduleRowDTO{
+		ID:        s.ID,
+		Name:      s.Name,
+		Cron:      s.Cron,
+		Type:      s.Type,
+		Payload:   s.Payload,
+		Webhook:   s.Webhook,
+		Enabled:   s.Enabled,
+		LastRunAt: lastRun,
+		CreatedAt: formatTime(s.CreatedAt),
+	}
+}
+
+func initStore(db *gorm.DB) {
+	ormDB = db
+	jobRepo = pform.NewRepo[Job](db)
+	schedRepo = pform.NewRepo[Schedule](db)
+}
+
+func buildRouter() *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -55,6 +179,8 @@ func main() {
 		}
 		c.JSON(200, gin.H{"ok": true})
 	})
+
+	mountJobsConsole(r)
 
 	r.GET(mount+"/me", func(c *gin.Context) {
 		claims, err := identity(c)
@@ -80,8 +206,39 @@ func main() {
 	api.GET("/schedules", handleListSchedules)
 	api.PATCH("/schedules/:id", handleUpdateSchedule)
 	api.DELETE("/schedules/:id", handleDeleteSchedule)
-	api.GET("/:id", handleGetJob)
+	api.GET("/item/:id", handleGetJob)
+	// Preserve GET /api/jobs/:id for numeric IDs without colliding with /api/jobs/console/*
+	r.GET(mount+"/:id", func(c *gin.Context) {
+		if c.Param("id") == "console" {
+			handleConsoleIndex(c)
+			return
+		}
+		claims, err := identity(c)
+		if err != nil {
+			c.AbortWithStatusJSON(401, gin.H{"error": err.Error()})
+			return
+		}
+		c.Set("claims", claims)
+		handleGetJob(c)
+	})
+	return r
+}
 
+func main() {
+	mustLoadPub()
+	ctx := context.Background()
+
+	db := openDBWithRetry(ctx, mustEnv("JOBS_DATABASE_URL"))
+	initStore(db)
+	if err := runMigrations(ctx, ormDB); err != nil {
+		log.Fatalf("migrate: %v", err)
+	}
+
+	wctx, wcancel := context.WithCancel(ctx)
+	go deliveryWorker(wctx)
+	go schedulerWorker(wctx)
+
+	r := buildRouter()
 	srv := &http.Server{Addr: ":8080", Handler: r}
 	go func() {
 		log.Println("svc-jobs listening on :8080")
@@ -147,16 +304,22 @@ func handleEnqueue(c *gin.Context) {
 	if maxAttempts <= 0 {
 		maxAttempts = 5
 	}
-	var id int64
-	err := db.QueryRow(c.Request.Context(),
-		`INSERT INTO jobs (type, payload, webhook, run_at, max_attempts, created_by, tenant_id)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-		in.Type, in.Payload, in.Webhook, runAt, maxAttempts, sender, claimsOf(c).TenantId).Scan(&id)
-	if err != nil {
+	job := &Job{
+		Type:        in.Type,
+		Payload:     in.Payload,
+		Webhook:     in.Webhook,
+		Status:      "pending",
+		Attempts:    0,
+		MaxAttempts: maxAttempts,
+		RunAt:       runAt,
+		CreatedBy:   sender,
+		TenantID:    claims.TenantId,
+	}
+	if err := jobRepo.Create(c.Request.Context(), job); err != nil {
 		c.JSON(500, gin.H{"error": "insert failed"})
 		return
 	}
-	c.JSON(200, gin.H{"id": id, "status": "pending"})
+	c.JSON(200, gin.H{"id": job.ID, "status": "pending"})
 }
 
 func handleGetJob(c *gin.Context) {
@@ -166,35 +329,20 @@ func handleGetJob(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "bad id"})
 		return
 	}
-	type jobRow struct {
-		ID          int64  `json:"id"`
-		Type        string `json:"type"`
-		Payload     string `json:"payload"`
-		Webhook     string `json:"webhook"`
-		Status      string `json:"status"`
-		Attempts    int    `json:"attempts"`
-		MaxAttempts int    `json:"maxAttempts"`
-		RunAt       string `json:"runAt"`
-		LastError   string `json:"lastError"`
-		CreatedBy   string `json:"createdBy"`
-		CreatedAt   string `json:"createdAt"`
-	}
-	var j jobRow
-	err = db.QueryRow(c.Request.Context(),
-		`SELECT id, type, payload, webhook, status, attempts, max_attempts,
-		        run_at::text, last_error, created_by, created_at::text
-		 FROM jobs WHERE id=$1`, id).
-		Scan(&j.ID, &j.Type, &j.Payload, &j.Webhook, &j.Status, &j.Attempts, &j.MaxAttempts,
-			&j.RunAt, &j.LastError, &j.CreatedBy, &j.CreatedAt)
-	if err != nil {
+	j, err := jobRepo.Find(c.Request.Context(), id)
+	if pform.IsNotFound(err) || j == nil {
 		c.JSON(404, gin.H{"error": "job not found"})
+		return
+	}
+	if err != nil {
+		c.JSON(500, gin.H{"error": "query failed"})
 		return
 	}
 	if !canView(claims, j.CreatedBy) {
 		c.JSON(403, gin.H{"error": "forbidden"})
 		return
 	}
-	c.JSON(200, j)
+	c.JSON(200, j.toDetailDTO())
 }
 
 // canView admin / service token 可看任意；否则仅创建者本人。
@@ -212,38 +360,22 @@ func handleList(c *gin.Context) {
 		return
 	}
 	status := c.Query("status")
-	query := `SELECT id, type, webhook, status, attempts, max_attempts, last_error, created_by, created_at::text
-		 FROM jobs WHERE (tenant_id=$1 OR $1=0)`
-	args := []any{claims.TenantId}
-	if status != "" {
-		query += ` AND status=$2`
-		args = append(args, status)
-	}
-	query += ` ORDER BY id DESC LIMIT 100`
-	rows, qerr := db.Query(c.Request.Context(), query, args...)
-	if qerr != nil {
+	jobs, err := jobRepo.All(c.Request.Context(), func(q *gorm.DB) *gorm.DB {
+		if claims.TenantId != 0 {
+			q = q.Where("tenant_id = ?", claims.TenantId)
+		}
+		if status != "" {
+			q = q.Where("status = ?", status)
+		}
+		return q.Order("id DESC").Limit(100)
+	})
+	if err != nil {
 		c.JSON(500, gin.H{"error": "query failed"})
 		return
 	}
-	defer rows.Close()
-	type row struct {
-		ID          int64  `json:"id"`
-		Type        string `json:"type"`
-		Webhook     string `json:"webhook"`
-		Status      string `json:"status"`
-		Attempts    int    `json:"attempts"`
-		MaxAttempts int    `json:"maxAttempts"`
-		LastError   string `json:"lastError"`
-		CreatedBy   string `json:"createdBy"`
-		CreatedAt   string `json:"createdAt"`
-	}
-	items := []row{}
-	for rows.Next() {
-		var m row
-		if rows.Scan(&m.ID, &m.Type, &m.Webhook, &m.Status, &m.Attempts, &m.MaxAttempts,
-			&m.LastError, &m.CreatedBy, &m.CreatedAt) == nil {
-			items = append(items, m)
-		}
+	items := make([]jobListRowDTO, 0, len(jobs))
+	for _, j := range jobs {
+		items = append(items, j.toListRowDTO())
 	}
 	c.JSON(200, gin.H{"items": items})
 }
@@ -273,16 +405,20 @@ func handleCreateSchedule(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "invalid cron expression"})
 		return
 	}
-	var id int64
-	err := db.QueryRow(c.Request.Context(),
-		`INSERT INTO schedules (name, cron, type, payload, webhook, tenant_id)
-		 VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-		in.Name, in.Cron, in.Type, in.Payload, in.Webhook, claims.TenantId).Scan(&id)
-	if err != nil {
+	s := &Schedule{
+		Name:     in.Name,
+		Cron:     in.Cron,
+		Type:     in.Type,
+		Payload:  in.Payload,
+		Webhook:  in.Webhook,
+		Enabled:  true,
+		TenantID: claims.TenantId,
+	}
+	if err := schedRepo.Create(c.Request.Context(), s); err != nil {
 		c.JSON(500, gin.H{"error": "insert failed (name must be unique)"})
 		return
 	}
-	c.JSON(200, gin.H{"id": id, "enabled": true})
+	c.JSON(200, gin.H{"id": s.ID, "enabled": true})
 }
 
 func handleListSchedules(c *gin.Context) {
@@ -291,33 +427,19 @@ func handleListSchedules(c *gin.Context) {
 		c.JSON(403, gin.H{"error": "admin required"})
 		return
 	}
-	rows, err := db.Query(c.Request.Context(),
-		`SELECT id, name, cron, type, payload, webhook, enabled,
-		        COALESCE(last_run_at::text,''), created_at::text
-		 FROM schedules WHERE (tenant_id=$1 OR $1=0) ORDER BY id DESC LIMIT 100`, claims.TenantId)
+	scheds, err := schedRepo.All(c.Request.Context(), func(q *gorm.DB) *gorm.DB {
+		if claims.TenantId != 0 {
+			q = q.Where("tenant_id = ?", claims.TenantId)
+		}
+		return q.Order("id DESC").Limit(100)
+	})
 	if err != nil {
 		c.JSON(500, gin.H{"error": "query failed"})
 		return
 	}
-	defer rows.Close()
-	type row struct {
-		ID        int64  `json:"id"`
-		Name      string `json:"name"`
-		Cron      string `json:"cron"`
-		Type      string `json:"type"`
-		Payload   string `json:"payload"`
-		Webhook   string `json:"webhook"`
-		Enabled   bool   `json:"enabled"`
-		LastRunAt string `json:"lastRunAt"`
-		CreatedAt string `json:"createdAt"`
-	}
-	items := []row{}
-	for rows.Next() {
-		var m row
-		if rows.Scan(&m.ID, &m.Name, &m.Cron, &m.Type, &m.Payload, &m.Webhook, &m.Enabled,
-			&m.LastRunAt, &m.CreatedAt) == nil {
-			items = append(items, m)
-		}
+	items := make([]scheduleRowDTO, 0, len(scheds))
+	for _, s := range scheds {
+		items = append(items, s.toRowDTO())
 	}
 	c.JSON(200, gin.H{"items": items})
 }
@@ -340,9 +462,8 @@ func handleUpdateSchedule(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "enabled required"})
 		return
 	}
-	tag, err := db.Exec(c.Request.Context(),
-		`UPDATE schedules SET enabled=$2 WHERE id=$1`, id, in.Enabled)
-	if err != nil || tag.RowsAffected() == 0 {
+	res := ormDB.WithContext(c.Request.Context()).Model(&Schedule{}).Where("id = ?", id).Updates(map[string]any{"enabled": in.Enabled})
+	if res.Error != nil || res.RowsAffected == 0 {
 		c.JSON(404, gin.H{"error": "schedule not found"})
 		return
 	}
@@ -360,8 +481,8 @@ func handleDeleteSchedule(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "bad id"})
 		return
 	}
-	tag, err := db.Exec(c.Request.Context(), `DELETE FROM schedules WHERE id=$1`, id)
-	if err != nil || tag.RowsAffected() == 0 {
+	res := ormDB.WithContext(c.Request.Context()).Where("id = ?", id).Delete(&Schedule{})
+	if res.Error != nil || res.RowsAffected == 0 {
 		c.JSON(404, gin.H{"error": "schedule not found"})
 		return
 	}
@@ -370,15 +491,23 @@ func handleDeleteSchedule(c *gin.Context) {
 
 // ── infra helpers ────────────────────────────────────────────
 
-func waitDB(ctx context.Context) {
+func openDBWithRetry(ctx context.Context, dsn string) *gorm.DB {
+	var lastErr error
 	for i := 0; i < 30; i++ {
-		if err := db.Ping(ctx); err == nil {
-			return
+		db, err := pform.Open(dsn)
+		if err == nil {
+			if sqlDB, sErr := db.DB(); sErr == nil && sqlDB.PingContext(ctx) == nil {
+				return db
+			} else if sErr != nil {
+				err = sErr
+			}
 		}
-		log.Printf("waiting for database (%d/30)", i+1)
+		lastErr = err
+		log.Printf("waiting for database (%d/30): %v", i+1, err)
 		time.Sleep(2 * time.Second)
 	}
-	log.Fatal("database unreachable")
+	log.Fatalf("database unreachable: %v", lastErr)
+	return nil
 }
 
 func mustEnv(name string) string {

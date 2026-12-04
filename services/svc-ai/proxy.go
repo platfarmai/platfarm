@@ -1,4 +1,4 @@
-// Anthropic Messages 透传网关：虚拟 key 鉴权 → 别名路由 → 上游转发 → 用量计量。
+// Anthropic Messages & OpenAI Chat 透传网关：虚拟 key 鉴权 → 别名路由 → 上游转发 → 用量计量（pform）。
 package main
 
 import (
@@ -14,7 +14,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/platfarmai/sdk/go/pform"
+	"gorm.io/gorm"
 )
 
 var upstream = &http.Client{Timeout: 180 * time.Second}
@@ -25,42 +26,55 @@ func hashKey(plain string) string {
 }
 
 type route struct {
-	Alias        string
-	ProviderName string
-	Kind         string // anthropic | openai
-	BaseURL      string
-	APIKey       string
-	Model        string // 转发给上游的模型名
+	Alias        string `gorm:"column:alias"`
+	ProviderName string `gorm:"column:provider_name"`
+	Kind         string `gorm:"column:kind"` // anthropic | openai
+	BaseURL      string `gorm:"column:base_url"`
+	APIKey       string `gorm:"column:api_key"`
+	Model        string `gorm:"column:model"` // 转发给上游的模型名
 }
 
 // resolveRoute：model 命中 enabled 别名 → 别名路由；否则透传原 model 至首个 enabled provider。
-func resolveRoute(ctx context.Context, db *pgxpool.Pool, model string) (*route, error) {
+func resolveRoute(ctx context.Context, db *gorm.DB, model string) (*route, error) {
+	aliasTable := (ModelAlias{}).TableName()
+	provTable := (Provider{}).TableName()
+
 	var r route
-	err := db.QueryRow(ctx, `SELECT a.alias, p.name, p.kind, p.base_url, p.api_key, a.model
-		FROM model_aliases a JOIN providers p ON p.id=a.provider_id
-		WHERE a.alias=$1 AND a.enabled AND p.enabled`, model).
-		Scan(&r.Alias, &r.ProviderName, &r.Kind, &r.BaseURL, &r.APIKey, &r.Model)
+	err := db.WithContext(ctx).
+		Table(aliasTable + " a").
+		Select("a.alias AS alias, p.name AS provider_name, p.kind AS kind, p.base_url AS base_url, p.api_key AS api_key, a.model AS model").
+		Joins("JOIN " + provTable + " p ON p.id = a.provider_id").
+		Where("a.alias = ? AND a.enabled = ? AND p.enabled = ?", model, true, true).
+		Take(&r).Error
 	if err == nil {
 		return &r, nil
 	}
-	err = db.QueryRow(ctx, `SELECT '', name, kind, base_url, api_key, $1::text
-		FROM providers WHERE enabled ORDER BY id LIMIT 1`, model).
-		Scan(&r.Alias, &r.ProviderName, &r.Kind, &r.BaseURL, &r.APIKey, &r.Model)
-	if err != nil {
+
+	provRepo := pform.NewRepo[Provider](db)
+	var p Provider
+	if err := provRepo.Query(ctx).Where("enabled = ?", true).Order("id ASC").First(&p).Error; err != nil {
 		return nil, err
 	}
-	return &r, nil
+	return &route{
+		Alias:        "",
+		ProviderName: p.Name,
+		Kind:         p.Kind,
+		BaseURL:      p.BaseURL,
+		APIKey:       p.APIKey,
+		Model:        model,
+	}, nil
 }
 
-func proxyMessages(db *pgxpool.Pool) gin.HandlerFunc {
+func proxyMessages(db *gorm.DB) gin.HandlerFunc {
 	return proxyModel(db, "anthropic")
 }
 
-func proxyChatCompletions(db *pgxpool.Pool) gin.HandlerFunc {
+func proxyChatCompletions(db *gorm.DB) gin.HandlerFunc {
 	return proxyModel(db, "openai")
 }
 
-func proxyModel(db *pgxpool.Pool, client string) gin.HandlerFunc {
+func proxyModel(db *gorm.DB, client string) gin.HandlerFunc {
+	keyRepo := pform.NewRepo[VirtualKey](db)
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
 
@@ -74,13 +88,14 @@ func proxyModel(db *pgxpool.Pool, client string) gin.HandlerFunc {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "missing api key"})
 			return
 		}
-		var keyName string
-		if err := db.QueryRow(ctx,
-			`SELECT name FROM ai_keys WHERE key_hash=$1 AND enabled`, hashKey(plain)).Scan(&keyName); err != nil {
+		vk, err := keyRepo.FirstWhere(ctx, "key_hash = ? AND enabled = ?", hashKey(plain), true)
+		if err != nil {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid api key"})
 			return
 		}
-		_, _ = db.Exec(ctx, `UPDATE ai_keys SET last_used_at=now() WHERE key_hash=$1`, hashKey(plain))
+		now := time.Now()
+		_ = keyRepo.Updates(ctx, vk.ID, map[string]any{"last_used_at": now})
+		keyName := vk.Name
 
 		// 2. 解析请求，取 model
 		body, err := io.ReadAll(io.LimitReader(c.Request.Body, 10<<20))
@@ -145,19 +160,7 @@ func proxyModel(db *pgxpool.Pool, client string) gin.HandlerFunc {
 		req.Header.Set("Content-Type", "application/json")
 		if rt.Kind == "openai" {
 			req.Header.Set("Authorization", "Bearer "+rt.APIKey)
-			if stream && client == "openai" {
-				var decoded map[string]any
-				if err := json.Unmarshal(upBody, &decoded); err != nil {
-					c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-					return
-				}
-				decoded["stream"] = true
-				decoded["stream_options"] = map[string]any{"include_usage": true}
-				upBody, _ = json.Marshal(decoded)
-				req.Body = io.NopCloser(bytes.NewReader(upBody))
-				req.ContentLength = int64(len(upBody))
-			}
-			if stream && client != "openai" {
+			if stream {
 				var decoded map[string]any
 				if err := json.Unmarshal(upBody, &decoded); err != nil {
 					c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -254,7 +257,7 @@ func proxyModel(db *pgxpool.Pool, client string) gin.HandlerFunc {
 	}
 }
 
-func proxyOpenAIStream(c *gin.Context, db *pgxpool.Pool, keyName string, rt *route, model string, body io.Reader, start time.Time) {
+func proxyOpenAIStream(c *gin.Context, db *gorm.DB, keyName string, rt *route, model string, body io.Reader, start time.Time) {
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Status(http.StatusOK)
@@ -319,7 +322,7 @@ func proxyOpenAIStream(c *gin.Context, db *pgxpool.Pool, keyName string, rt *rou
 	recordUsage(db, keyName, rt, state.input, state.output, http.StatusOK, time.Since(start))
 }
 
-func proxyAnthropicStream(c *gin.Context, db *pgxpool.Pool, keyName string, rt *route, model string, body io.Reader, start time.Time) {
+func proxyAnthropicStream(c *gin.Context, db *gorm.DB, keyName string, rt *route, model string, body io.Reader, start time.Time) {
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Status(http.StatusOK)
@@ -394,10 +397,18 @@ func proxyAnthropicStream(c *gin.Context, db *pgxpool.Pool, keyName string, rt *
 	recordUsage(db, keyName, rt, state.input, state.output, http.StatusOK, time.Since(start))
 }
 
-func recordUsage(db *pgxpool.Pool, keyName string, rt *route, in, out, status int, dur time.Duration) {
+func recordUsage(db *gorm.DB, keyName string, rt *route, in, out, status int, dur time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, _ = db.Exec(ctx, `INSERT INTO usage (key_name, alias, provider, model, input_tokens,
-		output_tokens, status, latency_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-		keyName, rt.Alias, rt.ProviderName, rt.Model, in, out, status, dur.Milliseconds())
+	usageRepo := pform.NewRepo[UsageLog](db)
+	_ = usageRepo.Create(ctx, &UsageLog{
+		KeyName:      keyName,
+		Alias:        rt.Alias,
+		Provider:     rt.ProviderName,
+		Model:        rt.Model,
+		InputTokens:  in,
+		OutputTokens: out,
+		Status:       status,
+		LatencyMs:    int(dur.Milliseconds()),
+	})
 }

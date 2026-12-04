@@ -1,4 +1,5 @@
-// jobs 投递 worker：FOR UPDATE SKIP LOCKED 取件（多副本安全），指数退避，max_attempts 后置 dead。
+// jobs 投递 worker：Postgres 下 FOR UPDATE SKIP LOCKED 取件（多副本安全），SQLite 下单机事务回退；
+// 指数退避，max_attempts 后置 dead。
 // cron 调度 worker：每 30s 扫描 enabled 计划，Next<=now 则派生一条 job。
 // service token 用 client_credentials 换取并缓存（4 分钟，TTL 5 分钟）；未配置 JOBS_CLIENT_ID = dev 降级。
 package main
@@ -15,7 +16,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/platfarmai/sdk/go/pform"
 	"github.com/robfig/cron/v3"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -46,53 +50,54 @@ func deliveryWorker(ctx context.Context) {
 }
 
 func deliverBatch(ctx context.Context) error {
-	tx, err := db.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	rows, err := tx.Query(ctx,
-		`SELECT id, type, payload, webhook, attempts, max_attempts FROM jobs
-		 WHERE status='pending' AND run_at <= now()
-		 ORDER BY id LIMIT 10 FOR UPDATE SKIP LOCKED`)
-	if err != nil {
-		return err
-	}
-	type job struct {
-		id                        int64
-		jobType, payload, webhook string
-		attempts, maxAttempts     int
-	}
-	var jobs []job
-	for rows.Next() {
-		var j job
-		if rows.Scan(&j.id, &j.jobType, &j.payload, &j.webhook, &j.attempts, &j.maxAttempts) == nil {
-			jobs = append(jobs, j)
+	return pform.Transaction(ctx, ormDB, func(tx *gorm.DB) error {
+		now := time.Now()
+		q := tx.Model(&Job{}).
+			Where("status = ? AND run_at <= ?", "pending", now).
+			Order("id ASC").
+			Limit(10)
+		if ormDB.Dialector.Name() == "postgres" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
 		}
-	}
-	rows.Close()
 
-	for _, j := range jobs {
-		derr := deliver(ctx, j.id, j.jobType, j.payload, j.webhook)
-		if derr == nil {
-			_, err = tx.Exec(ctx,
-				`UPDATE jobs SET status='done', done_at=now(), last_error='' WHERE id=$1`, j.id)
-		} else if j.attempts+1 >= j.maxAttempts {
-			_, err = tx.Exec(ctx,
-				`UPDATE jobs SET status='dead', attempts=$2, last_error=$3 WHERE id=$1`,
-				j.id, j.attempts+1, derr.Error())
-		} else {
-			backoff := time.Duration(1<<uint(j.attempts+1)) * time.Minute
-			_, err = tx.Exec(ctx,
-				`UPDATE jobs SET attempts=$2, last_error=$3, run_at=now()+$4::interval WHERE id=$1`,
-				j.id, j.attempts+1, derr.Error(), backoff.String())
-		}
-		if err != nil {
+		var jobs []Job
+		if err := q.Find(&jobs).Error; err != nil {
 			return err
 		}
-	}
-	return tx.Commit(ctx)
+
+		txJobs := jobRepo.WithTx(tx)
+		for _, j := range jobs {
+			derr := deliver(ctx, j.ID, j.Type, j.Payload, j.Webhook)
+			finishedAt := time.Now()
+			if derr == nil {
+				if err := txJobs.Updates(ctx, j.ID, map[string]any{
+					"status":     "done",
+					"done_at":    finishedAt,
+					"last_error": "",
+				}); err != nil {
+					return err
+				}
+			} else if j.Attempts+1 >= j.MaxAttempts {
+				if err := txJobs.Updates(ctx, j.ID, map[string]any{
+					"status":     "dead",
+					"attempts":   j.Attempts + 1,
+					"last_error": derr.Error(),
+				}); err != nil {
+					return err
+				}
+			} else {
+				backoff := time.Duration(1<<uint(j.Attempts+1)) * time.Minute
+				if err := txJobs.Updates(ctx, j.ID, map[string]any{
+					"attempts":   j.Attempts + 1,
+					"last_error": derr.Error(),
+					"run_at":     finishedAt.Add(backoff),
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 // deliver POST job.webhook。service token 只附给平台内服务名（svc-* / auth），
@@ -170,57 +175,48 @@ func schedulerWorker(ctx context.Context) {
 }
 
 func runSchedules(ctx context.Context) error {
-	rows, err := db.Query(ctx,
-		`SELECT id, name, cron, type, payload, webhook, tenant_id,
-		        COALESCE(last_run_at, created_at)
-		 FROM schedules WHERE enabled=true`)
+	scheds, err := schedRepo.All(ctx, func(q *gorm.DB) *gorm.DB {
+		return q.Where("enabled = ?", true)
+	})
 	if err != nil {
 		return err
 	}
-	type sched struct {
-		id                                        int64
-		name, cronExpr, jobType, payload, webhook string
-		tenant                                    int
-		base                                      time.Time
-	}
-	var scheds []sched
-	for rows.Next() {
-		var s sched
-		if rows.Scan(&s.id, &s.name, &s.cronExpr, &s.jobType, &s.payload, &s.webhook, &s.tenant, &s.base) == nil {
-			scheds = append(scheds, s)
-		}
-	}
-	rows.Close()
 
 	now := time.Now()
 	for _, s := range scheds {
-		schedule, perr := cron.ParseStandard(s.cronExpr)
+		schedule, perr := cron.ParseStandard(s.Cron)
 		if perr != nil {
-			log.Printf("scheduler: schedule %q invalid cron %q: %v", s.name, s.cronExpr, perr)
+			log.Printf("scheduler: schedule %q invalid cron %q: %v", s.Name, s.Cron, perr)
 			continue
 		}
-		if !schedule.Next(s.base).After(now) {
-			if err := validateWebhook(s.webhook); err != nil {
-				log.Printf("scheduler: schedule %q webhook rejected: %v", s.name, err)
+		base := s.CreatedAt
+		if s.LastRunAt != nil && !s.LastRunAt.IsZero() {
+			base = *s.LastRunAt
+		}
+		if !schedule.Next(base).After(now) {
+			if err := validateWebhook(s.Webhook); err != nil {
+				log.Printf("scheduler: schedule %q webhook rejected: %v", s.Name, err)
 				continue
 			}
-			tx, terr := db.Begin(ctx)
-			if terr != nil {
-				return terr
-			}
-			if _, err := tx.Exec(ctx,
-				`INSERT INTO jobs (type, payload, webhook, created_by, tenant_id)
-				 VALUES ($1,$2,$3,$4,$5)`,
-				s.jobType, s.payload, s.webhook, "schedule:"+s.name, s.tenant); err != nil {
-				_ = tx.Rollback(ctx)
-				return err
-			}
-			if _, err := tx.Exec(ctx,
-				`UPDATE schedules SET last_run_at=now() WHERE id=$1`, s.id); err != nil {
-				_ = tx.Rollback(ctx)
-				return err
-			}
-			if err := tx.Commit(ctx); err != nil {
+			err := pform.Transaction(ctx, ormDB, func(tx *gorm.DB) error {
+				newJob := &Job{
+					Type:        s.Type,
+					Payload:     s.Payload,
+					Webhook:     s.Webhook,
+					Status:      "pending",
+					MaxAttempts: 5,
+					RunAt:       now,
+					CreatedBy:   "schedule:" + s.Name,
+					TenantID:    s.TenantID,
+				}
+				if err := jobRepo.WithTx(tx).Create(ctx, newJob); err != nil {
+					return err
+				}
+				return schedRepo.WithTx(tx).Updates(ctx, s.ID, map[string]any{
+					"last_run_at": now,
+				})
+			})
+			if err != nil {
 				return err
 			}
 		}

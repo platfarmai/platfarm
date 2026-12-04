@@ -1,49 +1,52 @@
 <script setup>
-import { ref, onMounted, computed } from "vue";
-import { api, toastOk, toastErr, confirmDanger } from "../api.js";
-import { formatAbs } from "../utils.js";
+import { ref, computed, watch } from "vue";
+import { router } from "@inertiajs/vue3";
+import { formatAbs, confirmDanger, toastOk } from "../utils.js";
 
-const loading = ref(true);
-const keys = ref([]);
+const props = defineProps({
+  keys: { type: Array, default: () => [] },
+  createdKey: { type: Object, default: null },
+});
+
+const adminBase = "/api/ai/admin";
 const showAdd = ref(false);
 const saving = ref(false);
+const dismissedCreated = ref(false);
 const form = ref({ name: "" });
-const created = ref(null);
 
-const empty = computed(() => !loading.value && !keys.value.length);
-
-async function load() {
-  loading.value = true;
-  try {
-    const data = await api("GET", "/admin/keys");
-    keys.value = data.keys || [];
-  } catch (e) {
-    toastErr(e);
-  } finally {
-    loading.value = false;
+watch(
+  () => props.createdKey,
+  (next) => {
+    if (next) dismissedCreated.value = false;
   }
+);
+
+const created = computed(() => (dismissedCreated.value ? null : props.createdKey));
+const empty = computed(() => !props.keys?.length);
+
+function refresh() {
+  router.reload({ only: ["keys"] });
 }
 
-async function create() {
-  try {
-    if (!form.value.name.trim()) throw new Error("名称必填");
-    saving.value = true;
-    const res = await api("POST", "/admin/keys", { name: form.value.name.trim() });
-    created.value = {
-      id: res.id,
-      key: res.key,
-      notice: res.notice || "明文仅此一次返回",
-      name: form.value.name.trim(),
-    };
-    form.value = { name: "" };
-    showAdd.value = false;
-    toastOk("虚拟 Key 已创建");
-    await load();
-  } catch (e) {
-    toastErr(e);
-  } finally {
-    saving.value = false;
-  }
+function create() {
+  const name = form.value.name.trim();
+  if (!name) return;
+  saving.value = true;
+  dismissedCreated.value = false;
+  router.post(
+    `${adminBase}/keys`,
+    { name },
+    {
+      preserveScroll: true,
+      onSuccess: () => {
+        form.value = { name: "" };
+        showAdd.value = false;
+      },
+      onFinish: () => {
+        saving.value = false;
+      },
+    }
+  );
 }
 
 async function copyKey() {
@@ -51,40 +54,30 @@ async function copyKey() {
   try {
     await navigator.clipboard.writeText(created.value.key);
     toastOk("已复制到剪贴板");
-  } catch (e) {
-    toastErr(e instanceof Error ? e : new Error("复制失败"));
+  } catch {
+    // ignore clipboard failures in headless environments
   }
 }
 
-async function toggleEnabled(k) {
-  try {
-    await api("PATCH", `/admin/keys/${k.id}`, { enabled: !k.enabled });
-    toastOk(k.enabled ? "已停用" : "已启用");
-    await load();
-  } catch (e) {
-    toastErr(e);
-  }
+function toggleEnabled(k) {
+  router.patch(`${adminBase}/keys/${k.id}`, { enabled: !k.enabled }, { preserveScroll: true });
 }
 
 async function remove(k) {
   if (!(await confirmDanger(`删除虚拟 Key「${k.name}」？调用方将立即失效。`))) return;
-  try {
-    await api("DELETE", `/admin/keys/${k.id}`);
-    toastOk("已删除");
-    if (created.value?.id === k.id) created.value = null;
-    await load();
-  } catch (e) {
-    toastErr(e);
-  }
+  router.delete(`${adminBase}/keys/${k.id}`, {
+    preserveScroll: true,
+    onSuccess: () => {
+      if (created.value?.id === k.id) dismissedCreated.value = true;
+    },
+  });
 }
-
-onMounted(load);
 </script>
 
 <template>
   <div>
     <div class="pf-toolbar mb-4">
-      <pf-button variant="default" size="sm" @click="load">刷新</pf-button>
+      <pf-button variant="default" size="sm" @click="refresh">刷新</pf-button>
       <pf-button variant="primary" size="sm" @click="showAdd = !showAdd">
         {{ showAdd ? "收起表单" : "创建虚拟 Key" }}
       </pf-button>
@@ -96,7 +89,7 @@ onMounted(load);
           <strong>明文仅此一次返回</strong>
           <p class="ai-hint m-0 mt-1">{{ created.notice }}（{{ created.name }}）</p>
         </div>
-        <pf-button variant="ghost" size="sm" @click="created = null">关闭</pf-button>
+        <pf-button variant="ghost" size="sm" @click="dismissedCreated = true">关闭</pf-button>
       </div>
       <div class="ai-key-value">{{ created.key }}</div>
       <div class="pf-toolbar">
@@ -126,12 +119,7 @@ onMounted(load);
 ANTHROPIC_API_KEY=&lt;key&gt;</pre>
     </div>
 
-    <div v-if="loading" class="pf-card flex items-center gap-3">
-      <pf-spinner></pf-spinner>
-      <span class="pf-muted">加载虚拟 Key…</span>
-    </div>
-
-    <div v-else-if="empty" class="pf-card">
+    <div v-if="empty" class="pf-card">
       <pf-empty>暂无虚拟 Key。</pf-empty>
     </div>
 

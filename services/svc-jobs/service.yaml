@@ -19,6 +19,11 @@ auth:
 limits:
   rate_per_minute: 120
 
+admin_ui:
+  path: /console
+  embed: true
+  title: "任务调度"
+
 exposes:
   scopes:
     - { name: enqueue, desc: 提交异步任务 }
