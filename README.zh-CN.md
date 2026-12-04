@@ -11,7 +11,7 @@
 [![AI Engine](https://img.shields.io/badge/AI%20Center-API%20Gateway%20%2B%20Web%20CLI%20PTY-10B981)](#1-platfarm-好在哪里)
 [![Scale](https://img.shields.io/badge/Deploy-Single%20Node%20→%20Multi--Host%20→%20K8s-0EA5E9)](#4-多机怎么用零改代码平滑扩容)
 
-[English](README.md) · **简体中文** · [文档总导航](docs/README.md) · [多机扩容与代理指南](docs/scaling-and-proxy-guide.zh-CN.md) · [技术契约参考手册](docs/technical-reference.zh-CN.md) · [插件孵化器 (Demos)](https://github.com/platfarmai/demos)
+[English](README.md) · **简体中文** · [文档总导航](docs/README.md) · [多机扩容与代理指南](docs/scaling-and-proxy-guide.zh-CN.md) · [技术契约参考手册](docs/technical-reference.zh-CN.md) · [**插件生态市场**](https://platfarmai.github.io/market-index/) · [插件孵化器 (Demos)](https://github.com/platfarmai/demos)
 
 </div>
 

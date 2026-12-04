@@ -11,7 +11,7 @@
 [![AI Engine](https://img.shields.io/badge/AI%20Center-API%20Gateway%20%2B%20Web%20CLI%20PTY-10B981)](#1-why-platfarm)
 [![Scale](https://img.shields.io/badge/Deploy-Single%20Node%20→%20Multi--Host%20→%20K8s-0EA5E9)](#4-multi-machine-deployment-zero-code-change-scaling)
 
-**English** · [简体中文](README.zh-CN.md) · [Docs Hub](docs/README.md) · [Scaling & Proxy Guide](docs/scaling-and-proxy-guide.md) · [Technical Reference](docs/technical-reference.md) · [Plugin Incubator (Demos)](https://github.com/platfarmai/demos)
+**English** · [简体中文](README.zh-CN.md) · [Docs Hub](docs/README.md) · [Scaling & Proxy Guide](docs/scaling-and-proxy-guide.md) · [Technical Reference](docs/technical-reference.md) · [**Plugin Marketplace**](https://platfarmai.github.io/market-index/) · [Plugin Incubator (Demos)](https://github.com/platfarmai/demos)
 
 </div>
 
