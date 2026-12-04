@@ -23,6 +23,7 @@ import (
 	"github.com/platfarmai/sdk/go/pfauth"
 	"github.com/platfarmai/sdk/go/pfinertia"
 	"github.com/platfarmai/sdk/go/pform"
+	"gorm.io/gorm"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -277,5 +278,74 @@ func TestJobsConsoleInertiaHTMLAndJSON(t *testing.T) {
 	canceled, _ := jobRepo.Find(ctx, jPending.ID)
 	if canceled == nil || canceled.Status != "canceled" {
 		t.Fatalf("expected canceled job status=canceled, got %+v", canceled)
+	}
+}
+
+func TestJobsStaleRunningRecoveryAndScheduleIdempotency(t *testing.T) {
+	ctx := context.Background()
+	_, _ = setupJobsTestEnv(t)
+
+	origClient := webhookClient
+	defer func() { webhookClient = origClient }()
+	delivered := 0
+	webhookClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			delivered++
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	// 1. Simulate a crashed replica leaving a job in status="running" past its lease
+	stale := &Job{
+		Type:        "billing.close",
+		Payload:     `{}`,
+		Webhook:     "https://hooks.example.com/billing",
+		Status:      "running",
+		Attempts:    0,
+		MaxAttempts: 3,
+		RunAt:       time.Now().Add(-5 * time.Minute),
+		CreatedBy:   "admin",
+	}
+	if err := jobRepo.Create(ctx, stale); err != nil {
+		t.Fatalf("create stale running job: %v", err)
+	}
+
+	if err := deliverBatch(ctx); err != nil {
+		t.Fatalf("deliverBatch failed: %v", err)
+	}
+	reclaimed, err := jobRepo.Find(ctx, stale.ID)
+	if err != nil || reclaimed.Status != "pending" || reclaimed.Attempts != 1 {
+		t.Fatalf("expected stale running job reclaimed to pending attempts=1, got %+v err=%v", reclaimed, err)
+	}
+
+	// 2. Schedule re-check idempotency: running runSchedules twice in the same minute spawns only 1 job
+	past := time.Now().Add(-2 * time.Hour)
+	sched := &Schedule{
+		Name:      "hourly-sync",
+		Cron:      "0 * * * *",
+		Type:      "sync.hourly",
+		Payload:   `{}`,
+		Webhook:   "https://hooks.example.com/hourly",
+		Enabled:   true,
+		CreatedAt: past,
+	}
+	if err := schedRepo.Create(ctx, sched); err != nil {
+		t.Fatalf("create schedule: %v", err)
+	}
+	if err := runSchedules(ctx); err != nil {
+		t.Fatalf("first runSchedules: %v", err)
+	}
+	if err := runSchedules(ctx); err != nil {
+		t.Fatalf("second runSchedules: %v", err)
+	}
+	spawned, err := jobRepo.Count(ctx, func(q *gorm.DB) *gorm.DB {
+		return q.Where("created_by = ?", "schedule:hourly-sync")
+	})
+	if err != nil || spawned != 1 {
+		t.Fatalf("expected exactly 1 spawned job across duplicate scheduler ticks, got %d err=%v", spawned, err)
 	}
 }

@@ -52,6 +52,7 @@ services/*/*.exe
 services/*/sdk/
 services/*/sdk/
 
-# Rust build output
+# Rust & frontend build output
 sdk/rust/target/
 templates/rust-service/target/
+**/node_modules/

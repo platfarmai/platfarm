@@ -41,6 +41,7 @@ runtime:
   health: /healthz
   env:
     - DATA_DATABASE_URL
+    - DATA_SECRET_KEY
 
 test:
   command: /contract-test

@@ -1,0 +1,40 @@
+# svc-billing — 多租户额度钱包与原子幂等计量扣费底座服务。
+# 为插件商城商业化与 AI/资源类插件按量计费提供零超扣（FOR UPDATE 行锁）与幂等账本。
+manifest: v1
+id: svc-billing
+version: 0.1.0
+lang: go
+
+mount:
+  path: /api/billing
+  strip_path: false
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+limits:
+  rate_per_minute: 300
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "计量与额度"
+
+exposes:
+  scopes:
+    - { name: read, desc: 查询租户额度余额与账单流水 }
+    - { name: charge, desc: 原子扣减或退回租户额度并记录幂等流水 }
+
+runtime:
+  port: 8080
+  health: /healthz
+  env:
+    - BILLING_DATABASE_URL
+
+data:
+  database: pf_svc_billing
+
+test:
+  command: /contract-test

@@ -42,9 +42,9 @@ func identity(c *gin.Context) (*Claims, error) {
 
 func main() {
 	mustLoadPub()
-	mustInitSecret()
 	mustInitDB()
 	defer closeDB()
+	mustInitSecret()
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()

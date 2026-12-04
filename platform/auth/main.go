@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -141,14 +142,28 @@ func envOr(name, fallback string) string {
 }
 
 func mustConnect(url string) *pgxpool.Pool {
+	cfg, cfgErr := pgxpool.ParseConfig(url)
+	if cfgErr != nil {
+		log.Fatalf("invalid DATABASE_URL: %v", cfgErr)
+	}
+	maxConns := int32(25)
+	if v, err := strconv.Atoi(os.Getenv("PF_DB_MAX_OPEN_CONNS")); err == nil && v > 0 {
+		maxConns = int32(v)
+	}
+	cfg.MaxConns = maxConns
+	cfg.MinConns = 2
+	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.MaxConnIdleTime = 5 * time.Minute
+
 	var db *pgxpool.Pool
 	var err error
 	for i := 0; i < 30; i++ {
-		db, err = pgxpool.New(context.Background(), url)
+		db, err = pgxpool.NewWithConfig(context.Background(), cfg)
 		if err == nil {
 			if err = db.Ping(context.Background()); err == nil {
 				return db
 			}
+			db.Close()
 		}
 		log.Printf("waiting for database (%d/30): %v", i+1, err)
 		time.Sleep(2 * time.Second)
@@ -159,7 +174,21 @@ func mustConnect(url string) *pgxpool.Pool {
 
 func migrate(db *pgxpool.Pool) error {
 	ctx := context.Background()
-	_, err := db.Exec(ctx, `
+	// 多机多副本并发启动时串行化 DDL 与种子写入，避免 catalog 唯一约束竞争。
+	lockConn, err := db.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(hashtext('pf_auth_migrate'))`); err != nil {
+		lockConn.Release()
+		return err
+	}
+	defer func() {
+		_, _ = lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtext('pf_auth_migrate'))`)
+		lockConn.Release()
+	}()
+
+	_, err = db.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS users (
 			id            SERIAL PRIMARY KEY,
 			username      TEXT UNIQUE NOT NULL,

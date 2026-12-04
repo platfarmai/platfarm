@@ -1,0 +1,41 @@
+# svc-audit — 多租户全集群合规操作审计底座服务。
+# 替代单机 .console-audit.jsonl 限制，提供只追加（append-only）合规事件账本。
+manifest: v1
+id: svc-audit
+version: 0.1.0
+lang: go
+
+mount:
+  path: /api/audit
+  strip_path: false
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+limits:
+  rate_per_minute: 600
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "合规审计"
+
+exposes:
+  scopes:
+    - { name: write, desc: 追加写入合规操作审计日志 }
+    - { name: read, desc: 查询本服务或租户合规审计日志 }
+
+runtime:
+  port: 8080
+  health: /healthz
+  env:
+    - AUDIT_DATABASE_URL
+    - AUDIT_INTERNAL_TOKEN
+
+data:
+  database: pf_svc_audit
+
+test:
+  command: /contract-test

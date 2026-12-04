@@ -1,0 +1,53 @@
+# svc-config — 多租户动态配置与密钥保管底座服务。
+# 默认以 PostgreSQL + AES-256-GCM 零外部中间件运行；
+# 同时支持上游桥接外部 Nacos / Apollo 集群（CONFIG_BACKEND=postgres|nacos|apollo），
+# 并向下游暴露 Nacos (/v1/cs/configs) 与 Apollo (/configs/:appId/:cluster/:namespace) 客户端兼容协议。
+manifest: v1
+id: svc-config
+version: 0.1.0
+lang: go
+
+mount:
+  path: /api/config
+  strip_path: false
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+limits:
+  rate_per_minute: 300
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "动态配置"
+
+exposes:
+  scopes:
+    - { name: read, desc: 读取命名空间动态配置与版本变更 }
+    - { name: write, desc: 发布或删除动态配置与加密密钥 }
+
+runtime:
+  port: 8080
+  health: /healthz
+  env:
+    - CONFIG_DATABASE_URL
+    - CONFIG_SECRET_KEY
+    - CONFIG_BACKEND
+    - NACOS_ADDR
+    - NACOS_NAMESPACE
+    - NACOS_USERNAME
+    - NACOS_PASSWORD
+    - APOLLO_CONFIG_URL
+    - APOLLO_PORTAL_URL
+    - APOLLO_APP_ID
+    - APOLLO_CLUSTER
+    - APOLLO_TOKEN
+
+data:
+  database: pf_svc_config
+
+test:
+  command: /contract-test

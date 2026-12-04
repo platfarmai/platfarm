@@ -40,7 +40,7 @@ flowchart TB
     subgraph Core["core-net Platform Internal Network (Zero Exposed Service Ports)"]
         Auth["auth Razor-Thin Base<br/>Users · Multi-Tenant · RS256/JWKS · Service Tokens"]
         Console["console Unified Shell<br/>pf-ui Delivery · Start/Stop · Logs & Audit"]
-        Cap["12 First-Party Capability & Business Services (services/svc-*)<br/>Go / Rust / Python / PHP · Self-Described via service.yaml"]
+        Cap["13 First-Party Core Capability Services (services/svc-*)<br/>Go / Rust / Python / PHP · Self-Described via service.yaml"]
         Infra[("PostgreSQL (Isolated pf_* DB per Service)<br/>Redis · MinIO · Loki / Prometheus / Grafana")]
     end
 
@@ -124,17 +124,18 @@ Guides: [Adding a Service](docs/adding-a-service.md) · [Inertia + Vue Admin Sca
   curl -s -X POST http://localhost:18000/api/oauth/exchange \
     -H "Content-Type: application/json" -d '{"code":"<exchangeCode>"}'
   ```
-- **Sandboxed Third-Party Plugin Lifecycle**:
+- **Hot-Pluggable Sandboxed Plugins & Federated Marketplace**:
   ```bash
-  ./tools/pctl/pctl install ./path/to/plugin/   # validate → isolated net → plugin DB → credentials → contract gate
-  ./tools/pctl/pctl disable|enable|uninstall svc-plugin-x [--purge]
+  ./tools/pctl/pctl install ./path/to/plugin/                # install from local dir OR self-contained OCI image (ghcr.io/org/plugin:v1)
+  ./tools/pctl/pctl disable|enable|uninstall svc-plugin-x    # zero-downtime hot reload via Kong Admin :8001/config
   ```
+  You can also browse federated registries, inspect green/yellow/orange permission tiers, and install plugins in one click from **`/platform/console/` → Plugin Marketplace**. See **[platfarmai/demos](https://github.com/platfarmai/demos)** for incubating vertical plugins and **[platfarmai/platfarm-cms](https://github.com/platfarmai/platfarm-cms)** for graduated standalone suites.
 
 ---
 
 ## 3. Built-In Capabilities & Full-Stack Ecosystem
 
-### 3.1 Base & 12 First-Party Services
+### 3.1 Base & 13 Core Capability Services
 
 | Domain | Service ID | Mount Path | Stack / UI | Responsibility |
 | :--- | :--- | :--- | :--- | :--- |
@@ -142,15 +143,16 @@ Guides: [Adding a Service](docs/adding-a-service.md) · [Inertia + Vue Admin Sca
 | **Identity & Access** | `svc-users` | `/api/users` | Go + Inertia Vue | Self-registration, email verification, password reset, TOTP 2FA, account center & user admin UI |
 | | `svc-oauth` | `/api/oauth` | Go | Federated login providers (GitHub / WeChat / local Mock OAuth) |
 | | `svc-grants` | `/api/grants` | Go + Inertia Vue | Centralized per-service business role assignment driven by manifest `roles` vocabularies |
-| **Core Capabilities** | `svc-file` | `/api/file` | Go | MinIO/S3 presigned upload/download, ownership checks, orphan sweeper, AES-GCM encrypted responses |
-| | `svc-notify` | `/api/notify` | Go + Inertia Vue | Unified email / webhook / inbox delivery via transactional outbox with exponential backoff |
-| | `svc-jobs` | `/api/jobs` | Go + Inertia Vue | Async job queue & Cron scheduler with SSRF-safe webhook callbacks and service-token signing |
+| **Governance & Billing** | `svc-config` | `/api/config` | Go + Inertia Vue | Multi-tenant hot config & AES-GCM secret vault with two-way **Nacos / Apollo** interoperability |
+| | `svc-audit` | `/api/audit` | Go + Inertia Vue | Multi-tenant cluster-wide append-only compliance audit ledger across console & services |
+| | `svc-billing` | `/api/billing` | Go + Inertia Vue | Multi-tenant credit wallet & idempotent atomic metering/charging ledger (`FOR UPDATE`) |
+| **Core Capabilities** | `svc-file` | `/api/file` | Go | MinIO/S3 presigned upload/download, ownership checks, leader-locked orphan sweeper, AES-GCM encryption |
+| | `svc-notify` | `/api/notify` | Go + Inertia Vue | Unified email / webhook / inbox delivery via two-phase lease outbox with exponential backoff |
+| | `svc-jobs` | `/api/jobs` | Go + Inertia Vue | Async job queue & Cron scheduler with two-phase lease delivery and crashed-worker recovery |
 | | `svc-openapi` | `/api/openapi` | Go + Inertia Vue | Partner app credentials, scope enforcement, and Loki-backed daily quota metering |
 | | `svc-data` | `/api/data` | Go | Zero-code multi-dataset webhook ingestion (HMAC-SHA256) and OpenAPI record distribution |
 | | `svc-demo` | `/api/demo` | Python | Reference FastAPI service demonstrating public/protected routes, OpenAPI scopes, and inline UI |
-| **AI & Verticals** | `svc-ai` | `/api/ai` | Go + Inertia Vue | **AI Gateway**: two-way Anthropic ↔ OpenAI chat conversion, image generation proxy, virtual keys & token metering |
-| | `svc-gitpulse` | `/api/gitpulse` | Go + Inertia Vue | Git commit polling, engineering velocity trends, issue lead-time tracking & AI summaries |
-| | `svc-vision` | `/api/vision` | Go + Vue 3 | ONVIF/RTSP camera management, FFmpeg recording segments, HLS live streaming, alerts & S3 archival |
+| **AI Foundation** | `svc-ai` | `/api/ai` | Go + Inertia Vue | **AI Gateway**: two-way Anthropic ↔ OpenAI chat conversion, image generation proxy, virtual keys & token metering |
 
 ### 3.2 Shared SDKs & Project Templates
 
@@ -194,7 +196,8 @@ Self-describing service contract: `mount.path` (reserved prefixes `/auth /platfo
 | :--- | :--- |
 | `init [dir]` | Bootstrap Path B (image-only) directory: generates `.keys/` and minimal `gateway/kong.yml` |
 | `new <id> [--lang go\|rust\|py\|php]` | Scaffold a first-party service (Go default) and stage its language SDK |
-| `sync` | Validate manifests → generate `gateway/kong.yml`, `docker-compose.services.yml`, `docs/index.json` & stage `services/*/sdk/` |
+| `sync` | Validate manifests → generate `gateway/kong.yml` (with multi-host `*_UPSTREAMS`), `docker-compose.services.yml`, `docs/index.json` & stage `services/*/sdk/` |
+| `reload` | Reload Kong declarative routes in-memory with zero downtime via Admin API `:8001/config` |
 | `check [--e2e]` | Validate manifests & SDK drift; with `--e2e`, run contract tests inside live containers |
 | `list` | Inspect all services/plugins (trust tier, state, rate limits) |
 | `serve` | Run the admin console backend server (inside the `console` container) |

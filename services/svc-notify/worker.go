@@ -1,5 +1,6 @@
-// outbox 投递 worker：Postgres 下 FOR UPDATE SKIP LOCKED 取件（多副本安全），SQLite 下单机事务回退；
-// 指数退避，5 次后置 failed。SMTP_HOST 未配置 = dev 模式：email 只记日志即算送达（本地开发不外发）。
+// outbox 投递 worker（多机多副本安全）：
+// 采用两段式抢单出队（Claim-then-Deliver）：短事务通过 FOR UPDATE SKIP LOCKED 抢占待发通知并将 next_attempt_at 推迟 2 分钟租约后立即提交，
+// 绝不在持数据库事务/连接期间执行 SMTP 或 HTTP Webhook 网络调用；若节点中途崩溃，2 分钟可见性租约到期后由其他副本自动接管重试。
 package main
 
 import (
@@ -21,8 +22,9 @@ import (
 )
 
 const (
-	maxAttempts  = 5
-	pollInterval = 5 * time.Second
+	maxAttempts    = 5
+	pollInterval   = 5 * time.Second
+	notifyLeaseTTL = 2 * time.Minute
 )
 
 var webhookClient = &http.Client{Timeout: 10 * time.Second}
@@ -41,7 +43,10 @@ func deliveryWorker(ctx context.Context) {
 }
 
 func deliverBatch(ctx context.Context) error {
-	return pform.Transaction(ctx, ormDB, func(tx *gorm.DB) error {
+	var claimed []Notification
+	var leaseUntil time.Time
+
+	err := pform.Transaction(ctx, ormDB, func(tx *gorm.DB) error {
 		now := time.Now()
 		q := tx.Model(&Notification{}).
 			Where("status = ? AND next_attempt_at <= ?", "pending", now).
@@ -50,78 +55,89 @@ func deliverBatch(ctx context.Context) error {
 		if ormDB.Dialector.Name() == "postgres" {
 			q = q.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
 		}
-
-		var jobs []Notification
-		if err := q.Find(&jobs).Error; err != nil {
+		if err := q.Find(&claimed).Error; err != nil {
 			return err
 		}
+		if len(claimed) == 0 {
+			return nil
+		}
+		ids := make([]int64, len(claimed))
+		for i, j := range claimed {
+			ids[i] = j.ID
+		}
+		leaseUntil = now.Add(notifyLeaseTTL)
+		return tx.Model(&Notification{}).
+			Where("id IN ?", ids).
+			Update("next_attempt_at", leaseUntil).Error
+	})
+	if err != nil || len(claimed) == 0 {
+		return err
+	}
 
-		txNotifs := notifRepo.WithTx(tx)
-		for _, j := range jobs {
-			var derr error
-			switch j.Channel {
-			case "email":
-				derr = sendEmail(j.Recipient, j.Subject, j.Body)
-			case "webhook":
-				derr = sendWebhook(ctx, j.Recipient, j.Subject, j.Body)
-			default:
-				derr = fmt.Errorf("unknown channel %q", j.Channel)
-			}
+	// 事务外执行 SMTP / Webhook 网络 IO，释放数据库连接池
+	for _, j := range claimed {
+		var derr error
+		switch j.Channel {
+		case "email":
+			derr = sendEmail(j.Recipient, j.Subject, j.Body)
+		case "webhook":
+			derr = sendWebhook(ctx, j.Recipient, j.Subject, j.Body)
+		default:
+			derr = fmt.Errorf("unknown channel %q", j.Channel)
+		}
 
-			finishedAt := time.Now()
-			if derr == nil {
-				if err := txNotifs.Updates(ctx, j.ID, map[string]any{
+		finishedAt := time.Now()
+		if derr == nil {
+			_ = ormDB.WithContext(ctx).Model(&Notification{}).
+				Where("id = ? AND status = ?", j.ID, "pending").
+				Updates(map[string]any{
 					"status":     "sent",
 					"sent_at":    finishedAt,
 					"last_error": "",
-				}); err != nil {
-					return err
-				}
-			} else if j.Attempts+1 >= maxAttempts {
-				if err := txNotifs.Updates(ctx, j.ID, map[string]any{
+				}).Error
+		} else if j.Attempts+1 >= maxAttempts {
+			_ = ormDB.WithContext(ctx).Model(&Notification{}).
+				Where("id = ? AND status = ?", j.ID, "pending").
+				Updates(map[string]any{
 					"status":     "failed",
 					"attempts":   j.Attempts + 1,
 					"last_error": derr.Error(),
-				}); err != nil {
-					return err
-				}
-			} else {
-				backoff := time.Duration(1<<uint(j.Attempts)) * time.Minute
-				if err := txNotifs.Updates(ctx, j.ID, map[string]any{
+				}).Error
+		} else {
+			backoff := time.Duration(1<<uint(j.Attempts)) * time.Minute
+			_ = ormDB.WithContext(ctx).Model(&Notification{}).
+				Where("id = ? AND status = ?", j.ID, "pending").
+				Updates(map[string]any{
 					"attempts":        j.Attempts + 1,
 					"last_error":      derr.Error(),
 					"next_attempt_at": finishedAt.Add(backoff),
-				}); err != nil {
-					return err
-				}
-			}
+				}).Error
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
+// sendEmail 标准库 net/smtp 直投（STARTTLS 自动协商）；SMTP_HOST 空 = dev 模式只记日志。
 func sendEmail(to, subject, body string) error {
 	host := os.Getenv("SMTP_HOST")
-	if host == "" { // dev 模式：不外发，日志即送达
-		log.Printf("[dev-mail] to=%s subject=%q body=%q", to, subject, body)
+	if host == "" {
+		log.Printf("[dev-email] to=%s subject=%q len=%d", to, subject, len(body))
 		return nil
 	}
-	port := os.Getenv("SMTP_PORT")
-	if port == "" {
-		port = "587"
-	}
-	from := os.Getenv("SMTP_FROM")
-	if from == "" {
-		from = os.Getenv("SMTP_USER")
-	}
+	port := notifyEnvOr("SMTP_PORT", "587")
+	from := notifyEnvOr("SMTP_FROM", "noreply@platfarm.local")
+	user := os.Getenv("SMTP_USER")
+	pass := os.Getenv("SMTP_PASS")
+
 	var auth smtp.Auth
-	if u := os.Getenv("SMTP_USER"); u != "" {
-		auth = smtp.PlainAuth("", u, os.Getenv("SMTP_PASS"), host)
+	if user != "" {
+		auth = smtp.PlainAuth("", user, pass, host)
 	}
+	hdrSubject := mime.QEncoding.Encode("utf-8", subject)
 	msg := strings.Join([]string{
 		"From: " + from,
 		"To: " + to,
-		"Subject: " + mime.QEncoding.Encode("utf-8", subject),
+		"Subject: " + hdrSubject,
 		"MIME-Version: 1.0",
 		"Content-Type: text/plain; charset=utf-8",
 		"",
@@ -130,9 +146,9 @@ func sendEmail(to, subject, body string) error {
 	return smtp.SendMail(host+":"+port, auth, from, []string{to}, []byte(msg))
 }
 
-func sendWebhook(ctx context.Context, url, subject, body string) error {
+func sendWebhook(ctx context.Context, target, subject, body string) error {
 	payload, _ := json.Marshal(map[string]string{"subject": subject, "body": body})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -146,4 +162,11 @@ func sendWebhook(ctx context.Context, url, subject, body string) error {
 		return fmt.Errorf("webhook status %d", resp.StatusCode)
 	}
 	return nil
+}
+
+func notifyEnvOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
 }

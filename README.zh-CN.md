@@ -40,7 +40,7 @@ flowchart TB
     subgraph Core["core-net 平台核心内网（业务容器零公网端口暴露）"]
         Auth["auth 极薄底座<br/>用户 · 多租户 · RS256/JWKS · 服务凭据"]
         Console["console 统一管理壳<br/>pf-ui 分发 · 服务启停 · 日志与审计"]
-        Cap["12 个第一方能力与业务服务 (services/svc-*)<br/>Go / Rust / Python / PHP · 每服务一份 service.yaml"]
+        Cap["13 个第一方底座能力服务 (services/svc-*)<br/>Go / Rust / Python / PHP · 每服务一份 service.yaml"]
         Infra[("PostgreSQL (每服务独立 pf_* 库)<br/>Redis · MinIO · Loki / Prometheus / Grafana")]
     end
 
@@ -124,17 +124,18 @@ docker compose up -d --build svc-hello && docker compose restart gateway
   curl -s -X POST http://localhost:18000/api/oauth/exchange \
     -H "Content-Type: application/json" -d '{"code":"<exchangeCode>"}'
   ```
-- **沙箱插件生命周期**：
+- **沙箱插件热插拔与联邦插件商店**：
   ```bash
-  ./tools/pctl/pctl.exe install ./path/to/plugin/   # 校验 → 隔离网络 → 独立建库 → 发凭据 → 契约测试闸门（失败自动 disable）
-  ./tools/pctl/pctl.exe disable|enable|uninstall svc-plugin-x [--purge]
+  ./tools/pctl/pctl.exe install ./path/to/plugin/                # 本地目录或 OCI 自包含镜像（ghcr.io/org/plugin:v1）一键直装
+  ./tools/pctl/pctl.exe disable|enable|uninstall svc-plugin-x    # Kong Admin :8001/config 内存级零停机热切换
   ```
+  也可直接在平台管理壳 **`/platform/console/` →「插件商店」** 可视化检索多源索引、审阅绿/黄/橙三级权限评分并一键安装。业务垂直孵化示例与独立毕业套件见 **[platfarmai/demos](https://github.com/platfarmai/demos)** 与 **[platfarmai/platfarm-cms](https://github.com/platfarmai/platfarm-cms)**。
 
 ---
 
 ## 3. 内置能力与全栈生态矩阵
 
-### 3.1 底座与 12 个第一方服务
+### 3.1 底座与 13 个核心能力服务
 
 | 领域 | 服务 ID | 网关挂载 | 语言 / UI | 核心职责 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -142,15 +143,16 @@ docker compose up -d --build svc-hello && docker compose restart gateway
 | **用户与授权** | `svc-users` | `/api/users` | Go + Inertia Vue | 自助注册、邮箱验证、找回密码、TOTP 双因素、账号中心与用户管理台 |
 | | `svc-oauth` | `/api/oauth` | Go | 外部身份联合登录（GitHub / 微信 / 本地 Mock Provider） |
 | | `svc-grants` | `/api/grants` | Go + Inertia Vue | 跨服务业务角色集中分配与成员查询（驱动清单 `roles` 词汇表） |
-| **通用平台能力** | `svc-file` | `/api/file` | Go | MinIO/S3 预签名直传直下、归属判定、超时孤儿清理、AES-GCM 响应加密 |
-| | `svc-notify` | `/api/notify` | Go + Inertia Vue | 邮件 / Webhook / 站内信统一出口（Outbox 事务表 + 指数退避重试） |
-| | `svc-jobs` | `/api/jobs` | Go + Inertia Vue | 异步任务队列与 Cron 定时调度（防 SSRF 回调保护 + 服务 Token 签名） |
+| **治理与商业化** | `svc-config` | `/api/config` | Go + Inertia Vue | 多租户动态热配置与 AES-GCM 密钥保管（支持上游桥接与下游兼容 **Nacos / Apollo**） |
+| | `svc-audit` | `/api/audit` | Go + Inertia Vue | 多租户全集群只追加（Append-Only）合规审计账本，汇总管理壳与各服务敏感操作 |
+| | `svc-billing` | `/api/billing` | Go + Inertia Vue | 多租户额度钱包与幂等原子计量扣费账本（`FOR UPDATE` 防并发超扣，赋能插件商业化） |
+| **通用平台能力** | `svc-file` | `/api/file` | Go | MinIO/S3 预签名直传直下、归属判定、分布式锁孤儿清理、AES-GCM 响应加密 |
+| | `svc-notify` | `/api/notify` | Go + Inertia Vue | 邮件 / Webhook / 站内信统一出口（两阶段租约投递 + 指数退避重试） |
+| | `svc-jobs` | `/api/jobs` | Go + Inertia Vue | 异步任务队列与 Cron 定时调度（两阶段租约防长连接占锁 + 崩溃任务自动回收） |
 | | `svc-openapi` | `/api/openapi` | Go + Inertia Vue | 外部合作方 App 凭据管理、Scope 放行与基于 Loki 的日配额限流 |
 | | `svc-data` | `/api/data` | Go | 零代码多数据集 Webhook 采集（HMAC-SHA256 验签）与开放 API 标准分发 |
 | | `svc-demo` | `/api/demo` | Python | FastAPI 参考示范服务（公开/受保护路由、开放 API Scope、原生内嵌控制台） |
-| **AI 与垂直套件** | `svc-ai` | `/api/ai` | Go + Inertia Vue | **平台 AI 网关**：Anthropic ↔ OpenAI 双向协议转换、图像生成代理、虚拟 Key 与用量计量 |
-| | `svc-gitpulse` | `/api/gitpulse` | Go + Inertia Vue | Git 仓库提交轮询、研发周期趋势统计、Issue 关联核验与 AI 日报/周报 |
-| | `svc-vision` | `/api/vision` | Go + Vue 3 | ONVIF/RTSP 摄像机接入、FFmpeg 录像切片、HLS 直播、告警与 S3 归档 |
+| **AI 底座能力** | `svc-ai` | `/api/ai` | Go + Inertia Vue | **平台 AI 网关**：Anthropic ↔ OpenAI 双向协议转换、图像生成代理、虚拟 Key 与用量计量 |
 
 ### 3.2 官方共享 SDK 与脚手架
 
@@ -194,7 +196,8 @@ docker compose up -d --build svc-hello && docker compose restart gateway
 | :--- | :--- |
 | `init [dir]` | 无源码部署（Path B）初始化：生成 `.keys/` 密钥对与最小 `gateway/kong.yml` |
 | `new <id> [--lang go\|rust\|py\|php]` | 从模板生成第一方服务骨架（默认 Go）并同步对应 SDK |
-| `sync` | 校验全部清单 → 生成 `gateway/kong.yml`、`docker-compose.services.yml`、`docs/index.json` 并分发 `services/*/sdk/` |
+| `sync` | 校验全部清单 → 生成 `gateway/kong.yml`（含多机 `*_UPSTREAMS` 上游池）、`docker-compose.services.yml`、`docs/index.json` 并分发 `services/*/sdk/` |
+| `reload` | 通过 Kong Admin `:8001/config` 执行网关声明式路由零停机内存热重载 |
 | `check [--e2e]` | 静态校验清单与 SDK 漂移；加 `--e2e` 在运行容器中执行契约测试三件套 |
 | `list` | 查看全部服务与插件的信任级别、运行状态与限流配置 |
 | `serve` | 启动 Web 管理控制台后端（运行于 `console` 容器内） |

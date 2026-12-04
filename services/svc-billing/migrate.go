@@ -1,0 +1,67 @@
+// specs/015 迁移规范：migrations/NNN_name.sql，启动时经 pform.MigrateSQL 按序自应用（append-only）。
+package main
+
+import (
+	"embed"
+	"io/fs"
+	"strings"
+	"time"
+
+	"github.com/platfarmai/sdk/go/pform"
+	"gorm.io/gorm"
+)
+
+//go:embed migrations/*.sql
+var migrationsFS embed.FS
+
+type Wallet struct {
+	TenantID  int       `gorm:"column:tenant_id;primaryKey;autoIncrement:false" json:"tenantId"`
+	Balance   int64     `gorm:"column:balance;not null;default:0" json:"balance"`
+	UpdatedAt time.Time `gorm:"column:updated_at;autoUpdateTime" json:"updatedAt"`
+}
+
+func (Wallet) TableName() string { return pform.TableName("wallets") }
+
+type LedgerEntry struct {
+	ID             int64     `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	TenantID       int       `gorm:"column:tenant_id;not null;default:0" json:"tenantId"`
+	Kind           string    `gorm:"column:kind;not null" json:"kind"` // topup | charge | refund
+	Amount         int64     `gorm:"column:amount;not null" json:"amount"`
+	BalanceAfter   int64     `gorm:"column:balance_after;not null" json:"balanceAfter"`
+	Service        string    `gorm:"column:service;not null;default:''" json:"service"`
+	Subject        string    `gorm:"column:subject;not null;default:''" json:"subject"`
+	IdempotencyKey string    `gorm:"column:idempotency_key;not null;uniqueIndex" json:"idempotencyKey"`
+	Actor          string    `gorm:"column:actor;not null;default:''" json:"actor"`
+	CreatedAt      time.Time `gorm:"column:created_at;autoCreateTime" json:"createdAt"`
+}
+
+func (LedgerEntry) TableName() string { return pform.TableName("ledger_entries") }
+
+func runMigrations(ormDB *gorm.DB) error {
+	return pform.MigrateSQL(ormDB, migrationSource(ormDB, migrationsFS), "migrations")
+}
+
+type sqliteCompatFS struct {
+	base fs.FS
+}
+
+func migrationSource(db *gorm.DB, src fs.FS) fs.FS {
+	if db != nil && db.Dialector != nil && db.Dialector.Name() == "sqlite" {
+		return &sqliteCompatFS{base: src}
+	}
+	return src
+}
+
+func (s *sqliteCompatFS) Open(name string) (fs.File, error)          { return s.base.Open(name) }
+func (s *sqliteCompatFS) ReadDir(name string) ([]fs.DirEntry, error) { return fs.ReadDir(s.base, name) }
+func (s *sqliteCompatFS) ReadFile(name string) ([]byte, error) {
+	raw, err := fs.ReadFile(s.base, name)
+	if err != nil {
+		return nil, err
+	}
+	sql := string(raw)
+	sql = strings.ReplaceAll(sql, "BIGSERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
+	sql = strings.ReplaceAll(sql, "TIMESTAMPTZ", "DATETIME")
+	sql = strings.ReplaceAll(sql, "DEFAULT now()", "DEFAULT CURRENT_TIMESTAMP")
+	return []byte(sql), nil
+}

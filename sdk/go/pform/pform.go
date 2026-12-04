@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -265,14 +266,41 @@ func configurePool(db *gorm.DB, cfg *openConfig, isSQLiteMemory bool) error {
 		sqlDB.SetMaxIdleConns(1)
 		return nil
 	}
-	if cfg.maxIdleConns > 0 {
-		sqlDB.SetMaxIdleConns(cfg.maxIdleConns)
+	// Ensure bounded connection pools by default in multi-replica / multi-host deployments,
+	// with environment variable overrides (PF_DB_MAX_OPEN_CONNS / PF_DB_MAX_IDLE_CONNS / PF_DB_CONN_MAX_LIFETIME)
+	// and explicit Option overrides taking highest precedence.
+	maxOpen := 25
+	if v, err := strconv.Atoi(os.Getenv("PF_DB_MAX_OPEN_CONNS")); err == nil && v > 0 {
+		maxOpen = v
 	}
 	if cfg.maxOpenConns > 0 {
-		sqlDB.SetMaxOpenConns(cfg.maxOpenConns)
+		maxOpen = cfg.maxOpenConns
+	}
+
+	maxIdle := 5
+	if v, err := strconv.Atoi(os.Getenv("PF_DB_MAX_IDLE_CONNS")); err == nil && v > 0 {
+		maxIdle = v
+	}
+	if cfg.maxIdleConns > 0 {
+		maxIdle = cfg.maxIdleConns
+	}
+	if maxIdle > maxOpen {
+		maxIdle = maxOpen
+	}
+
+	connLife := 30 * time.Minute
+	if v := os.Getenv("PF_DB_CONN_MAX_LIFETIME"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			connLife = d
+		}
 	}
 	if cfg.connMaxLife > 0 {
-		sqlDB.SetConnMaxLifetime(cfg.connMaxLife)
+		connLife = cfg.connMaxLife
 	}
+
+	sqlDB.SetMaxOpenConns(maxOpen)
+	sqlDB.SetMaxIdleConns(maxIdle)
+	sqlDB.SetConnMaxLifetime(connLife)
+	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	return nil
 }

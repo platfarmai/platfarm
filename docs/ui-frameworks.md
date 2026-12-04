@@ -1,6 +1,6 @@
 # 服务 UI 用 Vue / React 的约定
 
-结论：完全可行且已全面落地。第一方 Go 服务管理后台首选 **Inertia.js + Vue 3 + Vite + `pf-ui`**（服务端配对 `sdk/go/pfinertia` 与 `sdk/go/pform`，`svc-ai`、`svc-grants`、`svc-jobs`、`svc-notify`、`svc-openapi`、`svc-users`、`svc-gitpulse` 均已迁移）。平台只认 HTTP + 同源 Cookie + `service.yaml`，前端框架是服务容器内部的实现细节。本文约定"用的时候守住哪几条线"。
+结论：完全可行且已全面落地。第一方 Go 服务管理后台首选 **Inertia.js + Vue 3 + Vite + `pf-ui`**（服务端配对 `sdk/go/pfinertia` 与 `sdk/go/pform`，`svc-ai`、`svc-grants`、`svc-jobs`、`svc-notify`、`svc-openapi`、`svc-users` 均已迁移）。平台只认 HTTP + 同源 Cookie + `service.yaml`，前端框架是服务容器内部的实现细节。本文约定"用的时候守住哪几条线"。
 
 ## 硬约束（框架无关，违反即打回）
 
@@ -25,7 +25,7 @@
 
 CRUD 框架 [fast-crud](https://github.com/fast-crud/fast-crud) 结构上必须四选一 UI 适配器（ui-element / ui-antdv / ui-antdv4 / ui-naive），分别绑死 Element Plus / AntDV / Naive UI；无 headless 模式，主题透传底层库、不吃 pf 令牌——引入即违反"第二套组件库"反模式。自写 pf-ui 适配器需实现 `UiInterface` 约 55 个组件绑定（Element 参考实现 1100+ 行），且 pf-ui 缺 datePicker/cascader/upload 等组件，成本多周级，不值。
 
-例外通道：将来出现重表单或复杂多媒体大后台，可在**单个服务内封闭**引入第三方组件库（如存量移植的 `svc-vision` 视频监控服务在内部封闭使用了 Element Plus + ECharts），并在该服务内自担样式边界；禁止扩散到其他首方通用服务。
+例外通道：将来出现重表单或复杂多媒体大后台，可在**单个垂直插件内封闭**引入第三方组件库（令牌尽量映射 `--pf-*`），并在该插件内自担样式边界；禁止扩散到通用底座服务。
 
 ## 什么时候不用框架
 

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -49,6 +50,29 @@ func MigrateSQLContext(ctx context.Context, db *gorm.DB, sqlFS fs.FS, dir string
 		cleanDir = "."
 	}
 	cleanDir = path.Clean(strings.ReplaceAll(cleanDir, "\\", "/"))
+
+	// In multi-host / multi-replica deployments, serialize concurrent startup DDL migrations
+	// on PostgreSQL via a session advisory lock pinned to a dedicated *sql.Conn.
+	if db.Dialector != nil && db.Dialector.Name() == "postgres" {
+		sqlDB, err := db.DB()
+		if err != nil {
+			return fmt.Errorf("pform: get sql.DB for migration lock: %w", err)
+		}
+		lockConn, err := sqlDB.Conn(ctx)
+		if err != nil {
+			return fmt.Errorf("pform: acquire conn for migration lock: %w", err)
+		}
+		if _, err := lockConn.ExecContext(ctx, `SELECT pg_advisory_lock(hashtext('pform_migrate:' || current_database()))`); err != nil {
+			_ = lockConn.Close()
+			return fmt.Errorf("pform: acquire pg_advisory_lock: %w", err)
+		}
+		defer func() {
+			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = lockConn.ExecContext(unlockCtx, `SELECT pg_advisory_unlock(hashtext('pform_migrate:' || current_database()))`)
+			_ = lockConn.Close()
+		}()
+	}
 
 	if err := db.WithContext(ctx).Exec(migrationsTableDDL).Error; err != nil {
 		return fmt.Errorf("pform: ensure schema_migrations table: %w", err)

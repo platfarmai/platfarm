@@ -1,7 +1,8 @@
-// jobs 投递 worker：Postgres 下 FOR UPDATE SKIP LOCKED 取件（多副本安全），SQLite 下单机事务回退；
-// 指数退避，max_attempts 后置 dead。
-// cron 调度 worker：每 30s 扫描 enabled 计划，Next<=now 则派生一条 job。
-// service token 用 client_credentials 换取并缓存（4 分钟，TTL 5 分钟）；未配置 JOBS_CLIENT_ID = dev 降级。
+// jobs 投递 worker（多机多副本安全）：
+//   1. 两段式抢单出队（Claim-then-Deliver）：短事务通过 FOR UPDATE SKIP LOCKED 抢占任务并置为 running + 2min 租约后立即提交，
+//      绝不在持数据库锁/连接期间执行 10s 外部 HTTP Webhook；若某台副本中途宕机，租约到期后由其他副本自动回收重试。
+//   2. cron 调度 worker：每 30s 扫描 enabled 计划，在单行锁（FOR UPDATE SKIP LOCKED）保护下二次校验 last_run_at，
+//      确保多机多副本同时运行时同一时间窗口绝不重复派生任务。
 package main
 
 import (
@@ -25,6 +26,7 @@ import (
 const (
 	pollInterval      = 5 * time.Second
 	schedulerInterval = 30 * time.Second
+	workerLeaseTTL    = 2 * time.Minute
 )
 
 var (
@@ -50,7 +52,10 @@ func deliveryWorker(ctx context.Context) {
 }
 
 func deliverBatch(ctx context.Context) error {
-	return pform.Transaction(ctx, ormDB, func(tx *gorm.DB) error {
+	reclaimExpiredRunning(ctx)
+
+	var claimed []Job
+	err := pform.Transaction(ctx, ormDB, func(tx *gorm.DB) error {
 		now := time.Now()
 		q := tx.Model(&Job{}).
 			Where("status = ? AND run_at <= ?", "pending", now).
@@ -59,38 +64,93 @@ func deliverBatch(ctx context.Context) error {
 		if ormDB.Dialector.Name() == "postgres" {
 			q = q.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
 		}
-
-		var jobs []Job
-		if err := q.Find(&jobs).Error; err != nil {
+		if err := q.Find(&claimed).Error; err != nil {
 			return err
 		}
+		if len(claimed) == 0 {
+			return nil
+		}
+		ids := make([]int64, len(claimed))
+		for i, j := range claimed {
+			ids[i] = j.ID
+		}
+		leaseUntil := now.Add(workerLeaseTTL)
+		return tx.Model(&Job{}).Where("id IN ?", ids).Updates(map[string]any{
+			"status": "running",
+			"run_at": leaseUntil,
+		}).Error
+	})
+	if err != nil || len(claimed) == 0 {
+		return err
+	}
 
-		txJobs := jobRepo.WithTx(tx)
-		for _, j := range jobs {
-			derr := deliver(ctx, j.ID, j.Type, j.Payload, j.Webhook)
-			finishedAt := time.Now()
-			if derr == nil {
-				if err := txJobs.Updates(ctx, j.ID, map[string]any{
+	// 事务外执行网络 IO，不占用数据库连接池与行锁
+	for _, j := range claimed {
+		derr := deliver(ctx, j.ID, j.Type, j.Payload, j.Webhook)
+		finishedAt := time.Now()
+		if derr == nil {
+			_ = ormDB.WithContext(ctx).Model(&Job{}).
+				Where("id = ? AND status = ?", j.ID, "running").
+				Updates(map[string]any{
 					"status":     "done",
 					"done_at":    finishedAt,
 					"last_error": "",
-				}); err != nil {
-					return err
-				}
-			} else if j.Attempts+1 >= j.MaxAttempts {
-				if err := txJobs.Updates(ctx, j.ID, map[string]any{
+				}).Error
+		} else if j.Attempts+1 >= j.MaxAttempts {
+			_ = ormDB.WithContext(ctx).Model(&Job{}).
+				Where("id = ? AND status = ?", j.ID, "running").
+				Updates(map[string]any{
 					"status":     "dead",
 					"attempts":   j.Attempts + 1,
 					"last_error": derr.Error(),
+				}).Error
+		} else {
+			backoff := time.Duration(1<<uint(j.Attempts+1)) * time.Minute
+			_ = ormDB.WithContext(ctx).Model(&Job{}).
+				Where("id = ? AND status = ?", j.ID, "running").
+				Updates(map[string]any{
+					"status":     "pending",
+					"attempts":   j.Attempts + 1,
+					"last_error": derr.Error(),
+					"run_at":     finishedAt.Add(backoff),
+				}).Error
+		}
+	}
+	return nil
+}
+
+// reclaimExpiredRunning 回收因节点宕机/重启导致租约超时的 running 任务。
+func reclaimExpiredRunning(ctx context.Context) {
+	_ = pform.Transaction(ctx, ormDB, func(tx *gorm.DB) error {
+		now := time.Now()
+		q := tx.Model(&Job{}).
+			Where("status = ? AND run_at <= ?", "running", now).
+			Order("id ASC").
+			Limit(10)
+		if ormDB.Dialector.Name() == "postgres" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
+		}
+		var stale []Job
+		if err := q.Find(&stale).Error; err != nil || len(stale) == 0 {
+			return err
+		}
+		txJobs := jobRepo.WithTx(tx)
+		for _, j := range stale {
+			if j.Attempts+1 >= j.MaxAttempts {
+				if err := txJobs.Updates(ctx, j.ID, map[string]any{
+					"status":     "dead",
+					"attempts":   j.Attempts + 1,
+					"last_error": "worker lease expired",
 				}); err != nil {
 					return err
 				}
 			} else {
 				backoff := time.Duration(1<<uint(j.Attempts+1)) * time.Minute
 				if err := txJobs.Updates(ctx, j.ID, map[string]any{
+					"status":     "pending",
 					"attempts":   j.Attempts + 1,
-					"last_error": derr.Error(),
-					"run_at":     finishedAt.Add(backoff),
+					"last_error": "worker lease expired",
+					"run_at":     now.Add(backoff),
 				}); err != nil {
 					return err
 				}
@@ -160,7 +220,7 @@ func serviceToken() (string, error) {
 	return tokenVal, nil
 }
 
-// schedulerWorker 每 30s 扫描 enabled 计划；Next(last_run_at 或 created_at) <= now 则派生 job 并更新 last_run_at。
+// schedulerWorker 每 30s 扫描 enabled 计划；在行级互斥锁保护下派生 job 并更新 last_run_at。
 func schedulerWorker(ctx context.Context) {
 	for {
 		select {
@@ -193,32 +253,55 @@ func runSchedules(ctx context.Context) error {
 		if s.LastRunAt != nil && !s.LastRunAt.IsZero() {
 			base = *s.LastRunAt
 		}
-		if !schedule.Next(base).After(now) {
-			if err := validateWebhook(s.Webhook); err != nil {
-				log.Printf("scheduler: schedule %q webhook rejected: %v", s.Name, err)
-				continue
+		if schedule.Next(base).After(now) {
+			continue
+		}
+		if err := validateWebhook(s.Webhook); err != nil {
+			log.Printf("scheduler: schedule %q webhook rejected: %v", s.Name, err)
+			continue
+		}
+
+		// 单计划独立短事务 + 行级 SKIP LOCKED：多机多副本并发扫描时仅首个抢锁成功的节点派生 Job
+		err := pform.Transaction(ctx, ormDB, func(tx *gorm.DB) error {
+			var locked Schedule
+			q := tx.Model(&Schedule{}).Where("id = ? AND enabled = ?", s.ID, true)
+			if ormDB.Dialector.Name() == "postgres" {
+				q = q.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
 			}
-			err := pform.Transaction(ctx, ormDB, func(tx *gorm.DB) error {
-				newJob := &Job{
-					Type:        s.Type,
-					Payload:     s.Payload,
-					Webhook:     s.Webhook,
-					Status:      "pending",
-					MaxAttempts: 5,
-					RunAt:       now,
-					CreatedBy:   "schedule:" + s.Name,
-					TenantID:    s.TenantID,
+			if err := q.First(&locked).Error; err != nil {
+				if pform.IsNotFound(err) {
+					return nil // 已被其他副本锁住或已禁用
 				}
-				if err := jobRepo.WithTx(tx).Create(ctx, newJob); err != nil {
-					return err
-				}
-				return schedRepo.WithTx(tx).Updates(ctx, s.ID, map[string]any{
-					"last_run_at": now,
-				})
-			})
-			if err != nil {
 				return err
 			}
+
+			lockedBase := locked.CreatedAt
+			if locked.LastRunAt != nil && !locked.LastRunAt.IsZero() {
+				lockedBase = *locked.LastRunAt
+			}
+			if schedule.Next(lockedBase).After(now) {
+				return nil // 已被其他副本推进了 last_run_at，幂等跳过
+			}
+
+			newJob := &Job{
+				Type:        locked.Type,
+				Payload:     locked.Payload,
+				Webhook:     locked.Webhook,
+				Status:      "pending",
+				MaxAttempts: 5,
+				RunAt:       now,
+				CreatedBy:   "schedule:" + locked.Name,
+				TenantID:    locked.TenantID,
+			}
+			if err := jobRepo.WithTx(tx).Create(ctx, newJob); err != nil {
+				return err
+			}
+			return schedRepo.WithTx(tx).Updates(ctx, locked.ID, map[string]any{
+				"last_run_at": now,
+			})
+		})
+		if err != nil {
+			return err
 		}
 	}
 	return nil

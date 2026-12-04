@@ -328,3 +328,23 @@ func TestRepo_CRUD_Paginate_AndTransaction(t *testing.T) {
 		t.Fatalf("rollback failed, got logs: %+v", logs)
 	}
 }
+
+func TestOpenFileSQLiteRespectsPoolEnvDefaults(t *testing.T) {
+	t.Setenv("PF_DB_MAX_OPEN_CONNS", "12")
+	t.Setenv("PF_DB_MAX_IDLE_CONNS", "4")
+
+	dbPath := filepath.Join(t.TempDir(), "pool.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", dbPath, err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db.DB(): %v", err)
+	}
+	defer sqlDB.Close()
+
+	if got := sqlDB.Stats().MaxOpenConnections; got != 12 {
+		t.Fatalf("expected MaxOpenConnections=12 from PF_DB_MAX_OPEN_CONNS, got %d", got)
+	}
+}
