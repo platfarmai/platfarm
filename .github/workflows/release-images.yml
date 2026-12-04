@@ -115,6 +115,9 @@ jobs:
           - name: console
             context: tools/pctl
             file: tools/pctl/Dockerfile.console
+          - name: ai-cli-worker
+            context: platform/ai-cli-worker
+            file: platform/ai-cli-worker/Dockerfile
     steps:
       - uses: actions/checkout@v4
         with:

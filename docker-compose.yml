@@ -160,8 +160,66 @@ services:
     networks:
       - core-net
 
+  # ── 统一出网代理基础设施（可选，--profile proxy 启用；外部代理模式无需启动本容器）──
+  # 混合代理口 :7897 与控制口 :9090 仅在隔离内网 proxy-net 暴露，严禁映射公网 0.0.0.0 防开放代理风险
+  outbound-proxy:
+    image: metacubex/mihomo:latest
+    profiles: ["proxy"]
+    command: ["-d", "/root/.config/mihomo"]
+    restart: unless-stopped
+    volumes:
+      - ./deploy/proxy:/root/.config/mihomo
+    mem_limit: 256m
+    cpus: 0.5
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - proxy-net
+
+  # ── AI CLI 沙箱执行器与交互式 Web Console（可选，--profile ai-cli 启用）──
+  # 物理隔离设计：仅接入 ai-worker-net 与 proxy-net，绝不接入 core-net（无法触碰业务 PG 与 auth 私钥）；
+  # 所有按需安装的官方 CLI（claude/codex/agy/grok）与订阅登录态均持久化在 pf-ai-cli-data 卷，升级容器零丢失。
+  ai-cli-worker:
+    build:
+      context: ./platform/ai-cli-worker
+      dockerfile: Dockerfile
+    profiles: ["ai-cli"]
+    restart: unless-stopped
+    init: true
+    environment:
+      PORT: "8080"
+      CLI_STORE_DIR: /data/cli
+      WORK_ROOT: /tmp/ai-cli-runs
+      AI_CLI_WORKER_TOKEN: ${AI_CLI_WORKER_TOKEN:-pf-cli-worker-local-token}
+      RUNNER_CONCURRENCY: ${AI_CLI_CONCURRENCY:-1}
+      PF_OUTBOUND_PROXY: ${PF_OUTBOUND_PROXY:-}
+      HTTP_PROXY: ${PF_OUTBOUND_PROXY:-}
+      HTTPS_PROXY: ${PF_OUTBOUND_PROXY:-}
+      ALL_PROXY: ${PF_OUTBOUND_PROXY:-}
+      http_proxy: ${PF_OUTBOUND_PROXY:-}
+      https_proxy: ${PF_OUTBOUND_PROXY:-}
+      all_proxy: ${PF_OUTBOUND_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1,::1,host.docker.internal,outbound-proxy,svc-ai,.internal,.local
+      no_proxy: localhost,127.0.0.1,::1,host.docker.internal,outbound-proxy,svc-ai,.internal,.local
+      NODE_USE_ENV_PROXY: "1"
+    volumes:
+      - pf-ai-cli-data:/data/cli
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    mem_limit: 2048m
+    cpus: 2
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 35s
+    networks:
+      - ai-worker-net
+      - proxy-net
+
 networks:
-  core-net: # 平台核心网络；插件网络（net-plugin-*）由 pctl sync 生成
+  core-net:      # 平台核心网络；插件网络（net-plugin-*）由 pctl sync 生成
+  proxy-net:     # 统一出网代理网络
+  ai-worker-net: # svc-ai <-> ai-cli-worker 受控隔离调度通道
 
 volumes:
   pf-pg-data:
@@ -169,3 +227,4 @@ volumes:
   pf-loki-data:
   pf-minio-data:
   pf-grafana-data:
+  pf-ai-cli-data:

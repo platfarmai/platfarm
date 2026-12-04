@@ -1,0 +1,22 @@
+# Overlay Compose：复用同机已在运行的外部 Clash/Mihomo 容器（如 magpie-clash），零额外代理实例。
+# 用法：
+#   PF_OUTBOUND_PROXY=http://magpie-clash:7897 EXTERNAL_PROXY_NETWORK=magpie-local_default \
+#   docker compose -f docker-compose.yml -f deploy/compose.external-proxy.yml --profile ai-cli up -d
+
+services:
+  svc-ai:
+    networks:
+      - external-proxy-net
+
+  svc-oauth:
+    networks:
+      - external-proxy-net
+
+  ai-cli-worker:
+    networks:
+      - external-proxy-net
+
+networks:
+  external-proxy-net:
+    external: true
+    name: ${EXTERNAL_PROXY_NETWORK:-magpie-local_default}

@@ -19,6 +19,7 @@ limits:
 runtime:
   port: 8080
   health: /healthz
+  outbound_proxy: optional
   env:
     - PF_CLIENT_ID
     - PF_CLIENT_SECRET

@@ -4,6 +4,8 @@ import { router } from "@inertiajs/vue3";
 import Providers from "../../views/Providers.vue";
 import Aliases from "../../views/Aliases.vue";
 import Keys from "../../views/Keys.vue";
+import CliWorkbench from "../../views/CliWorkbench.vue";
+import ProxyNet from "../../views/ProxyNet.vue";
 import Usage from "../../views/Usage.vue";
 
 const props = defineProps({
@@ -14,15 +16,19 @@ const props = defineProps({
   aliases: { type: Array, default: () => [] },
   keys: { type: Array, default: () => [] },
   usage: { type: Object, default: () => ({ byKey: [], byModel: [], recent: [] }) },
+  cliOverview: { type: Object, default: () => ({ workerOnline: false, runners: [], tasks: [] }) },
+  proxyOverview: { type: Object, default: () => ({ configured: false, reachable: false }) },
   flash: { type: Object, default: () => ({}) },
   errors: { type: Object, default: () => ({}) },
 });
 
 const TABS = [
-  { id: "providers", label: "上游 Provider", only: ["providers", "tab"] },
+  { id: "providers", label: "API 上游 Provider", only: ["providers", "tab"] },
   { id: "aliases", label: "模型别名", only: ["aliases", "providers", "tab"] },
   { id: "keys", label: "虚拟 Key", only: ["keys", "tab"] },
-  { id: "usage", label: "用量", only: ["usage", "days", "tab"] },
+  { id: "cli", label: "CLI 工作台 & Web 终端", only: ["cliOverview", "tab"] },
+  { id: "proxy", label: "代理网络", only: ["proxyOverview", "tab"] },
+  { id: "usage", label: "用量统计", only: ["usage", "days", "tab"] },
 ];
 
 const view = ref(props.tab || "providers");
@@ -104,6 +110,8 @@ function refreshActiveTab() {
           <Providers v-if="view === 'providers'" :providers="providers" />
           <Aliases v-else-if="view === 'aliases'" :aliases="aliases" :providers="providers" />
           <Keys v-else-if="view === 'keys'" :keys="keys" :created-key="flash?.createdKey || null" />
+          <CliWorkbench v-else-if="view === 'cli'" :overview="cliOverview" />
+          <ProxyNet v-else-if="view === 'proxy'" :proxy-overview="proxyOverview" />
           <Usage v-else-if="view === 'usage'" :usage="usage" :days="days" />
         </div>
       </template>

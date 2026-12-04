@@ -1,0 +1,55 @@
+# PlatFarm 统一出网代理模板（Mihomo / Clash Meta）
+# 用法（模式 A：内置代理容器）：
+#   1. cp deploy/proxy/config.example.yaml deploy/proxy/config.yaml（已加入 .gitignore，不会误提交订阅密钥）
+#   2. 将下方 proxy-providers 替换为你的真实订阅地址或节点配置
+#   3. 在 .env 设置 PF_OUTBOUND_PROXY=http://outbound-proxy:7897
+#   4. docker compose --profile proxy up -d
+#
+# 若服务器或内网已有现成代理（模式 B：如宿主机 Clash / 同机 magpie-clash / 独立出口机）：
+#   无需启用 --profile proxy，直接在 .env 设置 PF_OUTBOUND_PROXY=http://host.docker.internal:7897 即可。
+
+mixed-port: 7897
+allow-lan: true
+bind-address: "*"
+mode: rule
+log-level: info
+ipv6: false
+
+# 控制接口仅在 proxy-net 容器内网监听（严禁映射至公网端口），供 svc-ai 探测代理状态与策略组
+external-controller: 0.0.0.0:9090
+secret: ""
+
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - 223.5.5.5
+    - 1.1.1.1
+
+proxy-providers:
+  default-sub:
+    type: http
+    url: "https://example.com/replace-with-your-subscription"
+    interval: 3600
+    path: ./providers/default-sub.yaml
+    health-check:
+      enable: true
+      interval: 300
+      url: https://cp.cloudflare.com/generate_204
+
+proxy-groups:
+  - name: PROXY
+    type: url-test
+    use:
+      - default-sub
+    url: https://cp.cloudflare.com/generate_204
+    interval: 300
+    tolerance: 50
+
+rules:
+  - GEOIP,PRIVATE,DIRECT,no-resolve
+  - GEOSITE,CN,DIRECT
+  - GEOIP,CN,DIRECT,no-resolve
+  - MATCH,PROXY

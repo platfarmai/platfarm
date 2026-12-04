@@ -108,6 +108,8 @@ services:
 
 networks:
   core-net:
+  proxy-net:
+  ai-worker-net:
 
 volumes:
   pf-pg-data:

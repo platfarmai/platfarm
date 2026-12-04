@@ -50,6 +50,8 @@ type providerDTO struct {
 	Name      string    `json:"name"`
 	Kind      string    `json:"kind"`
 	BaseURL   string    `json:"baseUrl"`
+	ProxyMode string    `json:"proxyMode"`
+	ProxyURL  string    `json:"proxyUrl"`
 	KeyMasked string    `json:"keyMasked"`
 	Enabled   bool      `json:"enabled"`
 	CreatedAt time.Time `json:"createdAt"`
@@ -65,11 +67,17 @@ func fetchProviders(ctx context.Context, db *gorm.DB) ([]providerDTO, error) {
 	}
 	out := make([]providerDTO, 0, len(rows))
 	for _, p := range rows {
+		pm := p.ProxyMode
+		if pm == "" {
+			pm = "auto"
+		}
 		out = append(out, providerDTO{
 			ID:        p.ID,
 			Name:      p.Name,
 			Kind:      p.Kind,
 			BaseURL:   p.BaseURL,
+			ProxyMode: pm,
+			ProxyURL:  p.ProxyURL,
 			KeyMasked: maskKey(p.APIKey),
 			Enabled:   p.Enabled,
 			CreatedAt: p.CreatedAt,
@@ -240,10 +248,12 @@ func createProvider(db *gorm.DB, inertia *pfinertia.Engine) gin.HandlerFunc {
 	repo := pform.NewRepo[Provider](db)
 	return func(c *gin.Context) {
 		var in struct {
-			Name    string `json:"name" binding:"required"`
-			Kind    string `json:"kind"`
-			BaseURL string `json:"baseUrl"`
-			APIKey  string `json:"apiKey" binding:"required"`
+			Name      string `json:"name" binding:"required"`
+			Kind      string `json:"kind"`
+			BaseURL   string `json:"baseUrl"`
+			ProxyMode string `json:"proxyMode"`
+			ProxyURL  string `json:"proxyUrl"`
+			APIKey    string `json:"apiKey" binding:"required"`
 		}
 		if err := c.ShouldBindJSON(&in); err != nil {
 			if pfinertia.IsInertia(c) {
@@ -274,12 +284,20 @@ func createProvider(db *gorm.DB, inertia *pfinertia.Engine) gin.HandlerFunc {
 				in.BaseURL = "https://api.anthropic.com"
 			}
 		}
+		pm := strings.ToLower(strings.TrimSpace(in.ProxyMode))
+		switch pm {
+		case "auto", "direct", "proxy", "custom":
+		default:
+			pm = "auto"
+		}
 		entity := &Provider{
-			Name:    in.Name,
-			Kind:    in.Kind,
-			BaseURL: strings.TrimSpace(in.BaseURL),
-			APIKey:  in.APIKey,
-			Enabled: true,
+			Name:      in.Name,
+			Kind:      in.Kind,
+			BaseURL:   strings.TrimSpace(in.BaseURL),
+			ProxyMode: pm,
+			ProxyURL:  strings.TrimSpace(in.ProxyURL),
+			APIKey:    in.APIKey,
+			Enabled:   true,
 		}
 		if err := repo.Create(c.Request.Context(), entity); err != nil {
 			if pfinertia.IsInertia(c) {
@@ -307,9 +325,11 @@ func updateProvider(db *gorm.DB, inertia *pfinertia.Engine) gin.HandlerFunc {
 			return
 		}
 		var in struct {
-			BaseURL *string `json:"baseUrl"`
-			APIKey  *string `json:"apiKey"`
-			Enabled *bool   `json:"enabled"`
+			BaseURL   *string `json:"baseUrl"`
+			ProxyMode *string `json:"proxyMode"`
+			ProxyURL  *string `json:"proxyUrl"`
+			APIKey    *string `json:"apiKey"`
+			Enabled   *bool   `json:"enabled"`
 		}
 		if err := c.ShouldBindJSON(&in); err != nil {
 			if pfinertia.IsInertia(c) {
@@ -323,6 +343,15 @@ func updateProvider(db *gorm.DB, inertia *pfinertia.Engine) gin.HandlerFunc {
 		updates := map[string]any{}
 		if in.BaseURL != nil {
 			updates["base_url"] = *in.BaseURL
+		}
+		if in.ProxyMode != nil {
+			pm := strings.ToLower(strings.TrimSpace(*in.ProxyMode))
+			if pm == "auto" || pm == "direct" || pm == "proxy" || pm == "custom" {
+				updates["proxy_mode"] = pm
+			}
+		}
+		if in.ProxyURL != nil {
+			updates["proxy_url"] = strings.TrimSpace(*in.ProxyURL)
 		}
 		if in.APIKey != nil && *in.APIKey != "" {
 			updates["api_key"] = *in.APIKey

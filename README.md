@@ -44,6 +44,11 @@ flowchart TB
         Infra[("PostgreSQL (Isolated pf_* DB per Service)<br/>Redis · MinIO · Loki / Prometheus / Grafana")]
     end
 
+    subgraph AIProxy["Optional Isolated Profiles (--profile proxy / --profile ai-cli)"]
+        Proxy["outbound-proxy (Mihomo :7897)<br/>Unified Outbound Proxy / Shared Clash"]
+        CLIWorker["ai-cli-worker (Web Console PTY)<br/>On-Demand claude · codex · agy · grok<br/>Persistent Volume Across Upgrades"]
+    end
+
     subgraph Sandbox["net-plugin-* Third-Party Plugin Sandbox"]
         Plugin["Sandboxed Plugin Container<br/>Pinned by Digest + Cosign"]
         PluginPG[("Dedicated plugin-pg")]
@@ -53,6 +58,8 @@ flowchart TB
     GW --> Auth & Console & Cap
     GW --> Plugin
     Auth & Cap --> Infra
+    Cap -.->|"Smart Split Routing / Isolated Net"| Proxy & CLIWorker
+    CLIWorker --> Proxy
     Plugin --> PluginPG & Egress
 ```
 
@@ -152,7 +159,7 @@ Guides: [Adding a Service](docs/adding-a-service.md) · [Inertia + Vue Admin Sca
 | | `svc-openapi` | `/api/openapi` | Go + Inertia Vue | Partner app credentials, scope enforcement, and Loki-backed daily quota metering |
 | | `svc-data` | `/api/data` | Go | Zero-code multi-dataset webhook ingestion (HMAC-SHA256) and OpenAPI record distribution |
 | | `svc-demo` | `/api/demo` | Python | Reference FastAPI service demonstrating public/protected routes, OpenAPI scopes, and inline UI |
-| **AI Foundation** | `svc-ai` | `/api/ai` | Go + Inertia Vue | **AI Gateway**: two-way Anthropic ↔ OpenAI chat conversion, image generation proxy, virtual keys & token metering |
+| **AI Foundation** | `svc-ai` | `/api/ai` | Go + Inertia Vue + xterm.js | **Dual-Engine AI Center**: (1) API Gateway (Anthropic ↔ OpenAI conversion + **per-Provider direct/proxy split routing**); (2) CLI Mode (on-demand install for `claude`/`codex`/`agy`/`grok`, embedded **Web Console PTY login terminal**, persistent across container upgrades, serial task queue) |
 
 ### 3.2 Shared SDKs & Project Templates
 

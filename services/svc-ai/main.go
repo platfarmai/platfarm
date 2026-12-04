@@ -50,6 +50,7 @@ func requireUser(c *gin.Context) {
 		return
 	}
 	c.Set("role", claims.Role)
+	c.Set("username", claims.Username)
 	c.Next()
 }
 
@@ -168,10 +169,19 @@ func newRouter(ormDB *gorm.DB) (*gin.Engine, *pfinertia.Engine) {
 		})
 	})
 
-	// 网关路径：虚拟 key 鉴权（不依赖平台 JWT，内网直调可用）
+	// 网关路径：同时支持虚拟 key 与平台身份 JWT（service / access token）
 	r.POST(mount+"/v1/messages", proxyMessages(ormDB))
 	r.POST(mount+"/v1/chat/completions", proxyChatCompletions(ormDB))
 	r.POST(mount+"/v1/images/generations", proxyModel(ormDB, "images"))
+
+	// CLI 异步任务路径：供业务服务或插件提交 / 轮询 CLI 执行任务
+	r.GET(mount+"/v1/cli/runners", handleListCliRunners(ormDB))
+	r.POST(mount+"/v1/cli/tasks", handleSubmitCliTask(ormDB))
+	r.GET(mount+"/v1/cli/tasks", handleListCliTasks(ormDB))
+	r.GET(mount+"/v1/cli/tasks/:id", handleGetCliTask(ormDB))
+
+	// Web Console 终端 WebSocket 入口（使用 60s 一次性 Ticket 校验，避免 URL 泄露 JWT）
+	r.GET(mount+"/admin/cli/terminal/ws", handleAdminTerminalWS())
 
 	admin := r.Group(mount+"/admin", requireUser, requireAdmin)
 	admin.GET("/providers", listProviders(ormDB))
@@ -186,6 +196,12 @@ func newRouter(ormDB *gorm.DB) (*gin.Engine, *pfinertia.Engine) {
 	admin.PATCH("/keys/:id", updateKey(ormDB, inertia))
 	admin.DELETE("/keys/:id", deleteKey(ormDB, inertia))
 	admin.GET("/usage", usageSummary(ormDB))
+	admin.GET("/cli/overview", handleAdminCliOverview(ormDB))
+	admin.POST("/cli/runners/:id/install", handleAdminCliInstall())
+	admin.GET("/cli/runners/:id/logs", handleAdminCliLogs())
+	admin.POST("/cli/terminal-ticket", handleAdminTerminalTicket())
+	admin.GET("/proxy/status", handleProxyStatus())
+	admin.POST("/proxy/probe", handleProxyProbe())
 
 	mountConsole(r, inertia, ormDB)
 
@@ -204,7 +220,7 @@ func mountConsole(r *gin.Engine, inertia *pfinertia.Engine, ormDB *gorm.DB) {
 
 		tab := strings.TrimSpace(c.DefaultQuery("tab", "providers"))
 		switch tab {
-		case "providers", "aliases", "keys", "usage":
+		case "providers", "aliases", "keys", "cli", "proxy", "usage":
 		default:
 			tab = "providers"
 		}
@@ -250,6 +266,18 @@ func mountConsole(r *gin.Engine, inertia *pfinertia.Engine, ormDB *gorm.DB) {
 					return gin.H{"byKey": []usageKeyAgg{}, "byModel": []usageModelAgg{}, "recent": []usageRecentRow{}}, nil
 				}
 				return fetchUsageSummary(c.Request.Context(), ormDB, days)
+			}),
+			"cliOverview": pfinertia.LazyOnVisit(func(c *gin.Context) (any, error) {
+				if !isAdmin {
+					return cliOverviewDTO{}, nil
+				}
+				return fetchCliOverview(c.Request.Context(), ormDB), nil
+			}),
+			"proxyOverview": pfinertia.LazyOnVisit(func(c *gin.Context) (any, error) {
+				if !isAdmin {
+					return proxyOverviewDTO{}, nil
+				}
+				return fetchProxyOverview(c.Request.Context()), nil
 			}),
 		})
 	}

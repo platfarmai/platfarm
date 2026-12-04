@@ -31,12 +31,29 @@ services:
     build: ./services/svc-ai
     environment:
       JWT_EXTRA_PUB_DIR: /pf/jwt-extra
+      PF_OUTBOUND_PROXY: ${PF_OUTBOUND_PROXY:-}
+      HTTP_PROXY: ${PF_OUTBOUND_PROXY:-}
+      HTTPS_PROXY: ${PF_OUTBOUND_PROXY:-}
+      ALL_PROXY: ${PF_OUTBOUND_PROXY:-}
+      http_proxy: ${PF_OUTBOUND_PROXY:-}
+      https_proxy: ${PF_OUTBOUND_PROXY:-}
+      all_proxy: ${PF_OUTBOUND_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1,::1,host.docker.internal,gateway,auth,console,postgres,plugin-pg,redis,minio,loki,promtail,prometheus,grafana,outbound-proxy,ai-cli-worker,.internal,.local,svc-ai,svc-audit,svc-billing,svc-config,svc-data,svc-demo,svc-file,svc-grants,svc-jobs,svc-notify,svc-oauth,svc-openapi,svc-users
+      no_proxy: localhost,127.0.0.1,::1,host.docker.internal,gateway,auth,console,postgres,plugin-pg,redis,minio,loki,promtail,prometheus,grafana,outbound-proxy,ai-cli-worker,.internal,.local,svc-ai,svc-audit,svc-billing,svc-config,svc-data,svc-demo,svc-file,svc-grants,svc-jobs,svc-notify,svc-oauth,svc-openapi,svc-users
       AI_DATABASE_URL: ${SVC_AI_AI_DATABASE_URL:-${AI_DATABASE_URL}}
       AI_SEED_ANTHROPIC_KEY: ${SVC_AI_AI_SEED_ANTHROPIC_KEY:-${AI_SEED_ANTHROPIC_KEY}}
       AI_SEED_ANTHROPIC_BASE_URL: ${SVC_AI_AI_SEED_ANTHROPIC_BASE_URL:-${AI_SEED_ANTHROPIC_BASE_URL}}
+      AI_CLI_WORKER_URL: ${SVC_AI_AI_CLI_WORKER_URL:-${AI_CLI_WORKER_URL}}
+      AI_CLI_WORKER_TOKEN: ${SVC_AI_AI_CLI_WORKER_TOKEN:-${AI_CLI_WORKER_TOKEN}}
+      PF_PROXY_CONTROLLER_URL: ${SVC_AI_PF_PROXY_CONTROLLER_URL:-${PF_PROXY_CONTROLLER_URL}}
+      PF_PROXY_SECRET: ${SVC_AI_PF_PROXY_SECRET:-${PF_PROXY_SECRET}}
+      AUDIT_INTERNAL_URL: ${SVC_AI_AUDIT_INTERNAL_URL:-${AUDIT_INTERNAL_URL}}
+      PF_ACCEPT_SERVICE_TOKENS: '*'
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
       - ./.keys/jwks-extra:/pf/jwt-extra:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     stop_grace_period: 30s
     healthcheck:
       test: ["CMD-SHELL", "kill -0 1"]
@@ -46,6 +63,8 @@ services:
       start_period: 15s
     networks:
       - core-net
+      - proxy-net
+      - ai-worker-net
   svc-audit:
     build: ./services/svc-audit
     environment:
@@ -233,6 +252,15 @@ services:
     build: ./services/svc-oauth
     environment:
       JWT_EXTRA_PUB_DIR: /pf/jwt-extra
+      PF_OUTBOUND_PROXY: ${PF_OUTBOUND_PROXY:-}
+      HTTP_PROXY: ${PF_OUTBOUND_PROXY:-}
+      HTTPS_PROXY: ${PF_OUTBOUND_PROXY:-}
+      ALL_PROXY: ${PF_OUTBOUND_PROXY:-}
+      http_proxy: ${PF_OUTBOUND_PROXY:-}
+      https_proxy: ${PF_OUTBOUND_PROXY:-}
+      all_proxy: ${PF_OUTBOUND_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1,::1,host.docker.internal,gateway,auth,console,postgres,plugin-pg,redis,minio,loki,promtail,prometheus,grafana,outbound-proxy,ai-cli-worker,.internal,.local,svc-ai,svc-audit,svc-billing,svc-config,svc-data,svc-demo,svc-file,svc-grants,svc-jobs,svc-notify,svc-oauth,svc-openapi,svc-users
+      no_proxy: localhost,127.0.0.1,::1,host.docker.internal,gateway,auth,console,postgres,plugin-pg,redis,minio,loki,promtail,prometheus,grafana,outbound-proxy,ai-cli-worker,.internal,.local,svc-ai,svc-audit,svc-billing,svc-config,svc-data,svc-demo,svc-file,svc-grants,svc-jobs,svc-notify,svc-oauth,svc-openapi,svc-users
       PF_CLIENT_ID: ${SVC_OAUTH_PF_CLIENT_ID:-${PF_CLIENT_ID}}
       PF_CLIENT_SECRET: ${SVC_OAUTH_PF_CLIENT_SECRET:-${PF_CLIENT_SECRET}}
       GITHUB_CLIENT_ID: ${SVC_OAUTH_GITHUB_CLIENT_ID:-${GITHUB_CLIENT_ID}}
@@ -244,6 +272,8 @@ services:
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
       - ./.keys/jwks-extra:/pf/jwt-extra:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     stop_grace_period: 30s
     healthcheck:
       test: ["CMD-SHELL", "kill -0 1"]
@@ -253,6 +283,7 @@ services:
       start_period: 15s
     networks:
       - core-net
+      - proxy-net
   svc-openapi:
     build: ./services/svc-openapi
     environment:

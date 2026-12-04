@@ -22,6 +22,8 @@ type Provider struct {
 	Kind      string    `gorm:"column:kind;not null;default:'anthropic'" json:"kind"`
 	BaseURL   string    `gorm:"column:base_url;not null;default:'https://api.anthropic.com'" json:"baseUrl"`
 	APIKey    string    `gorm:"column:api_key;not null" json:"-"`
+	ProxyMode string    `gorm:"column:proxy_mode;not null;default:'auto'" json:"proxyMode"` // auto | direct | proxy | custom
+	ProxyURL  string    `gorm:"column:proxy_url;not null;default:''" json:"proxyUrl"`
 	Enabled   bool      `gorm:"column:enabled;not null;default:true" json:"enabled"`
 	CreatedAt time.Time `gorm:"column:created_at;autoCreateTime" json:"createdAt"`
 }
@@ -67,6 +69,29 @@ type UsageLog struct {
 }
 
 func (UsageLog) TableName() string { return pform.TableName("usage") }
+
+// CliTask represents an asynchronous task executed via ai-cli-worker (claude/codex/agy/grok).
+type CliTask struct {
+	ID             string     `gorm:"column:id;primaryKey" json:"id"`
+	TenantID       int        `gorm:"column:tenant_id;not null;default:0" json:"tenantId"`
+	Caller         string     `gorm:"column:caller;not null;default:''" json:"caller"`
+	Runner         string     `gorm:"column:runner;not null" json:"runner"`
+	Model          string     `gorm:"column:model;not null;default:''" json:"model"`
+	Prompt         string     `gorm:"column:prompt;not null" json:"prompt"`
+	InputJSON      string     `gorm:"column:input_json;not null;default:'{}'" json:"inputJson"`
+	Status         string     `gorm:"column:status;not null;default:'queued'" json:"status"`
+	OutputText     string     `gorm:"column:output_text;not null;default:''" json:"outputText"`
+	OutputJSON     string     `gorm:"column:output_json;not null;default:''" json:"outputJson"`
+	ErrorMsg       string     `gorm:"column:error_msg;not null;default:''" json:"errorMsg"`
+	DurationMs     int64      `gorm:"column:duration_ms;not null;default:0" json:"durationMs"`
+	WebhookURL     string     `gorm:"column:webhook_url;not null;default:''" json:"webhookUrl"`
+	IdempotencyKey *string    `gorm:"column:idempotency_key;uniqueIndex" json:"idempotencyKey,omitempty"`
+	CreatedAt      time.Time  `gorm:"column:created_at;autoCreateTime" json:"createdAt"`
+	StartedAt      *time.Time `gorm:"column:started_at" json:"startedAt,omitempty"`
+	CompletedAt    *time.Time `gorm:"column:completed_at" json:"completedAt,omitempty"`
+}
+
+func (CliTask) TableName() string { return pform.TableName("cli_tasks") }
 
 func runMigrations(ormDB *gorm.DB) error {
 	return pform.MigrateSQL(ormDB, migrationSource(ormDB, migrationsFS), "migrations")

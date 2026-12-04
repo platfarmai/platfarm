@@ -31,6 +31,8 @@ type route struct {
 	Kind         string `gorm:"column:kind"` // anthropic | openai
 	BaseURL      string `gorm:"column:base_url"`
 	APIKey       string `gorm:"column:api_key"`
+	ProxyMode    string `gorm:"column:proxy_mode"`
+	ProxyURL     string `gorm:"column:proxy_url"`
 	Model        string `gorm:"column:model"` // 转发给上游的模型名
 }
 
@@ -42,7 +44,7 @@ func resolveRoute(ctx context.Context, db *gorm.DB, model string) (*route, error
 	var r route
 	err := db.WithContext(ctx).
 		Table(aliasTable + " a").
-		Select("a.alias AS alias, p.name AS provider_name, p.kind AS kind, p.base_url AS base_url, p.api_key AS api_key, a.model AS model").
+		Select("a.alias AS alias, p.name AS provider_name, p.kind AS kind, p.base_url AS base_url, p.api_key AS api_key, p.proxy_mode AS proxy_mode, p.proxy_url AS proxy_url, a.model AS model").
 		Joins("JOIN " + provTable + " p ON p.id = a.provider_id").
 		Where("a.alias = ? AND a.enabled = ? AND p.enabled = ?", model, true, true).
 		Take(&r).Error
@@ -61,6 +63,8 @@ func resolveRoute(ctx context.Context, db *gorm.DB, model string) (*route, error
 		Kind:         p.Kind,
 		BaseURL:      p.BaseURL,
 		APIKey:       p.APIKey,
+		ProxyMode:    p.ProxyMode,
+		ProxyURL:     p.ProxyURL,
 		Model:        model,
 	}, nil
 }
@@ -74,28 +78,14 @@ func proxyChatCompletions(db *gorm.DB) gin.HandlerFunc {
 }
 
 func proxyModel(db *gorm.DB, client string) gin.HandlerFunc {
-	keyRepo := pform.NewRepo[VirtualKey](db)
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
 
-		// 1. 虚拟 key 鉴权。Anthropic 客户端用 x-api-key，OpenAI 客户端用 Bearer。
-		plain := c.GetHeader("x-api-key")
-		if plain == "" {
-			plain = strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
-			plain = strings.TrimSpace(plain)
-		}
-		if plain == "" {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "missing api key"})
+		// 1. 双轨鉴权：同时支持虚拟 key（x-api-key / Bearer pfk-*）与平台身份 JWT（service / access token）
+		keyName, _, ok := resolveGatewayCaller(c, db)
+		if !ok {
 			return
 		}
-		vk, err := keyRepo.FirstWhere(ctx, "key_hash = ? AND enabled = ?", hashKey(plain), true)
-		if err != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid api key"})
-			return
-		}
-		now := time.Now()
-		_ = keyRepo.Updates(ctx, vk.ID, map[string]any{"last_used_at": now})
-		keyName := vk.Name
 
 		// 2. 解析请求，取 model
 		body, err := io.ReadAll(io.LimitReader(c.Request.Body, 10<<20))
@@ -193,7 +183,8 @@ func proxyModel(db *gorm.DB, client string) gin.HandlerFunc {
 		}
 
 		start := time.Now()
-		resp, err := upstream.Do(req)
+		upClient, _ := selectProviderHTTPClient(rt.ProxyMode, rt.ProxyURL, rt.BaseURL)
+		resp, err := upClient.Do(req)
 		if err != nil {
 			recordUsage(db, keyName, rt, 0, 0, http.StatusBadGateway, time.Since(start))
 			c.JSON(http.StatusBadGateway, gin.H{"error": "upstream: " + err.Error()})

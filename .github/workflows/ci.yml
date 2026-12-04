@@ -20,6 +20,7 @@ jobs:
           go-version: "1.26.10"
           cache-dependency-path: |
             platform/auth/go.sum
+            platform/ai-cli-worker/go.sum
             tools/pctl/go.sum
             sdk/go/*/go.sum
             services/*/go.sum
@@ -41,10 +42,13 @@ jobs:
           ./tools/pctl/pctl sync
           git diff --exit-code docker-compose.services.yml docs/index.json
 
-      - name: auth 底座与多语言共享 SDK 单测
+      - name: auth 底座、CLI 执行器与多语言共享 SDK 单测
         run: |
           go -C platform/auth vet ./...
           CGO_ENABLED=0 go -C platform/auth build -o /dev/null .
+          go -C platform/ai-cli-worker vet ./...
+          CGO_ENABLED=0 go -C platform/ai-cli-worker build -o /dev/null .
+          go -C platform/ai-cli-worker test ./...
           for mod in sdk/go/*/; do
             echo "=== SDK: ${mod} ==="
             go -C "$mod" vet ./...
@@ -104,6 +108,9 @@ jobs:
           if echo "$changed" | grep -qE '^platform/auth/'; then
             target_map[auth]=1
           fi
+          if echo "$changed" | grep -qE '^platform/ai-cli-worker/'; then
+            target_map[ai-cli-worker]=1
+          fi
           if echo "$changed" | grep -qE '^tools/pctl/'; then
             target_map[console]=1
           fi
@@ -126,4 +133,4 @@ jobs:
           fi
 
           echo "开始增量构建镜像: ${targets[*]}"
-          docker compose build --build-arg CN_MIRROR=0 "${targets[@]}"
+          docker compose --profile ai-cli build --build-arg CN_MIRROR=0 "${targets[@]}"

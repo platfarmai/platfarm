@@ -44,6 +44,11 @@ flowchart TB
         Infra[("PostgreSQL (每服务独立 pf_* 库)<br/>Redis · MinIO · Loki / Prometheus / Grafana")]
     end
 
+    subgraph AIProxy["可选隔离扩展层 (--profile proxy / --profile ai-cli)"]
+        Proxy["outbound-proxy (Mihomo :7897)<br/>统一出网代理 / 复用外部 Clash"]
+        CLIWorker["ai-cli-worker (Web Console PTY)<br/>按需安装 claude · codex · agy · grok<br/>持久化卷升级零丢失"]
+    end
+
     subgraph Sandbox["net-plugin-* 第三方插件隔离沙箱"]
         Plugin["第三方插件容器<br/>镜像 Digest + Cosign 锁定"]
         PluginPG[("专属 plugin-pg")]
@@ -53,6 +58,8 @@ flowchart TB
     GW --> Auth & Console & Cap
     GW --> Plugin
     Auth & Cap --> Infra
+    Cap -.->|"智能分流 / 受控内网"| Proxy & CLIWorker
+    CLIWorker --> Proxy
     Plugin --> PluginPG & Egress
 ```
 
@@ -152,7 +159,7 @@ docker compose up -d --build svc-hello && docker compose restart gateway
 | | `svc-openapi` | `/api/openapi` | Go + Inertia Vue | 外部合作方 App 凭据管理、Scope 放行与基于 Loki 的日配额限流 |
 | | `svc-data` | `/api/data` | Go | 零代码多数据集 Webhook 采集（HMAC-SHA256 验签）与开放 API 标准分发 |
 | | `svc-demo` | `/api/demo` | Python | FastAPI 参考示范服务（公开/受保护路由、开放 API Scope、原生内嵌控制台） |
-| **AI 底座能力** | `svc-ai` | `/api/ai` | Go + Inertia Vue | **平台 AI 网关**：Anthropic ↔ OpenAI 双向协议转换、图像生成代理、虚拟 Key 与用量计量 |
+| **AI 底座能力** | `svc-ai` | `/api/ai` | Go + Inertia Vue + xterm.js | **双模 AI 中心**：① API 模式（Anthropic ↔ OpenAI 互转 + **按 Provider 智能直连/代理分流**）；② CLI 模式（后台点选按需安装 `claude`/`codex`/`agy`/`grok`、内嵌 **Web Console 真 PTY 交互登录终端**、持久化卷升级免重装免重登、异步串行任务调度） |
 
 ### 3.2 官方共享 SDK 与脚手架
 

@@ -1,8 +1,9 @@
-# svc-ai — 平台 AI 管理中心（specs/029）：LLM 网关 + provider 凭据 + 虚拟 key + 用量计量。
-# 业务服务内网直调 http://svc-ai:8080/api/ai/v1/messages（Anthropic）或 /api/ai/v1/chat/completions（OpenAI）。
+# svc-ai — 平台 AI 管理中心（specs/029 + 双模升级）：
+# 1. API 模式：Anthropic / OpenAI 双向协议网关 + 按 Provider 智能出网代理分流（国内直连 / 海外走代理）
+# 2. CLI 模式：按需安装官方 CLI（claude/codex/agy/grok）+ 受控 Web Console 交互登录终端 + 异步任务调度
 manifest: v1
 id: svc-ai
-version: 0.1.0
+version: 0.2.0
 lang: go
 
 mount:
@@ -13,7 +14,8 @@ mount:
 
 auth:
   required: true
-  accept_service_tokens: []
+  accept_service_tokens:
+    - "*"
 
 limits:
   rate_per_minute: 300
@@ -23,13 +25,26 @@ admin_ui:
   embed: true
   title: AI 中心
 
+exposes:
+  scopes:
+    - { name: call, desc: 通过服务身份调用大模型 API 网关 }
+    - { name: cli, desc: 提交与查询异步 AI CLI 任务 }
+
 runtime:
   port: 8080
   health: /healthz
+  outbound_proxy: optional
+  extra_networks:
+    - ai-worker-net
   env:
     - AI_DATABASE_URL
     - AI_SEED_ANTHROPIC_KEY
     - AI_SEED_ANTHROPIC_BASE_URL
+    - AI_CLI_WORKER_URL
+    - AI_CLI_WORKER_TOKEN
+    - PF_PROXY_CONTROLLER_URL
+    - PF_PROXY_SECRET
+    - AUDIT_INTERNAL_URL
 
 data:
   database: pf_svc_ai
