@@ -242,3 +242,196 @@ func TestDiscordGoogleAndZeroCodeCustomOIDCFlow(t *testing.T) {
 		t.Fatalf("unexpected linuxdo exchange response: %d %s", ldExW.Code, ldExW.Body.String())
 	}
 }
+
+func TestExternalRedirectAllowlistHMACAndAESGCMAndTicketMode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	adminJWT := setupTestAdminJWT(t)
+
+	var externalLoginCalls int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/service-token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"accessToken": "svc-tok"})
+		case "/internal/auth/external-login":
+			externalLoginCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"accessToken": "pf-user-jwt"})
+		case "/discord/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "dc-tok"})
+		case "/discord/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":          "777888999",
+				"global_name": "ExternalSiteUser",
+				"email":       "secret-user@shop.test",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	t.Setenv("AUTH_URL", upstream.URL)
+	t.Setenv("PF_CLIENT_ID", "svc-oauth")
+	t.Setenv("PF_CLIENT_SECRET", "sec")
+	t.Setenv("SELF_URL", "https://sso.platfarm.test")
+
+	origAuthHTTP := authHTTP
+	authHTTP = upstream.Client()
+	origOverride := outboundHTTPOverride
+	outboundHTTPOverride = upstream.Client()
+	defer func() {
+		authHTTP = origAuthHTTP
+		outboundHTTPOverride = origOverride
+	}()
+
+	db, err := pform.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initOAuthDB(db); err != nil {
+		t.Fatal(err)
+	}
+	st = newStore(db)
+	r := newRouter(db)
+
+	// Enable Discord provider
+	dcCfg, _ := json.Marshal(map[string]any{
+		"driver": "discord", "displayName": "Discord", "enabled": true,
+		"clientId": "dc-id", "clientSecret": "dc-sec",
+		"authUrl": upstream.URL + "/discord/authorize", "tokenUrl": upstream.URL + "/discord/token", "userInfoUrl": upstream.URL + "/discord/me",
+	})
+	reqDC := httptest.NewRequest(http.MethodPut, "/api/oauth/admin/providers/discord", bytes.NewReader(dcCfg))
+	reqDC.Header.Set("Authorization", "Bearer "+adminJWT)
+	r.ServeHTTP(httptest.NewRecorder(), reqDC)
+
+	// 1. Create External Redirect Client (Pure Broker Mode: issuePlatformUser=false, encryptPayload=true)
+	clCfg, _ := json.Marshal(map[string]any{
+		"name":              "Overseas Shop Cluster",
+		"allowedRedirects":  "https://*.shop.example.com/sso/callback\nhttps://partner.io/login/cb",
+		"allowedProviders":  "discord,google",
+		"encryptPayload":    true,
+		"deliveryMode":      "payload",
+		"issuePlatformUser": false,
+	})
+	putCl := httptest.NewRequest(http.MethodPut, "/api/oauth/admin/clients/shop-cluster", bytes.NewReader(clCfg))
+	putCl.Header.Set("Authorization", "Bearer "+adminJWT)
+	putClW := httptest.NewRecorder()
+	r.ServeHTTP(putClW, putCl)
+	if putClW.Code != 200 {
+		t.Fatalf("PUT client failed: %d %s", putClW.Code, putClW.Body.String())
+	}
+	var createResp struct {
+		GeneratedSecret string `json:"generatedSecret"`
+	}
+	_ = json.Unmarshal(putClW.Body.Bytes(), &createResp)
+	if len(createResp.GeneratedSecret) != 64 {
+		t.Fatalf("expected 64-char hex secret, got %q", createResp.GeneratedSecret)
+	}
+
+	// 2. Reject evil open-redirect attempts (domain suffix spoofing & unlisted host)
+	for _, badURI := range []string{
+		"https://evil.com/sso/callback",
+		"https://uk.shop.example.com.evil.com/sso/callback",
+		"javascript:alert(1)",
+	} {
+		wBad := httptest.NewRecorder()
+		r.ServeHTTP(wBad, httptest.NewRequest(http.MethodGet, "/api/oauth/discord/authorize?client_id=shop-cluster&redirect_uri="+url.QueryEscape(badURI), nil))
+		if wBad.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for disallowed redirect_uri %q, got %d", badURI, wBad.Code)
+		}
+	}
+
+	// 3. Allow wildcard subdomain redirect -> AES-256-GCM + HMAC-SHA256 payload delivery
+	goodTarget := "https://uk.shop.example.com/sso/callback?from=cart"
+	wAuth := httptest.NewRecorder()
+	r.ServeHTTP(wAuth, httptest.NewRequest(http.MethodGet, "/api/oauth/discord/authorize?client_id=shop-cluster&ext_state=order-99&redirect_uri="+url.QueryEscape(goodTarget), nil))
+	if wAuth.Code != http.StatusFound {
+		t.Fatalf("expected 302 authorize redirect, got %d %s", wAuth.Code, wAuth.Body.String())
+	}
+	upLoc, _ := url.Parse(wAuth.Header().Get("Location"))
+	state := upLoc.Query().Get("state")
+
+	wCb := httptest.NewRecorder()
+	r.ServeHTTP(wCb, httptest.NewRequest(http.MethodGet, "/api/oauth/discord/callback?code=dc-1&state="+url.QueryEscape(state), nil))
+	if wCb.Code != http.StatusFound {
+		t.Fatalf("expected 302 third-party redirect, got %d %s", wCb.Code, wCb.Body.String())
+	}
+	finalLoc := wCb.Header().Get("Location")
+	// Email MUST NOT appear in plaintext in redirect URL when AES-256-GCM is active
+	if strings.Contains(finalLoc, "secret-user@shop.test") || strings.Contains(finalLoc, "777888999") {
+		t.Fatalf("plaintext PII leaked into encrypted redirect URL: %s", finalLoc)
+	}
+	// Pure broker mode MUST NOT create a user in pf_auth
+	if externalLoginCalls != 0 {
+		t.Fatalf("expected 0 internal external-login calls in pure broker mode, got %d", externalLoginCalls)
+	}
+
+	parsedFinal, _ := url.Parse(finalLoc)
+	fq := parsedFinal.Query()
+	if fq.Get("from") != "cart" || fq.Get("state") != "order-99" || fq.Get("pf_enc") != "aes-256-gcm" {
+		t.Fatalf("unexpected query params on redirect: %s", finalLoc)
+	}
+
+	assertion, err := verifyAndDecodeAssertion(
+		createResp.GeneratedSecret,
+		fq.Get("pf_client"), fq.Get("pf_ts"), fq.Get("pf_nonce"),
+		fq.Get("pf_enc"), fq.Get("pf_payload"), fq.Get("pf_sig"),
+		300,
+	)
+	if err != nil {
+		t.Fatalf("verifyAndDecodeAssertion failed: %v", err)
+	}
+	if assertion.Subject != "777888999" || assertion.Email != "secret-user@shop.test" || assertion.State != "order-99" {
+		t.Fatalf("unexpected decrypted assertion: %+v", assertion)
+	}
+
+	// Tampering signature must fail verification
+	if _, err := verifyAndDecodeAssertion(
+		createResp.GeneratedSecret,
+		fq.Get("pf_client"), fq.Get("pf_ts"), fq.Get("pf_nonce"),
+		fq.Get("pf_enc"), fq.Get("pf_payload"), "00"+fq.Get("pf_sig")[2:],
+		300,
+	); err == nil {
+		t.Fatalf("expected tampered signature to fail")
+	}
+
+	// 4. Test Server-to-Server Ticket Mode (`delivery=ticket` + POST /api/oauth/external/verify)
+	wAuthTicket := httptest.NewRecorder()
+	r.ServeHTTP(wAuthTicket, httptest.NewRequest(http.MethodGet, "/api/oauth/discord/authorize?client_id=shop-cluster&delivery=ticket&ext_state=tk-1&redirect_uri="+url.QueryEscape("https://partner.io/login/cb"), nil))
+	tLoc, _ := url.Parse(wAuthTicket.Header().Get("Location"))
+	wCbTicket := httptest.NewRecorder()
+	r.ServeHTTP(wCbTicket, httptest.NewRequest(http.MethodGet, "/api/oauth/discord/callback?code=dc-2&state="+url.QueryEscape(tLoc.Query().Get("state")), nil))
+	if wCbTicket.Code != http.StatusFound {
+		t.Fatalf("expected 302 for ticket delivery, got %d", wCbTicket.Code)
+	}
+	cbTicketURL, _ := url.Parse(wCbTicket.Header().Get("Location"))
+	ticket := cbTicketURL.Query().Get("pf_ticket")
+	if ticket == "" {
+		t.Fatalf("missing pf_ticket in %s", cbTicketURL)
+	}
+
+	tsNow := "1796400000" // use live time below
+	tsNow = fq.Get("pf_ts")
+	verifyNonce := "nonce12345"
+	verifySig := computeTicketVerifyHMAC(createResp.GeneratedSecret, "shop-cluster", ticket, tsNow, verifyNonce)
+	vBody, _ := json.Marshal(map[string]string{
+		"clientId": "shop-cluster",
+		"ticket":   ticket,
+		"ts":       tsNow,
+		"nonce":    verifyNonce,
+		"sig":      verifySig,
+	})
+	vReq := httptest.NewRequest(http.MethodPost, "/api/oauth/external/verify", bytes.NewReader(vBody))
+	vReq.Header.Set("Content-Type", "application/json")
+	vW := httptest.NewRecorder()
+	r.ServeHTTP(vW, vReq)
+	if vW.Code != 200 || !strings.Contains(vW.Body.String(), "secret-user@shop.test") {
+		t.Fatalf("ticket verify failed: %d %s", vW.Code, vW.Body.String())
+	}
+
+	// Replay of same ticket must return 401
+	vReplayW := httptest.NewRecorder()
+	r.ServeHTTP(vReplayW, httptest.NewRequest(http.MethodPost, "/api/oauth/external/verify", bytes.NewReader(vBody)))
+	if vReplayW.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on ticket replay, got %d", vReplayW.Code)
+	}
+}
