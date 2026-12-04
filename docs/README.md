@@ -1,16 +1,18 @@
 # PlatFarm 文档导航中心（Docs Hub）
 
-欢迎查阅 PlatFarm 技术文档。你可以按角色与场景快速定位所需指南：
+欢迎查阅 PlatFarm 文档中心。主仓库首页（[简体中文](../README.zh-CN.md) · [English](../README.md)）聚焦平台价值、稳定性与快速方案；底层协议、多机部署与开发规范请按需查阅下方专题：
 
 ---
 
-## 1. 快速部署与运维（Operations & Deployment）
+## 1. 核心技术参考与多机部署（Core Reference & Scaling）
 
 | 文档 | 说明 |
 | :--- | :--- |
-| [Docker Compose 快速使用说明](docker-compose-quickstart.zh-CN.md) · [EN](docker-compose-quickstart.md) | **Path A（源码构建）** 与 **Path B（拉取预构建镜像 + `pctl init`）** 一页式启动、扩容与排错指南 |
-| [使用已发布的 GHCR 镜像](consuming-images.zh-CN.md) · [EN](consuming-images.md) | 平台镜像（`auth` / `console` / 业务服务）与 `pctl` Release 二进制的发版及消费方式 |
-| [路径 B（镜像部署）挂载业务服务](adding-a-service-on-path-b.md) · [EN](adding-a-service-on-path-b.en.md) | 在无源码生产运行目录（`PF_SERVICES_DIR` 或多 Compose 文件）挂载第一方服务的实战手册 |
+| **[技术契约与内部机制参考手册](technical-reference.zh-CN.md)** · [EN](technical-reference.md) | `/auth` 完整接口、JWT 验签、`service.yaml` 全部字段、`pctl` 全命令集、Nacos/Apollo 双向互通协议与多语言 SDK |
+| **[多机分布式部署、代理网络与 AI CLI 实战指南](scaling-and-proxy-guide.zh-CN.md)** · [EN](scaling-and-proxy-guide.md) | 单机 `--scale`、多台裸机 `*_UPSTREAMS` 集群、Kubernetes、三种出网代理模式与 AI CLI 网页终端授权 |
+| [Docker Compose 快速使用说明](docker-compose-quickstart.zh-CN.md) · [EN](docker-compose-quickstart.md) | **Path A（源码构建）** 与 **Path B（拉取预构建镜像 + `pctl init`）** 一页式启动与排错指南 |
+| [使用已发布的 GHCR 镜像](consuming-images.zh-CN.md) · [EN](consuming-images.md) | 平台镜像（`auth` / `console` / `ai-cli-worker` / 业务服务）与 `pctl` Release 二进制消费方式 |
+| [路径 B（镜像部署）挂载业务服务](adding-a-service-on-path-b.md) · [EN](adding-a-service-on-path-b.en.md) | 在无源码生产运行目录挂载第一方服务的实战手册 |
 | [Kubernetes 基础编排](../deploy/k8s/README.md) | `deploy/k8s/base/` 命名空间、底座、Kong 网关与服务模板说明 |
 
 ---

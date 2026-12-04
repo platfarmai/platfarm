@@ -2,239 +2,187 @@
 
 # PlatFarm
 
-**大模型时代的容器化后端融合开发平台**  
-*AI 负责极速生产代码，平台负责强制执行工程纪律*
+**大模型时代的生产级容器应用底座与插件生态平台**  
+*让 AI 极速生产的代码、异构微服务与第三方插件，生来具备企业级的安全、稳定与弹性扩展能力*
 
 [![CI](https://github.com/platfarmai/platfarm/actions/workflows/ci.yml/badge.svg)](https://github.com/platfarmai/platfarm/actions/workflows/ci.yml)
 [![Release Images](https://github.com/platfarmai/platfarm/actions/workflows/release-images.yml/badge.svg)](https://github.com/platfarmai/platfarm/actions/workflows/release-images.yml)
-[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](platform/auth/go.mod)
-[![Polyglot](https://img.shields.io/badge/Templates-Go%20%7C%20Rust%20%7C%20Python%20%7C%20PHP-6366F1)](#23-30-秒新增服务api--全栈后台)
-[![Gateway](https://img.shields.io/badge/Gateway-Kong%203.9%20DB--less-003459?logo=kong&logoColor=white)](gateway/kong.yml)
-[![UI](https://img.shields.io/badge/UI-pf--ui%20%2B%20Inertia%20Vue3-18181B)](templates/web-inertia-vue/README.md)
+[![Polyglot](https://img.shields.io/badge/Services-Go%20%7C%20Rust%20%7C%20Python%20%7C%20PHP-6366F1)](#51-通道一30-秒扩展自研多语言服务)
+[![AI Engine](https://img.shields.io/badge/AI%20Center-API%20Gateway%20%2B%20Web%20CLI%20PTY-10B981)](#1-platfarm-好在哪里)
+[![Scale](https://img.shields.io/badge/Deploy-Single%20Node%20→%20Multi--Host%20→%20K8s-0EA5E9)](#4-多机怎么用零改代码平滑扩容)
 
-[English](README.md) · **简体中文** · [文档总导航](docs/README.md) · [架构设计 (17 ADRs)](docs/architecture-v2.md) · [快速部署](docs/docker-compose-quickstart.zh-CN.md) · [接入教程](docs/adding-a-service.md)
+[English](README.md) · **简体中文** · [文档总导航](docs/README.md) · [多机扩容与代理指南](docs/scaling-and-proxy-guide.zh-CN.md) · [技术契约参考手册](docs/technical-reference.zh-CN.md) · [插件孵化器 (Demos)](https://github.com/platfarmai/demos)
 
 </div>
 
 ---
 
-## 1. 为什么需要 PlatFarm？
+## 1. PlatFarm 好在哪里？
 
-大模型让“写出一个微服务”缩短到几分钟，但把它**安全、合规地放进生产系统**往往仍需数天：鉴权怎么接？路由会不会冲突？数据库怎么隔离？第三方代码敢不敢跑？管理后台怎么免登嵌入？
+今天用 AI 写一个业务服务只需几十分钟，但要把十几个服务变成一套**能抗并发、能商业化收费、能跨机部署、敢跑外部插件**的生产系统，团队往往还要花几个月重造网关、登录、权限、配置中心、审计、计费和运维后台。
 
-PlatFarm 将这些治理成本收敛为**工具自动执行的平台纪律**——对外唯一网关、每服务一容器；Go / Rust / Python / PHP 异构第一方服务、第三方沙箱插件与 AI 生成代码，在同一套契约（**RS256 JWT × `service.yaml` 清单 × 契约测试三件套**）下融合交付。`pctl` 一条命令完成从“AI 产出”到“安全上线”，全程零手改平台文件：
+**PlatFarm 直接把这 80% 的底座工程一次性做到位，让团队从第一天就站在完整企业级平台上只写核心业务：**
 
-| 核心能力 | 平台如何兑现 |
+| 核心亮点 | 你直接获得的能力 |
 | :--- | :--- |
-| **AI 极速全栈脚手架** | `pctl new` 生成 **Go / Rust / Python / PHP** 服务端骨架（验签、OBO、契约测试内置），搭配 `pform` + `pfinertia` + `web-inertia-vue` 极速交付带 CRUD 后台的全栈服务 |
-| **文件即唯一真相源** | 网关路由（`kong.yml`）、容器编排、服务调用白名单与权限词汇全部由 `pctl sync` 从清单自动生成并入 Git，禁止手工篡改运行态 |
-| **分级信任与网络沙箱** | 第一方服务信源码；第三方插件只信契约——镜像按 Digest + Cosign 锁定，运行在独立内部网络 + 专属 `plugin-pg` + Squid 域名白名单沙箱中 |
-| **统一视觉与免登管理壳** | 平台控制台（`/platform/console/`）与各服务后台共享零依赖 `pf-ui` 设计系统（亮/暗/跟随系统主题联动）与同源 Cookie SSO，前端代码零 Token 管理负担 |
+| **🏢 开箱即齐 13 大底座服务** | 内置统一身份与多租户、2FA 用户中心、OAuth 联合登录、跨服务角色授权、**动态配置与密钥中心（双向互通 Nacos / Apollo）**、**全集群合规审计**、**多租户额度钱包与计费账本**、S3 文件直传、事务通知、定时/异步任务队列、开放平台配额与通用数据网关。 |
+| **🤖 API + CLI 双引擎 AI 中心** | 既提供多协议互转的 **LLM API 网关**（支持国内模型直连 × 海外模型自动走代理智能分流），又独创 **官方 CLI 沙箱工作台**——后台点选按需安装 `Claude Code` / `Codex` / `Antigravity` / `Grok`，浏览器内嵌真终端（Web Console）直接完成扫码/设备码授权，升级容器免重装免重登。 |
+| **🌐 内置统一出网代理基础设施** | 原生集成跨境/受限网络出口模块（支持内置 Mihomo/Clash 容器、复用宿主机已有代理或多机共享出口网关），自动合成全平台内网直连白名单，绝不误伤内部微服务通信。 |
+| **🛡️ 零信任沙箱 + 统一免登管理壳** | 对外仅开放唯一网关端口，内部容器零公网暴露；第三方插件运行在独立隔离网络 + 专属数据库 + 域名白名单沙箱中；所有服务后台共享统一亮暗主题与同源单点登录（SSO），点开即用。 |
 
-### 架构全景
+### 全新平台架构全景
 
 ```mermaid
 flowchart TB
-    Client["浏览器 / App / 外部合作方"] -->|":18000 唯一对外端口"| GW["Kong Gateway (DB-less)<br/>L1 RS256 验签 · Redis 吊销拦截 · 限流 · 响应 AES-GCM 加密"]
+    User["浏览器 / App / 外部合作方"] -->|":18000 唯一对外入口"| GW["Kong 高性能无库网关<br/>RS256 验签 · Redis 秒级吊销 · 分布式限流 · 零停机热推"]
 
-    subgraph Core["core-net 平台核心内网（业务容器零公网端口暴露）"]
-        Auth["auth 极薄底座<br/>用户 · 多租户 · RS256/JWKS · 服务凭据"]
-        Console["console 统一管理壳<br/>pf-ui 分发 · 服务启停 · 日志与审计"]
-        Cap["13 个第一方底座能力服务 (services/svc-*)<br/>Go / Rust / Python / PHP · 每服务一份 service.yaml"]
-        Infra[("PostgreSQL (每服务独立 pf_* 库)<br/>Redis · MinIO · Loki / Prometheus / Grafana")]
+    subgraph Core["平台核心内网（无状态设计，支持单机 → 多机集群无缝切换）"]
+        Auth["auth 极薄身份核 & console 统一管理壳<br/>多租户 SSO · 可视化插件商店 · 状态监控"]
+        Suite["13 大生产级底座能力服务<br/>用户/OAuth/权限 · 配置(通Nacos/Apollo)/审计/计费 · 文件/通知/队列/开放API/AI中心"]
+        Data[("PostgreSQL (一服务一库强隔离)<br/>Redis · S3/MinIO · Prometheus/Loki/Grafana")]
     end
 
-    subgraph AIProxy["可选隔离扩展层 (--profile proxy / --profile ai-cli)"]
-        Proxy["outbound-proxy (Mihomo :7897)<br/>统一出网代理 / 复用外部 Clash"]
-        CLIWorker["ai-cli-worker (Web Console PTY)<br/>按需安装 claude · codex · agy · grok<br/>持久化卷升级零丢失"]
+    subgraph AIAndProxy["可选隔离基础设施 (--profile proxy / --profile ai-cli)"]
+        CLI["ai-cli-worker 沙箱<br/>后台按需安装 CLI + 网页真终端登录<br/>独立持久化卷升级零丢失"]
+        Proxy["outbound-proxy 代理网络<br/>国内模型直连 × 海外自动分流"]
     end
 
-    subgraph Sandbox["net-plugin-* 第三方插件隔离沙箱"]
-        Plugin["第三方插件容器<br/>镜像 Digest + Cosign 锁定"]
-        PluginPG[("专属 plugin-pg")]
-        Egress["Squid 域名白名单出网代理"]
+    subgraph Market["热插拔第三方插件沙箱 (net-plugin-*)"]
+        Plugin["业务/商城插件容器<br/>(如 platfarm-cms / 第三方应用)"]
+        SandboxInfra[("专属 plugin-pg + Squid 域名白名单")]
     end
 
-    GW --> Auth & Console & Cap
-    GW --> Plugin
-    Auth & Cap --> Infra
-    Cap -.->|"智能分流 / 受控内网"| Proxy & CLIWorker
-    CLIWorker --> Proxy
-    Plugin --> PluginPG & Egress
+    GW --> Auth & Suite & Plugin
+    Suite --> Data
+    Suite -.->|"受控调度 / 智能分流"| CLI & Proxy
+    CLI --> Proxy
+    Plugin --> SandboxInfra
+    SandboxInfra -.->|"白名单校验后级联出网"| Proxy
 ```
-
-**三条不可妥协的设计信条**：
-1. **底座极薄**：平台唯一的“底座”只有 `auth`（用户 + 多租户 + RS256 JWT 签发/吊销 + 粗角色，Go ≤1000 行），任何业务概念不得进入；文件、通知、AI 网关、权限分配等全部是平级无特权的能力服务。
-2. **契约即接口**：服务接入平台的唯一负担是验一个 `/pf/jwt.pub` 公钥；平台纳管服务的唯一依据是一份 `service.yaml` 清单，清单之外无口头约定。
-3. **不过闸门不上线**：任何服务或插件必须通过 `pctl check --e2e` 契约三件套（无 Token `401` / 有效 Token `200` / 篡改 Token `401`）。
 
 ---
 
-## 2. 快速上手
+## 2. 为什么足够稳定？（六重生产级护城河）
 
-### 2.1 一键开箱（只需 Docker 的干净机器）
+PlatFarm 的每一个底座组件都按**高并发、多副本、防雪崩、防误操作**标准打磨，拒绝“玩具级 Demo”隐患：
+
+1. **装卸插件全程零闪断（Zero-Downtime Hot-Plug）**：安装、启停或升级插件通过热挂载隔离网络与网关内存级配置热推（`<50ms`）完成，**不重启网关进程、不断开任何在途 HTTP 或大模型流式连接**。
+2. **蓝绿契约闸门兜底**：任何新服务或插件接入时，先在隔离环境自动跑通契约测试（无凭证拦截、合法凭证放行、篡改凭证拦截），100% 达标才切入线上流量，失败自动回退隔离。
+3. **无惧进程崩溃与慢连接拖死**：异步任务与消息投递采用**「两阶段租约领取 + 锁外执行 + 超时自动自愈回收」**机制——慢接口不会占死数据库连接，任何节点断电崩溃后在途任务 2 分钟内自动由存活节点接管重跑。
+4. **账本级防超扣与幂等安全**：计费中心内置数据库行级排他锁与强制幂等键校验，多机高并发扣费或网络超时重试**绝不出现重复扣款或余额穿仓**；多实例并发启动自动加数据库咨询锁串行迁移，杜绝建表冲突。
+5. **外部中间件故障自动降级**：动态配置中心在对接企业外部 Nacos / Apollo 集群时，自动在本地维护高可用镜像缓存——即便外部配置中心短暂宕机，平台内所有服务依然毫秒级正常读取。
+6. **一服务一库爆炸半径锁死**：核心服务各自拥有独立 `pf_*` 数据库，第三方插件物理隔绝在独立数据库实例与内网之外；单个插件故障、内存溢出（受 Cgroup 硬限额约束）绝不波及主站。
+
+---
+
+## 3. 单机怎么用？（3 分钟开箱即用）
+
+在一台装有 Docker 的机器上（2C4G 即可起步，推荐 4C8G），无需安装 Go / Node / Python 等任何开发语言环境。
+
+### 3.1 标准一键启动（自带数据库与对象存储）
 
 ```bash
 git clone --recurse-submodules https://github.com/platfarmai/platfarm.git platfarm && cd platfarm
-cp .env.example .env                          # 默认连接捆绑 PostgreSQL / Redis / MinIO
+cp .env.example .env
 docker compose --profile bundled-db --profile bundled-s3 up -d --build
 ```
 
-> **无源码镜像部署（Path B，无需安装 Go）**：从 [pctl Releases](https://github.com/platfarmai/pctl/releases) 下载二进制 → 执行 `pctl init` → 配合 `deploy/compose.release.yml` 启动。详见 [Compose 快速指南](docs/docker-compose-quickstart.zh-CN.md) 与 [使用预构建镜像](docs/consuming-images.zh-CN.md)。已有外部 PostgreSQL / RDS 或外部 S3/OSS 时，修改 `.env` 对应地址并去掉 `--profile` 即可。
+启动完成后直接打开浏览器访问统一管理控制台：
+- **管理后台地址**：**`http://localhost:18000/platform/console/`**（初始管理员账号：`admin / admin123`）
+- 在同一个后台左侧栏内，即可免二次登录无缝切换 **用户管理、权限分配、动态配置、合规审计、额度账本、任务调度、开放平台、AI 中心与插件商店**。
 
-验证平台入口（开发种子账号 `admin / admin123`、`alice / user123`）：
+### 3.2 国内环境一键开启「出网代理 + AI CLI 网页工作台」（按需选配）
 
-```bash
-# 1. 登录换取 access (2h) + refresh (30d) Token 对
-curl -s -X POST http://localhost:18000/auth/login \
-  -H "Content-Type: application/json" -d '{"Username":"admin","Password":"admin123"}'
-
-# 2. 携带 Token 调用受保护路由（不带 Token 在网关 L1 直接返回 401）
-curl -s http://localhost:18000/api/demo/me -H "Authorization: Bearer <accessToken>"
-
-# 3. 公开路由免登录直通
-curl -s http://localhost:18000/api/demo/public/ping
-```
-
-### 2.2 构建平台 CLI `pctl`（首次一次）
+如果服务器位于国内，需要调用海外大模型或在网页里直接安装登录 `Claude Code` / `Codex` / `Antigravity` / `Grok`：
 
 ```bash
-git submodule update --init --recursive   # 若克隆时未加 --recurse-submodules
-go -C tools/pctl build -o pctl.exe .      # Linux / macOS 输出为 -o pctl
+# 方式 A：启用内置 Mihomo 代理容器（或直接在 .env 将 PF_OUTBOUND_PROXY 指向宿主机已有代理）
+cp deploy/proxy/config.example.yaml deploy/proxy/config.yaml   # 填入你的订阅地址
+
+# 连同出网代理与 AI CLI 沙箱一起启动
+docker compose --profile bundled-db --profile bundled-s3 --profile proxy --profile ai-cli up -d --build
 ```
 
-### 2.3 30 秒新增服务（API / 全栈后台）
+进入 **`AI 中心 → CLI 工作台 & Web 终端`**：
+1. 点选你需要的官方 CLI 点击 **「一键安装」**（仅首次下载，落盘独立数据卷，今后升级容器永不丢失）；
+2. 点击 **「🔑 Web 终端交互登录」**，在网页内嵌终端完成官方授权（页面自动提取授权链接与设备码供一键打开）。
 
-```bash
-# 1. 生成第一方服务骨架（默认 Go + Gin；可选 --lang rust | py | php）
-./tools/pctl/pctl.exe new svc-hello
-
-# 2.（可选）需要 CRUD 管理后台？拷贝 Inertia + Vue 3 + pf-ui 脚手架并在 Go 端配对 pform + pfinertia
-cp -r templates/web-inertia-vue services/svc-hello/web
-
-# 3. 清单同步 → 自动注入平台 SDK、生成网关路由与 Compose 编排
-./tools/pctl/pctl.exe sync
-docker compose up -d --build svc-hello && docker compose restart gateway
-
-# 4. 执行容器内契约测试三件套闸门
-./tools/pctl/pctl.exe check --e2e
-```
-
-详细教程：[五步接入服务](docs/adding-a-service.md) · [Inertia + Vue 全栈后台脚手架](templates/web-inertia-vue/README.md) · [Path B 挂载服务](docs/adding-a-service-on-path-b.md)。
-
-### 2.4 统一管理控制台与沙箱插件体验
-
-- **统一管理壳**：浏览器打开 **`http://localhost:18000/platform/console/`**（本机直连调试端口 `http://localhost:18001`），使用 `admin / admin123` 登录即可在同一左侧栏壳内查看服务状态、启停容器、检索日志审计，并以同源 SSO 免二次登录嵌入各服务的管理后台。
-- **第三方登录试玩（无需外部账号）**：
-  ```bash
-  curl -sL http://localhost:18000/api/oauth/mock/authorize
-  curl -s -X POST http://localhost:18000/api/oauth/exchange \
-    -H "Content-Type: application/json" -d '{"code":"<exchangeCode>"}'
-  ```
-- **沙箱插件热插拔与联邦插件商店**：
-  ```bash
-  ./tools/pctl/pctl.exe install ./path/to/plugin/                # 本地目录或 OCI 自包含镜像（ghcr.io/org/plugin:v1）一键直装
-  ./tools/pctl/pctl.exe disable|enable|uninstall svc-plugin-x    # Kong Admin :8001/config 内存级零停机热切换
-  ```
-  也可直接在平台管理壳 **`/platform/console/` →「插件商店」** 可视化检索多源索引、审阅绿/黄/橙三级权限评分并一键安装。业务垂直孵化示例与独立毕业套件见 **[platfarmai/demos](https://github.com/platfarmai/demos)** 与 **[platfarmai/platfarm-cms](https://github.com/platfarmai/platfarm-cms)**。
+> **纯镜像极轻部署（免克隆源码）**：也可只下载单个 [`pctl` 二进制](https://github.com/platfarmai/pctl/releases) 执行 `pctl init` 搭配 `deploy/compose.release.yml` 运行，详见 [Compose 快速部署指南](docs/docker-compose-quickstart.zh-CN.md)。
 
 ---
 
-## 3. 内置能力与全栈生态矩阵
+## 4. 多机怎么用？（零改代码平滑扩容）
 
-### 3.1 底座与 13 个核心能力服务
+当业务流量增长时，PlatFarm **不需要推倒重来，也不需要在业务代码里塞入复杂的注册中心 SDK**，按压力分三步平滑演进：
 
-| 领域 | 服务 ID | 网关挂载 | 语言 / UI | 核心职责 |
-| :--- | :--- | :--- | :--- | :--- |
-| **身份底座** | `auth` | `/auth` | Go | 用户认证、多租户身份、RS256 JWT 签发/轮换/Redis 吊销、JWKS、服务凭据 |
-| **用户与授权** | `svc-users` | `/api/users` | Go + Inertia Vue | 自助注册、邮箱验证、找回密码、TOTP 双因素、账号中心与用户管理台 |
-| | `svc-oauth` | `/api/oauth` | Go | 外部身份联合登录（GitHub / 微信 / 本地 Mock Provider） |
-| | `svc-grants` | `/api/grants` | Go + Inertia Vue | 跨服务业务角色集中分配与成员查询（驱动清单 `roles` 词汇表） |
-| **治理与商业化** | `svc-config` | `/api/config` | Go + Inertia Vue | 多租户动态热配置与 AES-GCM 密钥保管（支持上游桥接与下游兼容 **Nacos / Apollo**） |
-| | `svc-audit` | `/api/audit` | Go + Inertia Vue | 多租户全集群只追加（Append-Only）合规审计账本，汇总管理壳与各服务敏感操作 |
-| | `svc-billing` | `/api/billing` | Go + Inertia Vue | 多租户额度钱包与幂等原子计量扣费账本（`FOR UPDATE` 防并发超扣，赋能插件商业化） |
-| **通用平台能力** | `svc-file` | `/api/file` | Go | MinIO/S3 预签名直传直下、归属判定、分布式锁孤儿清理、AES-GCM 响应加密 |
-| | `svc-notify` | `/api/notify` | Go + Inertia Vue | 邮件 / Webhook / 站内信统一出口（两阶段租约投递 + 指数退避重试） |
-| | `svc-jobs` | `/api/jobs` | Go + Inertia Vue | 异步任务队列与 Cron 定时调度（两阶段租约防长连接占锁 + 崩溃任务自动回收） |
-| | `svc-openapi` | `/api/openapi` | Go + Inertia Vue | 外部合作方 App 凭据管理、Scope 放行与基于 Loki 的日配额限流 |
-| | `svc-data` | `/api/data` | Go | 零代码多数据集 Webhook 采集（HMAC-SHA256 验签）与开放 API 标准分发 |
-| | `svc-demo` | `/api/demo` | Python | FastAPI 参考示范服务（公开/受保护路由、开放 API Scope、原生内嵌控制台） |
-| **AI 底座能力** | `svc-ai` | `/api/ai` | Go + Inertia Vue + xterm.js | **双模 AI 中心**：① API 模式（Anthropic ↔ OpenAI 互转 + **按 Provider 智能直连/代理分流**）；② CLI 模式（后台点选按需安装 `claude`/`codex`/`agy`/`grok`、内嵌 **Web Console 真 PTY 交互登录终端**、持久化卷升级免重装免重登、异步串行任务调度） |
-
-### 3.2 官方共享 SDK 与脚手架
-
-| 模块 | 路径 | 用途说明 |
+| 业务阶段 | 扩容操作 | 承载特点 |
 | :--- | :--- | :--- |
-| **Go 认证 SDK** | [`sdk/go/pfauth`](sdk/go/pfauth) | RS256 公钥验签、多密钥平滑轮换、服务间 OBO 代用户身份提取 |
-| **Go ORM SDK** | [`sdk/go/pform`](sdk/go/pform) | GORM 封装（PostgreSQL 与纯 Go SQLite 内存单测无缝切换）、SQL + AutoMigrate 双轨迁移、`Repo[T]` 泛型仓储 |
-| **Go Inertia SDK** | [`sdk/go/pfinertia`](sdk/go/pfinertia) | Gin + Inertia.js 服务端适配器、Vite Manifest 哈希资源挂载、局部重载与 HttpOnly Flash |
-| **可观测与前端解密** | [`sdk/go/metrics`](sdk/go/metrics) · [`otelx`](sdk/go/otelx) · [`sdk/js`](sdk/js) | Prometheus 指标与 OTLP 追踪；浏览器端 WebCrypto 透明解密 `X-PF-Encrypted` 响应（`pfInstallFetch`） |
-| **多语言验签 SDK** | [`sdk/py`](sdk/py) · [`sdk/php`](sdk/php) · [`sdk/rust`](sdk/rust) | Python / PHP / Rust 标准六步验签实现 |
-| **服务与后台模板** | [`templates/`](templates) | `go` / `rust` / `py` / `php` 服务骨架 + [`web-inertia-vue`](templates/web-inertia-vue)（首推全栈后台）/ [`web-vue`](templates/web-vue) + 平台内置 `pf-ui` 组件库 |
+| **① 单机多副本扩容**<br/>（压榨单台大规格服务器） | `docker compose up -d --scale svc-ai=4 --scale svc-jobs=3` | 自动共享 Redis 限流与吊销态、自动约束单实例连接池上限，吞吐立翻数倍。 |
+| **② 多台服务器集群**<br/>（最实用的高性价比方案，**无需上 K8s**） | 1. 数据库与 Redis 指向云 RDS 或独立存储机；<br/>2. 在多台业务机拉起无状态服务容器；<br/>3. 在网关机 `.env` 填入节点 IP（如 `SVC_AI_UPSTREAMS=10.0.1.11:8080,10.0.1.12:8080`），执行 **`pctl sync && pctl reload`**。 | 网关自动生成跨机器负载均衡池与**被动健康熔断**——单台机器宕机秒级自动摘除，新增机器零停机热挂载；还可跨机部署多个 `ai-cli-worker` 节点线性扩展 AI 任务吞吐。 |
+| **③ Kubernetes 云原生集群**<br/>（超大规模弹性伸缩） | 直接应用 [`deploy/k8s/`](deploy/k8s/README.md) 编排清单 | 业务镜像与 `service.yaml` 零改动迁移，配合 `/readyz` 25 秒优雅排空探针实现无损滚动发布与自动扩缩容。 |
+
+> 完整多机拓扑配置与代理网关共享方案请查阅：**[《多机分布式部署、代理网络与 AI CLI 实战指南》](docs/scaling-and-proxy-guide.zh-CN.md)**。
 
 ---
 
-## 4. 平台稳定契约速查
+## 5. 怎么扩展业务与生态？
 
-**承诺：服务、插件与前端只要依赖本节契约，即可与平台任意演进版本无缝协作。**
+PlatFarm 把底座做得足够厚实的同时，把业务扩展设计得极其轻盈——无论是内部团队快速交付新业务，还是引入外部生态插件，都有标准高速通道：
 
-### 4.1 身份接口（`/auth`）
+### 5.1 通道一：30 秒扩展自研多语言服务（Go / Rust / Python / PHP）
 
-| 端点 | 说明 |
-| :--- | :--- |
-| `POST /auth/login` | 用户名密码登录 → 返回 `access` (2h) + `refresh` (30d) 对（可选下发会话 `dataKey` 与同源 `pf_access` Cookie） |
-| `POST /auth/refresh` | Refresh Token 轮换（旧 refresh 立即作废） |
-| `POST /auth/logout` | 吊销当前 Token（可连带吊销 refreshToken）并清理 Cookie |
-| `GET /auth/me` | 获取当前登录身份详情 |
-| `GET /auth/.well-known/jwks.json` | 暴露当前与轮换过渡期 RS256 公钥集（JWKS） |
-| `POST /auth/service-token` | `client_credentials` 换取 5 分钟短期服务 Token（供服务间与插件调用） |
-| `POST /internal/auth/*` | 仅核心内网可达：`external-login`、`bind-external`、`introspect` |
+一条命令生成带完整平台鉴权与自动化契约测试的服务骨架，搭配官方 `web-inertia-vue` 模板极速产出与平台视觉完全统一的 CRUD 后台：
 
-- **JWT Claims**：`tokenId / tokenType(access|refresh|service|app) / userId / username / role(admin|user) / tenantId / svc / scopes / iss="pf-auth"`。
-- **服务侧六步验签**：读 `Bearer` → 用平台挂载的 `/pf/jwt.pub` 验 RS256 签名 → 校验 `tokenType` → 提取身份与 `tenantId` → 失败一律 `401` → 透传 `X-Request-Id`。服务间代用户调用（OBO）：`Authorization: Bearer <service token>` + `X-PF-User-Token: <用户 JWT>`。
-
-### 4.2 服务清单（`service.yaml` / `plugin.yaml`）
-
-每个服务唯一自描述契约：`mount.path`（禁止占用保留段 `/auth /platform /internal /docs`）、`public_routes`、`admin_routes`、`limits.rate_per_minute`、`auth.accept_service_tokens`、`data.database`（强制 `pf_` 前缀独立库）、`admin_ui`（管理壳嵌入声明）、`roles / exposes / calls / open_api`、`crypto.encrypt_response`。第三方插件额外声明 `trust / source.image+digest / permissions.egress / resources`。完整字段定义见 [architecture-v2.md §3](docs/architecture-v2.md)。
-
-### 4.3 `pctl` CLI 命令全景
-
-| 命令 | 作用 |
-| :--- | :--- |
-| `init [dir]` | 无源码部署（Path B）初始化：生成 `.keys/` 密钥对与最小 `gateway/kong.yml` |
-| `new <id> [--lang go\|rust\|py\|php]` | 从模板生成第一方服务骨架（默认 Go）并同步对应 SDK |
-| `sync` | 校验全部清单 → 生成 `gateway/kong.yml`（含多机 `*_UPSTREAMS` 上游池）、`docker-compose.services.yml`、`docs/index.json` 并分发 `services/*/sdk/` |
-| `reload` | 通过 Kong Admin `:8001/config` 执行网关声明式路由零停机内存热重载 |
-| `check [--e2e]` | 静态校验清单与 SDK 漂移；加 `--e2e` 在运行容器中执行契约测试三件套 |
-| `list` | 查看全部服务与插件的信任级别、运行状态与限流配置 |
-| `serve` | 启动 Web 管理控制台后端（运行于 `console` 容器内） |
-| `install / enable / disable / uninstall [--purge] / upgrade` | 第三方沙箱插件完整生命周期管理 |
-| `market search / info / install / audit` | 插件市场检索、权限评级查看与供应链吊销审计 |
-| `backup [--schedule] / restore` | 平台数据库、密钥与插件凭据快照备份与恢复 |
-| `rotate-keys` | 平滑轮换 RS256 签名密钥对（旧公钥保留至 `.keys/jwks-extra`） |
-| `release list / deploy / rollback` | 第一方服务镜像 Digest 版本记录与回滚锚点 |
-
----
-
-## 5. 目录结构与平台纪律
-
-```text
-docker-compose.yml            平台基座编排（auth / console / postgres / redis / minio / observability）
-docker-compose.services.yml   [生成物] gateway + plugin-pg + 全部业务服务与插件沙箱网络
-gateway/kong.yml              [生成物] Kong 声明式路由、验签、限流与 Lua 插件配置
-platform/auth/                唯一身份底座（Go）
-platform/ui/                  统一设计系统 pf-ui（CSS 设计令牌 + Web Components + Tailwind 工具层）
-sdk/                          官方共享 SDK（go: pfauth/pform/pfinertia/metrics/otelx · js · py · php · rust）
-services/<id>/                第一方服务目录（service.yaml + 源码 + web/ + tests/contract/）
-templates/                    多语言服务模板（go/rust/py/php）与前端后台模板（web-inertia-vue/web-vue）
-tools/pctl/                   平台编排 CLI 与管理台服务端（Git 子模块 platfarmai/pctl）
-deploy/                       无源码发布编排、Postgres 初始化脚本、Grafana/Prometheus/Loki 与 K8s 基座
-specs/                        平台契约变更提案流（001 ~ 029）
-docs/                         架构设计、接入指南、UI 规范与运维手册
+```bash
+./tools/pctl/pctl new svc-order                    # 默认 Go；可加 --lang rust | py | php
+cp -r templates/web-inertia-vue services/svc-order/web
+./tools/pctl/pctl sync && docker compose up -d --build svc-order && ./tools/pctl/pctl reload
 ```
 
-**四条工程红线**：
-1. **生成文件严禁手改**：`gateway/kong.yml` 与 `docker-compose.services.yml` 只允许通过修改清单 + `pctl sync` 更新（CI 自动校验防漂移）。
-2. **一服务一库强隔离**：每个服务只连自己的 `pf_*` 数据库，跨服务数据交互一律走 API。
-3. **契约不过不上线**：未通过契约测试三件套（无 Token `401` / 有效 `200` / 篡改 `401`）视为未接入。
-4. **运行态无状态化**：容器本地不持久化业务状态，状态统一落自有库、S3 或 Redis，确保随时支持 `--scale` 多副本扩容。
+### 5.2 通道二：可视化插件商店热插拔 & 自由流通
+
+- **网页一键热装**：在控制台 **`/platform/console/` →「插件商店」** 直接浏览插件目录、查看绿/黄/橙三级安全权限透明评分，点击即可在运行中零停机热安装、热启停或卸载。
+- **任意镜像直装与私有源联邦**：
+  - 团队内部交付无需公开上架：直接 `pctl install ghcr.io/your-org/svc-erp:1.0.0` 一键拉起 OCI 自包含插件镜像；
+  - 支持配置 `PF_MARKET_REGISTRIES` 同时挂载**官方公共插件市场 + 企业内网私有插件源**。
+- **内置商业化变现闭环**：插件只需在清单声明调用 `svc-billing:charge`，即可直接按次/按量扣减租户钱包额度，快速构建可收费的 SaaS 插件生态。
+
+### 5.3 通道三：「孵化仓 → 独立产品仓 → 插件市场」演进样板
+
+为保持核心底座永远纯净稳定，所有垂直行业应用均以独立插件形态演进：
+- 🧪 **[platfarmai/demos](https://github.com/platfarmai/demos)（官方插件孵化器与样板仓）**：存放孵化期垂直插件与完整全栈示例（如智能视觉 NVR `svc-vision`、研发效能分析 `svc-gitpulse`），供开发者直接参考复刻。
+- 🚀 **[platfarmai/platfarm-cms](https://github.com/platfarmai/platfarm-cms)（毕业独立产品级插件）**：孵化成熟后独立建仓、独立发版，并通过 **[platfarmai/market-index](https://github.com/platfarmai/market-index)** 向全生态自由分发。
+
+---
+
+## 6. Built-in 13 大底座服务速览与延伸文档
+
+<details>
+<summary><b>点击展开：平台内置全部 13 个核心服务与职责清单</b></summary>
+
+<br/>
+
+| 领域 | 服务 | 路由前缀 | 能力简介 |
+| :--- | :--- | :--- | :--- |
+| **身份与组织** | `auth` (底座核) | `/auth` | 多租户身份认证、RS256 JWT 签发/轮换/秒级吊销、JWKS、服务间凭据 |
+| | `svc-users` | `/api/users` | 自助注册、邮箱验证、找回密码、TOTP 双因素认证、个人中心与用户管理台 |
+| | `svc-oauth` | `/api/oauth` | GitHub / 微信等外部身份联合登录及免配置本地模拟授权 |
+| | `svc-grants` | `/api/grants` | 跨服务业务角色集中分配与成员关系查询 |
+| **治理与商业化** | `svc-config` | `/api/config` | 多租户动态热配置与 AES-GCM 密钥保险箱（**上下游双向兼容 Nacos / Apollo**） |
+| | `svc-audit` | `/api/audit` | 全集群只追加（Append-Only）多租户合规操作审计账本 |
+| | `svc-billing` | `/api/billing` | 多租户额度钱包、充值授信与幂等原子消费扣费流水 |
+| **通用业务中台** | `svc-file` | `/api/file` | S3/MinIO 预签名直传直下、归属鉴权、分布式孤儿文件清理、响应体加密 |
+| | `svc-notify` | `/api/notify` | 邮件 / Webhook / 站内信统一可靠投递（两阶段租约重试） |
+| | `svc-jobs` | `/api/jobs` | 异步任务队列与 Cron 定时调度（防慢回调占锁 + 崩溃自动恢复） |
+| | `svc-openapi` | `/api/openapi` | 外部合作方 AppKey 凭据签发、Scope 授权与日调用配额治理 |
+| | `svc-data` | `/api/data` | 多数据集 Webhook 验签采集与标准开放 API 分发 |
+| | `svc-demo` | `/api/demo` | Python FastAPI 最小接入参考样板 |
+| **AI 原生底座** | `svc-ai` | `/api/ai` | **API 网关（多协议转换 + 国内外智能代理分流） + 官方 CLI 按需安装与 Web 终端任务中心** |
+
+</details>
+
+### 深入阅读（独立技术专题）
+
+- 📘 **[技术契约与内部机制参考手册](docs/technical-reference.zh-CN.md)**：`/auth` 接口细节、JWT 验签规范、`service.yaml` 完整字段、`pctl` 全命令表、Nacos/Apollo 协议细节与多语言 SDK。
+- 📗 **[多机分布式部署、代理网络与 AI CLI 实战指南](docs/scaling-and-proxy-guide.zh-CN.md)**：单机多副本、多机 `*_UPSTREAMS` 集群、Kubernetes、三种代理模式与 AI CLI 网页授权完整配置。
+- 📙 **[五步开发接入新服务教程](docs/adding-a-service.md)** · **[Inertia + Vue 3 全栈后台脚手架](templates/web-inertia-vue/README.md)** · **[总体架构设计 (17 ADRs)](docs/architecture-v2.md)** · **[文档总导航](docs/README.md)**。
