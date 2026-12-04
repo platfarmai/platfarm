@@ -85,20 +85,20 @@ LinaPro 的插拔单位是**进程内插件**，我们的插拔单位是**容器
 }
 ```
 
-- 算法：HS256 共享密钥（`.env` → `JWT_SECRET`）；接第三方前升级 RS256（auth 只需换签名两行 + 公钥分发）
+- 算法：**RS256 非对称签名**（`auth` 底座独持私钥 `/keys/pf-auth.pem` 并暴露 `/.well-known/jwks.json`，平台仅向各服务只读挂载公钥 `/pf/jwt.pub`，支持 `pctl rotate-keys` 平滑多钥轮换）
 - 有效期：access **2h**，refresh **30d**（比 LinaPro 默认 24h 短，缩小吊销窗口）
 - **service token**：服务间后台调用用 `tokenType: "service"` + `svc: "<caller-id>"` + exp ≤ 5min，被调方按 `service.yaml` 中的调用方白名单放行
 
 ### 2.2 服务接入约定（验签五步 + 追踪一步）
 
 1. 取 `Authorization: Bearer <jwt>`
-2. HS256 验签 + `exp` 检查（密钥来自环境变量）
-3. 校验 `tokenType`（用户请求必须 `access`；内部调用必须 `service` 且调用方在白名单）
+2. RS256 公钥验签 + `exp` 检查（公钥来自平台只读挂载 `/pf/jwt.pub` 及 `/pf/jwt-extra`）
+3. 校验 `tokenType`（用户请求必须 `access`；内部调用必须 `service` 且调用方在白名单；代用户 OBO 调用读取 `X-PF-User-Token`）
 4. `userId/tenantId/role` 即身份；多租户开启后所有查询强制带 `tenantId`
 5. 失败一律 401，无降级
 6. **透传 `X-Request-Id`**：网关生成（correlation-id 插件），服务写入每条日志、调用下游时原样携带——跨容器排障的关联键（非鉴权步骤，见附录 B）
 
-模板落地于 `templates/middleware/`（`fastapi_jwt.py` / `express_jwt.ts` / `gin_jwt.go`），新服务复制即用。
+唯一验签实现收敛于 `sdk/`（`sdk/go/pfauth`、`sdk/py/pfauth.py`、`sdk/php/pfauth.php`、`sdk/rust`），`templates/{go,rust,py,php}-service` 新服务开箱内置。
 
 ### 2.3 权限分层（定稿）
 

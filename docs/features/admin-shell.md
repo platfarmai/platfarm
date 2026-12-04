@@ -2,7 +2,7 @@
 
 [English](admin-shell.md) | [简体中文](admin-shell.zh-CN.md)
 
-Status: design. Implementation later as `specs/006` in platfarm + pctl.
+Status: Shipped (see `specs/changes/006-admin-shell`).
 
 ## Problem
 

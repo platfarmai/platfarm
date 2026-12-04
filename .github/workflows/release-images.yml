@@ -4,12 +4,6 @@ on:
   push:
     tags:
       - "v*"
-    branches:
-      - main
-    paths:
-      # 业务服务：services/<id>/Dockerfile 自包含，push main 即自动打包到 GHCR。
-      - "services/**"
-      - ".github/workflows/release-images.yml"
   workflow_dispatch:
     inputs:
       tag:
@@ -25,7 +19,7 @@ env:
   OWNER: platfarmai
 
 jobs:
-  # 扫描 services/ 下自带 Dockerfile 的服务，组装构建矩阵。
+  # 扫描 services/ 下自带 Dockerfile 的服务，组装发布矩阵。
   services:
     name: Discover services
     runs-on: ubuntu-latest
@@ -33,15 +27,18 @@ jobs:
       matrix: ${{ steps.scan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
       - id: scan
         run: |
           entries=()
           for d in services/*/; do
             [ -f "$d/Dockerfile" ] || continue
-            # go.mod 含 replace 的服务依赖仓库内模块（如 sdk/go/pfauth），
-            # 以服务目录单独作为构建上下文时解析不到，跳过。
-            if grep -qE '^replace ' "$d/go.mod" 2>/dev/null; then
-              echo "skip $(basename "$d"): go.mod has a replace directive" >&2
+            # 仅跳过 replace 指向服务构建上下文外部（../）的服务；
+            # 指向 ./sdk/* 的服务由 publish 任务前置 pctl sync 注入后可独立构建。
+            if grep -qE '=>[[:space:]]*\.\./' "$d/go.mod" 2>/dev/null; then
+              echo "skip $(basename "$d"): replace points outside service context" >&2
               continue
             fi
             name=$(basename "$d")
@@ -63,6 +60,17 @@ jobs:
         with:
           submodules: recursive
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.10"
+          cache-dependency-path: tools/pctl/go.sum
+
+      - name: Stage platform SDKs via pctl sync
+        run: |
+          cp .env.example .env
+          go -C tools/pctl build -o pctl .
+          ./tools/pctl/pctl sync
+
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -80,29 +88,27 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=${{ inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' }}
             type=sha,prefix=
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
 
       - uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
           push: true
+          build-args: CN_MIRROR=0
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
 
-  # 平台组件（auth/console）：仅 tag 与手动触发时发布，保持原行为。
+  # 平台底座组件（auth/console）：随 v* tag 或手动触发同步发布。
   platform:
     name: Build and push ${{ matrix.name }}
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Platform components only — language "runtime-*" bases are just thin Alpine
-          # wrappers; services keep self-contained Dockerfiles in templates/.
           - name: auth
             context: platform/auth
             file: platform/auth/Dockerfile
@@ -131,13 +137,14 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=${{ inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' }}
             type=sha,prefix=
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
 
       - uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
           push: true
+          build-args: CN_MIRROR=0
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.name }}

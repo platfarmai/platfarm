@@ -1,6 +1,18 @@
 # 近期功能与改进
 
-记录截至 `48c1dfd`（已推送 `origin/main`）的平台增量。设计细节仍以 `docs/architecture-v2.md` 和 `specs/changes/` 为准。
+记录平台阶段性能力增量。设计细节仍以 [architecture-v2.md](architecture-v2.md) 和 `specs/changes/` 为准。
+
+## 全栈 SDK 与 AI / 垂直服务升级（最新）
+
+- **Go 全栈双核心 SDK**：
+  - `sdk/go/pform`：统一封装 GORM 连接池（支持 PostgreSQL 与纯 Go SQLite 内存库无缝切换单测）、`MigrateSQL` + `AutoMigrate` 双轨幂等迁移与 `Repo[T]` 泛型仓储。
+  - `sdk/go/pfinertia`：Gin + Inertia.js 服务端渲染适配器，自动解析 Vite `.vite/manifest.json` 挂载带哈希静态资源，内置 Partial Reloads（`LazyOnVisit`）、303 重定向与一次性 HttpOnly Flash / 表单校验错误传递。
+  - **全量迁移**：全部第一方 Go 业务与能力服务已迁移至 `pfauth` + `pform` + `pfinertia` 共享 SDK，配套提供 [`templates/web-inertia-vue`](../templates/web-inertia-vue/README.md) 官方后台脚手架。
+- **三大新增服务**：
+  - **svc-ai**（`/api/ai`，`specs/029`）：平台 AI 网关与管理中心，支持 Anthropic `/v1/messages` 与 OpenAI `/v1/chat/completions` 双向协议转换、OpenAI 兼容图像生成代理、Provider 密钥池、虚拟 API Key 分发与 Token 用量计量。
+  - **svc-gitpulse**（`/api/gitpulse`）：Git 仓库提交定时轮询、研发周期趋势分析、Issue 与修复 Commit 关联核验及 AI 中文日报/周报生成。
+  - **svc-vision**（`/api/vision`）：ONVIF/RTSP 摄像机管理、FFmpeg 录像切片、HLS 直播流、告警事件及 MinIO/S3 持久化归档。
+- **构建与 CI 收敛**：全仓 Go 基础镜像统一至 `golang:1.26.10-alpine`，Node 构建阶段统一至 `node:22-alpine` 并支持 `ARG CN_MIRROR` 双轨构建源；CI 门禁升级为「`pctl check` + `pctl sync` 防漂移 + 全仓单测 + 按变更目录增量镜像构建」，镜像发布流收敛为仅 `v*` Tag（或手动）触发。
 
 ## 能力服务
 

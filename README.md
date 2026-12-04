@@ -1,168 +1,230 @@
+<div align="center">
+
 # PlatFarm
 
-English | [简体中文](README.zh-CN.md)
+**A Container-Native Backend Development Paradigm for the LLM Era**  
+*AI produces code at full speed; the platform enforces engineering discipline*
 
-**A new backend development paradigm for the LLM era** — AI writes the code, the platform enforces the engineering discipline.
+[![CI](https://github.com/platfarmai/platfarm/actions/workflows/ci.yml/badge.svg)](https://github.com/platfarmai/platfarm/actions/workflows/ci.yml)
+[![Release Images](https://github.com/platfarmai/platfarm/actions/workflows/release-images.yml/badge.svg)](https://github.com/platfarmai/platfarm/actions/workflows/release-images.yml)
+[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](platform/auth/go.mod)
+[![Polyglot](https://img.shields.io/badge/Templates-Go%20%7C%20Rust%20%7C%20Python%20%7C%20PHP-6366F1)](#23-add-a-service-in-30-seconds-api-or-full-stack)
+[![Gateway](https://img.shields.io/badge/Gateway-Kong%203.9%20DB--less-003459?logo=kong&logoColor=white)](gateway/kong.yml)
+[![UI](https://img.shields.io/badge/UI-pf--ui%20%2B%20Inertia%20Vue3-18181B)](templates/web-inertia-vue/README.md)
 
-PlatFarm is a **fusion development model built on containerized services**: one API gateway facing the world, one container per service. Heterogeneous services in Go / Rust / Python / PHP, sandboxed third-party plugins, and AI-generated code are all delivered under a single contract (JWT identity × `service.yaml` manifest × contract tests). A single `pctl` command takes a service from "AI output" to "safely live" — without touching a single platform file.
+**English** · [简体中文](README.zh-CN.md) · [Docs Hub](docs/README.md) · [Architecture (17 ADRs)](docs/architecture-v2.md) · [Compose Quickstart](docs/docker-compose-quickstart.md) · [Add a Service](docs/adding-a-service.md)
 
-## 1. Why PlatFarm
+</div>
 
-LLMs can write a service in minutes, but putting it into a system **safely** still takes days: wiring auth, configuring routes, isolating databases, deciding whether third-party code can be trusted. PlatFarm turns all of that into platform discipline, so every "AI-grown crop" on the service farm is born compliant:
+---
 
-- **AI-speed production** — `pctl new` scaffolds services in four languages with JWT verification, On-Behalf-Of calls, and contract tests built in; AI only fills in business logic
-- **Discipline enforced by tooling** — route conflicts, database isolation, and permission declarations are validated by `pctl`; the contract-test trio is the go-live gate
-- **Heterogeneous fusion** — Go/Rust for performance-critical paths, Python for the AI ecosystem, PHP for legacy teams; all interoperate under the same contract
-- **Tiered trust** — first-party services are trusted by source; third-party plugins are trusted only by contract (digest pinning + network sandbox + least-privilege grants)
+## 1. Why PlatFarm?
 
-**Three design tenets**:
+LLMs can generate a microservice in minutes, but shipping it into production **safely** still takes days: wiring authentication, avoiding route collisions, isolating databases, sandboxing untrusted plugins, and embedding admin UIs with single sign-on.
 
-1. **A razor-thin base** — the only "base" is `auth` (users + RS256 JWT issuing/revocation + coarse roles, ≤1000 lines of Go). No business concept may enter it; file storage, login providers, etc. are peer-level capability services
-2. **The contract is the interface** — a service's entire integration burden is verifying one JWT; the platform's entire knowledge of a service is one `service.yaml` manifest. Nothing exists outside the manifest
-3. **Files are the single source of truth** — gateway config, orchestration, and permission declarations are all generated from manifests by `pctl` and committed to git. There is no "click a button and runtime state changes" backdoor
+PlatFarm turns all of that into **automated platform discipline** — one external API gateway, one container per service. Polyglot first-party services (Go / Rust / Python / PHP), sandboxed third-party plugins, and AI-authored code all ship under one unified contract (**RS256 JWT × `service.yaml` manifest × contract-test trio**). A single `pctl` CLI takes a service from "AI output" to "safely live" without hand-editing any platform file:
 
-Full design & 17 ADRs: [docs/architecture-v2.md](docs/architecture-v2.md)
+| Pillar | How PlatFarm Delivers It |
+| :--- | :--- |
+| **AI-Speed Full-Stack Scaffolding** | `pctl new` scaffolds **Go / Rust / Python / PHP** services (JWT verification, OBO calls, contract tests built in), paired with `pform` + `pfinertia` + `web-inertia-vue` for instant CRUD admin consoles |
+| **Files as Single Source of Truth** | Gateway routes (`kong.yml`), container orchestration, service-call allowlists, and role vocabularies are generated from manifests via `pctl sync` and tracked in Git |
+| **Tiered Trust & Network Sandbox** | First-party services are trusted by source; third-party plugins are pinned by digest + Cosign and isolated in dedicated internal networks + private `plugin-pg` + Squid egress allowlists |
+| **Unified UI & Same-Origin SSO** | The platform console (`/platform/console/`) and service consoles share zero-dependency `pf-ui` Web Components (light/dark/system themes) and HttpOnly Cookie SSO — zero frontend token handling |
 
-## 2. Getting Started
+### System Architecture
 
-**Compose one-pager** (source build vs GHCR pull, ports, teardown, scale): [docs/docker-compose-quickstart.md](docs/docker-compose-quickstart.md).
+```mermaid
+flowchart TB
+    Client["Browsers / Mobile Apps / OpenAPI Partners"] -->|":18000 Single External Port"| GW["Kong Gateway (DB-less)<br/>L1 RS256 Auth · Redis Revocation · Rate Limit · AES-GCM Encryption"]
 
-### 2.1 One-command bootstrap (a clean machine with only Docker)
+    subgraph Core["core-net Platform Internal Network (Zero Exposed Service Ports)"]
+        Auth["auth Razor-Thin Base<br/>Users · Multi-Tenant · RS256/JWKS · Service Tokens"]
+        Console["console Unified Shell<br/>pf-ui Delivery · Start/Stop · Logs & Audit"]
+        Cap["12 First-Party Capability & Business Services (services/svc-*)<br/>Go / Rust / Python / PHP · Self-Described via service.yaml"]
+        Infra[("PostgreSQL (Isolated pf_* DB per Service)<br/>Redis · MinIO · Loki / Prometheus / Grafana")]
+    end
+
+    subgraph Sandbox["net-plugin-* Third-Party Plugin Sandbox"]
+        Plugin["Sandboxed Plugin Container<br/>Pinned by Digest + Cosign"]
+        PluginPG[("Dedicated plugin-pg")]
+        Egress["Squid Domain-Allowlist Proxy"]
+    end
+
+    GW --> Auth & Console & Cap
+    GW --> Plugin
+    Auth & Cap --> Infra
+    Plugin --> PluginPG & Egress
+```
+
+**Three Non-Negotiable Design Tenets**:
+1. **A Razor-Thin Base**: The only platform "base" is `auth` (users + multi-tenancy + RS256 JWT issuance/revocation + coarse roles, ≤1,000 lines of Go). File storage, notifications, AI gateway, role grants, etc. are all peer-level capability services with no special privileges.
+2. **The Contract Is the Interface**: A service's entire integration burden is verifying one mounted public key (`/pf/jwt.pub`); the platform's entire knowledge of a service is one `service.yaml` manifest.
+3. **No Gate, No Go-Live**: Every service and plugin must pass the `pctl check --e2e` contract-test trio (`401` without token / `200` with valid token / `401` with tampered token).
+
+---
+
+## 2. Quickstart
+
+### 2.1 One-Command Bootstrap (Docker Only)
 
 ```bash
-git clone --recurse-submodules git@github.com:platfarmai/platfarm.git platfarm && cd platfarm
-cp .env.example .env                          # defaults to the bundled database
+git clone --recurse-submodules https://github.com/platfarmai/platfarm.git platfarm && cd platfarm
+cp .env.example .env                          # defaults to bundled PostgreSQL, Redis, and MinIO
 docker compose --profile bundled-db --profile bundled-s3 up -d --build
 ```
 
-**Pre-built images (no `--build`):** download `pctl` from [Releases](https://github.com/platfarmai/pctl/releases), then `pctl init` + `deploy/compose.release.yml`. Guide: [docs/docker-compose-quickstart.md](docs/docker-compose-quickstart.md) Path B · [docs/consuming-images.md](docs/consuming-images.md).
+> **Pre-built Images (Path B, no Go toolchain needed)**: Download `pctl` from [pctl Releases](https://github.com/platfarmai/pctl/releases), run `pctl init`, and start `deploy/compose.release.yml`. See [Docker Compose Quickstart](docs/docker-compose-quickstart.md) and [Consuming Images](docs/consuming-images.md). To use external PostgreSQL/RDS or S3/OSS, update `.env` and omit the corresponding `--profile` flags.
 
-Verify (dev seed accounts `admin/admin123`, `alice/user123`):
+Verify the running stack (dev seed accounts: `admin / admin123`, `alice / user123`):
 
 ```bash
-# Log in and get a token pair
+# 1. Log in and obtain an access (2h) + refresh (30d) token pair
 curl -s -X POST http://localhost:18000/auth/login \
   -H "Content-Type: application/json" -d '{"Username":"admin","Password":"admin123"}'
 
-# Call a business service with the token; without it you get 401 at the gateway
+# 2. Call a protected service route (rejected with 401 at L1 gateway without a valid token)
 curl -s http://localhost:18000/api/demo/me -H "Authorization: Bearer <accessToken>"
 
-# Public routes need no token
+# 3. Public routes pass through without authentication
 curl -s http://localhost:18000/api/demo/public/ping
 ```
 
-Already have PostgreSQL (host instance / AWS RDS)? Set `DATABASE_URL` in `.env` (three modes documented in [.env.example](.env.example)) and drop `--profile bundled-db`. Likewise for object storage: external S3/OSS = set `S3_ENDPOINT`/`S3_PUBLIC_ENDPOINT` and drop `--profile bundled-s3` (only svc-file needs it).
-
-### 2.2 Build the platform CLI (once)
+### 2.2 Build `pctl` CLI (Once)
 
 ```bash
-git submodule update --init --recursive   # if clone was without --recurse-submodules
-cd tools/pctl && go build -o pctl . && cd ../..
-# Or download a release binary from https://github.com/platfarmai/pctl/releases
+git submodule update --init --recursive   # if cloned without --recurse-submodules
+go -C tools/pctl build -o pctl .          # use -o pctl.exe on Windows
 ```
 
-### 2.3 Add a first-party service (30 seconds)
+### 2.3 Add a Service in 30 Seconds (API or Full-Stack)
 
 ```bash
-./tools/pctl/pctl new svc-hello              # Go(gin) by default; --lang rust|py|php (see ADR #17)
-./tools/pctl/pctl sync                       # manifests → gateway config + orchestration
-docker compose up -d --build && docker compose restart gateway
-./tools/pctl/pctl check --e2e                # contract-test trio gate
+# 1. Scaffold a first-party service (Go + Gin by default; or --lang rust | py | php)
+./tools/pctl/pctl new svc-hello
+
+# 2. (Optional) Need a CRUD admin UI? Copy the Inertia + Vue 3 + pf-ui scaffold and pair with pform + pfinertia
+cp -r templates/web-inertia-vue services/svc-hello/web
+
+# 3. Sync manifests → stages SDKs and generates gateway routes + Compose orchestration
+./tools/pctl/pctl sync
+docker compose up -d --build svc-hello && docker compose restart gateway
+
+# 4. Run the in-container contract-test trio gate
+./tools/pctl/pctl check --e2e
 ```
 
-Tutorial: [docs/adding-a-service.md](docs/adding-a-service.md). Path B image deploy (no `services/` tree): [docs/adding-a-service-on-path-b.md](docs/adding-a-service-on-path-b.md). Reproduced-but-unfixed defects: [docs/known-issues.md](docs/known-issues.md).
+Guides: [Adding a Service](docs/adding-a-service.md) · [Inertia + Vue Admin Scaffold](templates/web-inertia-vue/README.md) · [Adding a Service on Path B](docs/adding-a-service-on-path-b.en.md).
 
-### 2.4 Try third-party login (mock provider, no external account needed)
+### 2.4 Unified Admin Console & Sandboxed Plugins
 
-```bash
-curl -sL http://localhost:18000/api/oauth/mock/authorize   # → {"exchangeCode": "..."}
-curl -s -X POST http://localhost:18000/api/oauth/exchange \
-  -H "Content-Type: application/json" -d '{"code":"<exchangeCode>"}'  # → token pair
-```
+- **Unified Admin Shell**: Open **`http://localhost:18000/platform/console/`** (or localhost debug port `http://localhost:18001`) and sign in with `admin / admin123` to inspect live service health, toggle services, tail container logs, review audit trails, and switch across embedded service consoles with seamless same-origin Cookie SSO.
+- **Try Mock OAuth Login (zero external setup)**:
+  ```bash
+  curl -sL http://localhost:18000/api/oauth/mock/authorize
+  curl -s -X POST http://localhost:18000/api/oauth/exchange \
+    -H "Content-Type: application/json" -d '{"code":"<exchangeCode>"}'
+  ```
+- **Sandboxed Third-Party Plugin Lifecycle**:
+  ```bash
+  ./tools/pctl/pctl install ./path/to/plugin/   # validate → isolated net → plugin DB → credentials → contract gate
+  ./tools/pctl/pctl disable|enable|uninstall svc-plugin-x [--purge]
+  ```
 
-For real GitHub login, set `GITHUB_CLIENT_ID/SECRET` in `.env` and use `/api/oauth/github/authorize`.
+---
 
-### 2.5 Install a third-party plugin (sandboxed)
+## 3. Built-In Capabilities & Full-Stack Ecosystem
 
-```bash
-./tools/pctl/pctl install ./path/to/plugin/   # directory with plugin.yaml (image delivery)
-# Automatic: validate → dedicated network → plugin DB provisioning → credentials → start → contract-test gate
-./tools/pctl/pctl disable|enable|uninstall svc-plugin-x [--purge]
-```
+### 3.1 Base & 12 First-Party Services
 
-Sandbox guarantee: a plugin's DNS world contains only the gateway and its own plugin-pg; platform services and the platform database are unreachable at the TCP level (verified in specs/changes/002).
+| Domain | Service ID | Mount Path | Stack / UI | Responsibility |
+| :--- | :--- | :--- | :--- | :--- |
+| **Identity Base** | `auth` | `/auth` | Go | Authentication, multi-tenancy, RS256 JWT issuance/rotation/Redis revocation, JWKS, service tokens |
+| **Identity & Access** | `svc-users` | `/api/users` | Go + Inertia Vue | Self-registration, email verification, password reset, TOTP 2FA, account center & user admin UI |
+| | `svc-oauth` | `/api/oauth` | Go | Federated login providers (GitHub / WeChat / local Mock OAuth) |
+| | `svc-grants` | `/api/grants` | Go + Inertia Vue | Centralized per-service business role assignment driven by manifest `roles` vocabularies |
+| **Core Capabilities** | `svc-file` | `/api/file` | Go | MinIO/S3 presigned upload/download, ownership checks, orphan sweeper, AES-GCM encrypted responses |
+| | `svc-notify` | `/api/notify` | Go + Inertia Vue | Unified email / webhook / inbox delivery via transactional outbox with exponential backoff |
+| | `svc-jobs` | `/api/jobs` | Go + Inertia Vue | Async job queue & Cron scheduler with SSRF-safe webhook callbacks and service-token signing |
+| | `svc-openapi` | `/api/openapi` | Go + Inertia Vue | Partner app credentials, scope enforcement, and Loki-backed daily quota metering |
+| | `svc-data` | `/api/data` | Go | Zero-code multi-dataset webhook ingestion (HMAC-SHA256) and OpenAPI record distribution |
+| | `svc-demo` | `/api/demo` | Python | Reference FastAPI service demonstrating public/protected routes, OpenAPI scopes, and inline UI |
+| **AI & Verticals** | `svc-ai` | `/api/ai` | Go + Inertia Vue | **AI Gateway**: two-way Anthropic ↔ OpenAI chat conversion, image generation proxy, virtual keys & token metering |
+| | `svc-gitpulse` | `/api/gitpulse` | Go + Inertia Vue | Git commit polling, engineering velocity trends, issue lead-time tracking & AI summaries |
+| | `svc-vision` | `/api/vision` | Go + Vue 3 | ONVIF/RTSP camera management, FFmpeg recording segments, HLS live streaming, alerts & S3 archival |
 
-### 2.6 Admin console
+### 3.2 Shared SDKs & Project Templates
 
-Starts with the base stack: **http://localhost:18001** (localhost only; log in with an admin account). Features: live service list, enable/disable (regenerates gateway config automatically), container logs, and an audit trail. Creation-type operations (new services / plugin installs) stay on the host CLI — the console is a read-only projection plus start/stop shell over `pctl`; files remain the single source of truth.
+| Module | Path | Description |
+| :--- | :--- | :--- |
+| **Go Auth SDK** | [`sdk/go/pfauth`](sdk/go/pfauth) | RS256 public-key verification, multi-key rotation, and On-Behalf-Of user extraction |
+| **Go ORM SDK** | [`sdk/go/pform`](sdk/go/pform) | GORM wrapper (seamless PostgreSQL + pure-Go in-memory SQLite for tests), dual SQL/AutoMigrate runner, generic `Repo[T]` |
+| **Go Inertia SDK** | [`sdk/go/pfinertia`](sdk/go/pfinertia) | Gin + Inertia.js server adapter, Vite manifest asset mounting, partial reloads, and HttpOnly flash messages |
+| **Observability & Crypto** | [`sdk/go/metrics`](sdk/go/metrics) · [`otelx`](sdk/go/otelx) · [`sdk/js`](sdk/js) | Prometheus metrics & OTLP tracing helpers; browser WebCrypto transparent decryptor (`pfInstallFetch`) |
+| **Polyglot Auth SDKs** | [`sdk/py`](sdk/py) · [`sdk/php`](sdk/php) · [`sdk/rust`](sdk/rust) | Canonical 6-step JWT verification libraries for Python, PHP, and Rust |
+| **Scaffolds & UI** | [`templates/`](templates) | `go` / `rust` / `py` / `php` service templates + [`web-inertia-vue`](templates/web-inertia-vue) / [`web-vue`](templates/web-vue) + built-in `pf-ui` kit |
 
-`GET http://localhost:18000/` returns a platform info index; unmatched paths return a platform-branded JSON 404.
+---
 
-## 3. Interface Goals (the platform contract)
+## 4. Platform Contract Reference
 
-The stable interface surface the platform promises. **Goal: services, plugins, and frontends that depend only on this section work with any platform version.**
+**Guarantee: Services, plugins, and frontends that depend solely on this contract work across platform versions.**
 
-### 3.1 Identity API (`/auth`)
+### 4.1 Identity API (`/auth`)
 
 | Endpoint | Purpose |
-|---|---|
-| `POST /auth/login` | username/password → access (2h) + refresh (30d) pair |
-| `POST /auth/refresh` | refresh rotation (old refresh token is revoked immediately) |
-| `POST /auth/logout` | revoke current token (optionally the refresh token too) |
-| `GET /auth/me` | current identity |
-| `GET /auth/.well-known/jwks.json` | RS256 public key (external verification / rotation) |
-| `POST /auth/service-token` | client_credentials → 5-minute service token (for services/plugins) |
-| `POST /internal/auth/*` | internal network only: external-login, bind-external, introspect |
+| :--- | :--- |
+| `POST /auth/login` | Username/password login → `access` (2h) + `refresh` (30d) pair (plus optional `dataKey` and `pf_access` SSO cookie) |
+| `POST /auth/refresh` | Refresh rotation (immediately revokes the consumed refresh token) |
+| `POST /auth/logout` | Revokes the active token (and optional refresh token) and clears SSO cookies |
+| `GET /auth/me` | Returns current authenticated identity |
+| `GET /auth/.well-known/jwks.json` | Publishes active and transitional RS256 public keys (JWKS) |
+| `POST /auth/service-token` | `client_credentials` → 5-minute service token for inter-service and plugin calls |
+| `POST /internal/auth/*` | Internal network only: `external-login`, `bind-external`, `introspect` |
 
-### 3.2 Token contract (a service's only integration burden)
+- **JWT Claims**: `tokenId / tokenType(access|refresh|service|app) / userId / username / role(admin|user) / tenantId / svc / scopes / iss="pf-auth"`.
+- **Service Verification Convention**: Read `Bearer` → verify RS256 signature against mounted `/pf/jwt.pub` → check `tokenType` → extract identity & `tenantId` → return `401` on any failure → propagate `X-Request-Id`. On-Behalf-Of (OBO) calls: `Authorization: Bearer <service token>` + `X-PF-User-Token: <user JWT>`.
 
-Claims: `tokenId / tokenType(access|refresh|service) / userId / username / role(admin|user) / tenantId / svc / scopes / iss="pf-auth"`.
+### 4.2 Service Manifest (`service.yaml` / `plugin.yaml`)
 
-Six-step service-side convention: read Bearer → **verify RS256 with the platform-mounted public key** (`/pf/jwt.pub`, not secret) → check `tokenType` → extract identity → any failure is 401 → propagate `X-Request-Id`. On-Behalf-Of calls between services: `Authorization: Bearer <service token>` + `X-PF-User-Token: <user JWT>`. All templates ship this logic built in.
+Self-describing service contract: `mount.path` (reserved prefixes `/auth /platform /internal /docs` are forbidden), `public_routes`, `admin_routes`, `limits.rate_per_minute`, `auth.accept_service_tokens`, `data.database` (`pf_` prefix enforced), `admin_ui`, `roles / exposes / calls / open_api`, `crypto.encrypt_response`. Third-party plugins add `trust / source.image+digest / permissions.egress / resources`. Full schema: [architecture-v2.md §3](docs/architecture-v2.md).
 
-### 3.3 Service manifest (`service.yaml` / `plugin.yaml`)
-
-The single contract a service declares and the platform consumes: `mount.path` (reserved prefixes `/auth /platform /internal /docs` are forbidden), `public_routes`, `limits.rate_per_minute`, `auth.accept_service_tokens`, `data.database` (own database, `pf_` prefix enforced). Third-party plugins add `trust / source.image+digest / permissions / resources`. Full schema: architecture-v2.md §3 + Appendix H.1.
-
-### 3.4 pctl command surface
+### 4.3 `pctl` Command Surface
 
 | Command | Purpose |
-|---|---|
-| `new <id> --lang go\|rust\|py\|php` | scaffold a first-party service (Go by default) |
-| `sync` | manifests → kong.yml + compose fragment (with RS256 key bootstrap) |
-| `check [--e2e]` | manifest validation + in-container contract tests |
-| `list` | service overview (trust/state/rate limits) |
-| `install / enable / disable / uninstall [--purge] / upgrade` | third-party plugin lifecycle |
-| `serve` | web console (runs in the console container) |
+| :--- | :--- |
+| `init [dir]` | Bootstrap Path B (image-only) directory: generates `.keys/` and minimal `gateway/kong.yml` |
+| `new <id> [--lang go\|rust\|py\|php]` | Scaffold a first-party service (Go default) and stage its language SDK |
+| `sync` | Validate manifests → generate `gateway/kong.yml`, `docker-compose.services.yml`, `docs/index.json` & stage `services/*/sdk/` |
+| `check [--e2e]` | Validate manifests & SDK drift; with `--e2e`, run contract tests inside live containers |
+| `list` | Inspect all services/plugins (trust tier, state, rate limits) |
+| `serve` | Run the admin console backend server (inside the `console` container) |
+| `install / enable / disable / uninstall [--purge] / upgrade` | Manage sandboxed third-party plugin lifecycle |
+| `market search / info / install / audit` | Search plugin marketplace, inspect permission scores, and audit revocations |
+| `backup [--schedule] / restore` | Snapshot and restore platform databases, keys, and plugin credentials |
+| `rotate-keys` | Rotate RS256 signing keys seamlessly (retains previous public keys in `.keys/jwks-extra`) |
+| `release list / deploy / rollback` | Track and roll back first-party service image digests |
 
-### 3.5 Gateway behavior promises
+---
 
-Single external port `18000`; invalid/missing tokens are rejected with 401 at L1; rate overruns get 429; public routes pass per manifest; `/internal/*` is never routed. Generated `gateway/kong.yml` and `docker-compose.services.yml` **must never be hand-edited** (the next sync overwrites them).
+## 5. Repository Layout & Platform Rules
 
-## 4. Repository Layout
-
+```text
+docker-compose.yml            Base stack (auth / console / postgres / redis / minio / observability)
+docker-compose.services.yml   [Generated] gateway + plugin-pg + all services & plugin sandbox networks
+gateway/kong.yml              [Generated] Kong declarative routes, JWT auth, rate limits & Lua plugins
+platform/auth/                The sole identity base (Go)
+platform/ui/                  Unified pf-ui design system (CSS tokens + Web Components + Tailwind utilities)
+sdk/                          Shared SDKs (go: pfauth/pform/pfinertia/metrics/otelx · js · py · php · rust)
+services/<id>/                First-party services (service.yaml + source + web/ + tests/contract/)
+templates/                    Polyglot service scaffolds (go/rust/py/php) & UI scaffolds (web-inertia-vue/web-vue)
+tools/pctl/                   Platform CLI & admin console server (Git submodule platfarmai/pctl)
+deploy/                       Release compose, Postgres init SQL, Grafana/Prometheus/Loki & K8s manifests
+specs/                        Change-proposal workflow (001 ~ 029)
+docs/                         Architecture ADRs, tutorials, UI specs & operations guides
 ```
-docker-compose.yml            base stack (auth / console / optional postgres, redis)
-docker-compose.services.yml   generated: gateway + plugin-pg + all services & plugin networks
-gateway/kong.yml              generated: gateway config
-platform/auth/                the auth base (Go)
-services/<id>/                services: service.yaml + code + tests/contract/
-templates/<lang>-service/     pctl new scaffolds (go / rust / py / php)
-tools/pctl/                   platform CLI (+ `serve` web console)
-specs/                        change-proposal workflow (platform contract changes require one)
-docs/                         architecture & tutorials
-.keys/ .env.plugins/          keys & plugin credentials (gitignored)
-```
 
-## 5. Platform Discipline (four hard rules)
-
-1. Generated files are never hand-edited; config changes = edit a manifest + `pctl sync`
-2. Every service connects only to its own database (`pf_` prefix); cross-service data goes through APIs
-3. A service that fails the contract-test trio (no token 401 / valid 200 / tampered 401) is not integrated
-4. Services must be stateless; state lives in their own DB or Redis leases (the precondition for `--scale`)
-
-## 6. Status & Roadmap
-
-Shipped: auth base (RS256+JWKS), gateway verification/rate limiting, the full pctl command set, third-party login (mock/GitHub), the third-party plugin sandbox, admin console, multi-replica Redis, four language templates, GHCR image release on `v*` tags, file service (svc-file + MinIO presigned transfer, specs/016), notification service (svc-notify outbox, specs/017), account self-service (register / TOTP / password reset, specs/018) with a public account-center UI + email verification (specs/021), migration convention (specs/015), platform-wide log pipeline + Grafana (specs/019), `pctl backup/restore` (specs/020), multi-tenant identity (specs/022), open-platform daily quota enforcement (specs/023), plugin egress domain allowlist (specs/024), gateway-level `calls` enforcement (specs/025), async job queue + cron (svc-jobs, specs/026), centralized role assignment (svc-grants, specs/027), the unified pf-ui kit (design tokens + Web Components, specs/028).
-
-Roadmap (Phase 4+ remainder: response encryption, SDK consolidation, key rotation, scheduled backup): architecture-v2.md §9. Plugin marketplace design: [docs/features/plugin-marketplace.md](docs/features/plugin-marketplace.md).
+**Four Hard Engineering Rules**:
+1. **Never hand-edit generated files**: Update `service.yaml` and run `pctl sync` (enforced by CI drift checks).
+2. **One service, one database**: Each service connects exclusively to its own `pf_*` database; cross-service data flows through APIs.
+3. **Contract-test trio is mandatory**: Any service failing no-token `401` / valid `200` / tampered `401` is rejected.
+4. **Stateless containers**: Persist state only in the service's own DB, S3, or Redis so any service can `--scale` horizontally.

@@ -1,8 +1,11 @@
 FROM rust:1-alpine AS build
-RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apk/repositories \
-    && apk add --no-cache musl-dev \
-    && printf '[source.crates-io]\nreplace-with = "tuna"\n[source.tuna]\nregistry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"\n' \
-       > "$CARGO_HOME/config.toml"
+ARG CN_MIRROR=1
+RUN if [ "$CN_MIRROR" = "1" ]; then \
+      sed -i 's/dl-cdn.alpinelinux.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apk/repositories; \
+      printf '[source.crates-io]\nreplace-with = "tuna"\n[source.tuna]\nregistry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"\n' \
+         > "$CARGO_HOME/config.toml"; \
+    fi \
+    && apk add --no-cache musl-dev
 WORKDIR /src
 COPY . .
 RUN cargo build --release --bins

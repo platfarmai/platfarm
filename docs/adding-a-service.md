@@ -9,18 +9,20 @@
 ### 1. 生成骨架
 
 ```bash
-./tools/pctl/pctl.exe new svc-<name> --lang py
+# 默认生成 Go (Gin + pfauth SDK) 骨架；可选 --lang rust | py | php
+./tools/pctl/pctl.exe new svc-<name>
 ```
 
-产出 `services/svc-<name>/`：
+以默认 Go 骨架为例，产出 `services/svc-<name>/`：
 
 | 文件 | 作用 |
 |---|---|
-| `service.yaml` | 服务清单：挂载点、公开路由、限流、环境变量声明（平台唯一读取的契约） |
-| `main.py` | FastAPI 骨架，内置六步验签中间件（`identity()`）与 `/me` `/public/ping` 示例路由 |
-| `Dockerfile` | alpine + python3（模板自包含；平台不另发 language runtime 镜像） |
-| `tests/contract/contract_test.py` | 契约测试三件套，`pctl check --e2e` 在容器内执行 |
-| `openapi.yaml` | 接口契约，pctl sync 聚合到网关 `/docs`（规划中） |
+| `service.yaml` | 服务清单：挂载点、公开路由、限流、数据库与环境变量声明（平台唯一读取的契约） |
+| `main.go` + `go.mod` | Gin 骨架，内置 `sdk/go/pfauth` RS256 六步验签中间件、OBO 提取与 `/me` `/public/ping` 路由 |
+| `Dockerfile` | 多阶段构建（Go 静态编译 + Alpine 运行镜像，内置契约测试二进制） |
+| `tests/contract/main.go` | 契约测试三件套，`pctl check --e2e` 在容器内执行 |
+
+> **需要带 CRUD 管理后台的全栈服务？** 直接将 [`templates/web-inertia-vue/`](../templates/web-inertia-vue/README.md) 拷贝到 `services/svc-<name>/web/`，并在 Go 服务端引入 `github.com/platfarmai/sdk/go/pform`（GORM + 双轨迁移 + 泛型仓储）与 `github.com/platfarmai/sdk/go/pfinertia`（Gin + Inertia.js 适配器），即可零重复状态管理交付统一 `pf-ui` 风格的后台。
 
 ### 2. 写业务
 

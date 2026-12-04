@@ -2,7 +2,7 @@
 
 [English](admin-shell.md) | [简体中文](admin-shell.zh-CN.md)
 
-状态：设计。实施时走 platfarm + pctl 的 `specs/006`。
+状态：已落地（见 `specs/changes/006-admin-shell`）。
 
 ## 要解决什么
 

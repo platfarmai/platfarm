@@ -1,6 +1,6 @@
 # 服务 UI 用 Vue / React 的约定
 
-结论：可行，svc-users 和 svc-openapi 已经是 Vue 3 + Vite。平台只认 HTTP + 同源 Cookie + `service.yaml`，前端框架是服务容器内部的实现细节。本文约定"用的时候守住哪几条线"。
+结论：完全可行且已全面落地。第一方 Go 服务管理后台首选 **Inertia.js + Vue 3 + Vite + `pf-ui`**（服务端配对 `sdk/go/pfinertia` 与 `sdk/go/pform`，`svc-ai`、`svc-grants`、`svc-jobs`、`svc-notify`、`svc-openapi`、`svc-users`、`svc-gitpulse` 均已迁移）。平台只认 HTTP + 同源 Cookie + `service.yaml`，前端框架是服务容器内部的实现细节。本文约定"用的时候守住哪几条线"。
 
 ## 硬约束（框架无关，违反即打回）
 
@@ -15,23 +15,24 @@
 - SSR、CDN 依赖、独立前端域名。
 - React 18 及以下：pf-* 自定义元素的 CustomEvent（如 `pf-change`）要手写 ref + addEventListener，成本高。要用 React 必须 ≥19（原生支持 custom elements）。
 
-## 框架适配
+## 框架与官方模板适配
 
-- **Vue 3（首选）**：`compilerOptions.isCustomElement: tag => tag.startsWith("pf-")`，事件直接 `@pf-change`。参考 `services/svc-users/web/`（vite base 设为挂载子路径，`credentials: "same-origin"` 的 fetch helper）。
-- **React ≥19**：custom elements 属性/事件可用；建议为 `pf-change` 类事件封一个几行的 hook。
+- **Inertia.js + Vue 3（Go 服务 CRUD 后台首推）**：直接拷贝 [`templates/web-inertia-vue/`](../templates/web-inertia-vue/README.md) 至 `services/<id>/web/`，服务端使用 `sdk/go/pfinertia` 直接渲染 Vue 组件 Props、局部重载（Partial Reload）与一次性 HttpOnly Flash，免去手写冗余 REST 状态同步代码。
+- **Vue 3 纯 SPA（备选）**：参考 [`templates/web-vue/`](../templates/web-vue/README.md)，已预置 `isCustomElement: tag => tag.startsWith("pf-")`、挂载子路径 `base` 与 `credentials: "same-origin"` 请求封装。
+- **React ≥19**：custom elements 属性/事件原生可用；建议为 `pf-change` 类事件封一个几行的 hook。
 
 ## 已评估：fast-crud（2026-10，v1.29.0，结论=暂不引入）
 
 CRUD 框架 [fast-crud](https://github.com/fast-crud/fast-crud) 结构上必须四选一 UI 适配器（ui-element / ui-antdv / ui-antdv4 / ui-naive），分别绑死 Element Plus / AntDV / Naive UI；无 headless 模式，主题透传底层库、不吃 pf 令牌——引入即违反"第二套组件库"反模式。自写 pf-ui 适配器需实现 `UiInterface` 约 55 个组件绑定（Element 参考实现 1100+ 行），且 pf-ui 缺 datePicker/cascader/upload 等组件，成本多周级，不值。
 
-例外通道：将来出现重表单大后台，可在**单个服务内封闭**引入 Naive UI + fast-crud（令牌尽量映射 `--pf-*`），在该服务文档里说明理由；禁止扩散到其他首方服务。
+例外通道：将来出现重表单或复杂多媒体大后台，可在**单个服务内封闭**引入第三方组件库（如存量移植的 `svc-vision` 视频监控服务在内部封闭使用了 Element Plus + ECharts），并在该服务内自担样式边界；禁止扩散到其他首方通用服务。
 
 ## 什么时候不用框架
 
 1–2 屏的页面（账号中心、svc-demo 后台这类）用 vanilla + pf-ui 组件：没有构建链、改完即生效。经验阈值：有列表 + 表单 + 多视图状态流转的 CRUD 后台才值得上 Vue；一屏静态内容上框架是负资产。
 
-## 后续增量（规划，未做）
+## 已落地的脚手架与开发体验
 
-- `templates/web-vue/` 参考目录或 `pctl new --ui vue`：index.html 引平台三件、vite.config 配好 base / isCustomElement、api helper。现在新服务靠手抄 svc-users，能用但容易漏配。
-- 开发期代理：vite `server.proxy` 把 `/api` `/auth` `/platform` 代理到 `localhost:18000`，开发时登录一次网关、热更新照常。这是目前最大的 DX 空洞（现在改一行 Vue 要重建镜像才能看效果）。
-- 第三方插件政策不变：不强制 pf-ui，但文档说明可以引同一份；其 UI 同样必须从自己容器、自己挂载路径下发。
+- **双前端模板已就绪**：[`templates/web-inertia-vue/`](../templates/web-inertia-vue/README.md)（Inertia + Vue 3 全栈模板）与 [`templates/web-vue/`](../templates/web-vue/README.md)（纯 Vue 3 SPA 模板）均已内置 `pf-ui` 引入与 Vite 配置。
+- **本地开发热更新代理**：模板 `vite.config.js` 已预配 `server.proxy` 将 `/api`、`/auth`、`/platform` 转发至 `http://localhost:18000`，本地登录一次网关即可直接享受 Vite HMR 热更新，无需反复重打容器镜像。
+- **第三方插件政策不变**：不强制 `pf-ui`，但文档引导可直接同源引用 `/platform/ui/v1/*`；其 UI 同样必须从插件自身容器、自身挂载路径下发。

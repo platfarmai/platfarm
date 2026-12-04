@@ -1,8 +1,10 @@
 FROM golang:1.26.10-alpine AS build
+ARG CN_MIRROR=1
 WORKDIR /src
-ENV GOPROXY="https://goproxy.cn|https://proxy.golang.org|direct"
+ENV GOTOOLCHAIN=auto
 COPY . .
-RUN go mod tidy \
+RUN if [ "$CN_MIRROR" = "1" ]; then export GOPROXY="https://goproxy.cn|https://proxy.golang.org|direct"; fi \
+    && go mod tidy \
     && CGO_ENABLED=0 go build -o /out/server . \
     && CGO_ENABLED=0 go build -o /out/contract-test ./tests/contract
 

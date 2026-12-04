@@ -1,10 +1,10 @@
 # 路径 B（镜像部署）上挂第一方服务
 
-[English](adding-a-service-on-path-b.md) · 本文记录生产环境把 `services/svc-*` 接到 `deploy/compose.release.yml` 时踩过的坑。源码仓接入仍看 [adding-a-service.md](adding-a-service.md)。
+[English](adding-a-service-on-path-b.en.md) · 本文记录生产环境把 `services/svc-*` 接到 `deploy/compose.release.yml` 时踩过的坑。源码仓接入仍看 [adding-a-service.md](adding-a-service.md)。
 
 > **pctl 已内置支持（推荐先看这一节）**
 >
-> 在运行目录的 `.env` 里加一行，`pctl sync` 就能扫到放在别处的插件清单，自动生成 Kong 路由与 compose 片段，不必再手改 `gateway/kong.yml`：
+> 在运行目录的 `.env` 里加一行，`pctl sync` 就能扫到放在别处的插件清单，自动生成可用的 `gateway/kong.yml` 路由与 compose 片段，无需手改配置：
 >
 > ```bash
 > PF_SERVICES_DIR=_src/services
@@ -17,11 +17,7 @@
 > - **健康检查默认不依赖 `wget`**，改用 PID 1 存活检查，精简 Alpine / distroless 镜像都能通过。需要真正的就绪探测时在清单里写 `runtime.healthcheck: http`（要求镜像自带 wget），不想要探活写 `none`。
 > - **环境变量支持服务专属覆盖**：`${SVC_ADS_DATABASE_URL:-${DATABASE_URL}}`。给插件配独立数据库时只需在 `.env` 写 `SVC_ADS_DATABASE_URL=...`，**不会影响 auth**。
 >
-> **⚠️ 网关配置仍需手工维护**：`pctl sync` 生成的 `docker-compose.services.yml` 可直接使用，
-> 但生成的 `gateway/kong.yml` 目前会因多个 `pre-function` 插件主键冲突而让 Kong 启动失败
-> （见 [known-issues.md](known-issues.md) PF-001）。接入时请沿用手工维护的 kong.yml。
->
-> 下面保留手工接法，供不想改 `.env` 或需要完全掌控的场景参考。
+> 下面保留多 Compose 文件显式接法，供不想改 `.env` 或需要完全手动编排的场景参考。
 
 路径 B 的运行目录（例如 `platfarm-run/`）**只有** `compose.yml`（从 `deploy/compose.release.yml` 拷来）、`.env`、`.keys/`、`gateway/kong.yml`。它：
 

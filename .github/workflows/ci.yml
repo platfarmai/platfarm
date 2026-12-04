@@ -7,8 +7,8 @@ on:
     branches: [main, develop]
 
 jobs:
-  go:
-    name: Go 构建与清单校验
+  verify:
+    name: 契约校验与全仓单测
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,34 +21,109 @@ jobs:
           cache-dependency-path: |
             platform/auth/go.sum
             tools/pctl/go.sum
+            sdk/go/*/go.sum
+            services/*/go.sum
 
-      - name: auth 底座 vet + build
-        working-directory: platform/auth
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: pctl 编译、单测与服务清单校验
         run: |
-          go mod tidy
-          go vet ./...
-          CGO_ENABLED=0 go build -o /dev/null .
+          go -C tools/pctl vet ./...
+          go -C tools/pctl test ./...
+          go -C tools/pctl build -o pctl .
+          ./tools/pctl/pctl check
 
-      - name: pctl vet + build (submodule platfarmai/pctl)
-        working-directory: tools/pctl
+      - name: 同步 SDK 并校验编排生成物无漂移
         run: |
-          go mod tidy
-          go vet ./...
-          go build -o pctl .
+          cp .env.example .env
+          ./tools/pctl/pctl sync
+          git diff --exit-code docker-compose.services.yml docs/index.json
 
-      - name: 服务清单校验（pctl check）
-        run: ./tools/pctl/pctl check
+      - name: auth 底座与多语言共享 SDK 单测
+        run: |
+          go -C platform/auth vet ./...
+          CGO_ENABLED=0 go -C platform/auth build -o /dev/null .
+          for mod in sdk/go/*/; do
+            echo "=== SDK: ${mod} ==="
+            go -C "$mod" vet ./...
+            go -C "$mod" test ./...
+          done
+          node --test sdk/js/pf-crypto.test.js
+
+      - name: 全部 Go 业务服务 vet + 构建 + 单测
+        run: |
+          for svc in services/*/; do
+            [ -f "${svc}go.mod" ] || continue
+            echo "=== Service: ${svc} ==="
+            go -C "$svc" vet ./...
+            CGO_ENABLED=0 go -C "$svc" build -o /dev/null .
+            if [ -d "${svc}tests/contract" ] && ls "${svc}tests/contract/"*.go >/dev/null 2>&1; then
+              CGO_ENABLED=0 go -C "$svc" build -o /dev/null ./tests/contract
+            fi
+            go -C "$svc" test ./...
+          done
 
   docker:
-    name: 镜像构建
+    name: 变更镜像增量构建
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           submodules: recursive
 
-      - name: 准备环境文件
-        run: cp .env.example .env
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.10"
+          cache-dependency-path: tools/pctl/go.sum
 
-      - name: 构建全部镜像
-        run: docker compose build
+      - uses: docker/setup-buildx-action@v3
+
+      - name: 识别变更服务并增量构建镜像
+        run: |
+          cp .env.example .env
+          go -C tools/pctl build -o pctl .
+          ./tools/pctl/pctl sync
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="origin/${{ github.base_ref }}"
+            changed=$(git diff --name-only "${BASE_SHA}...HEAD" || true)
+          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}" 2>/dev/null; then
+            changed=$(git diff --name-only "${{ github.event.before }}..${{ github.sha }}" || true)
+          else
+            changed=$(git diff --name-only HEAD~1..HEAD 2>/dev/null || true)
+          fi
+
+          echo "变更文件列表："
+          echo "$changed"
+
+          declare -A target_map=()
+          if echo "$changed" | grep -qE '^platform/auth/'; then
+            target_map[auth]=1
+          fi
+          if echo "$changed" | grep -qE '^tools/pctl/'; then
+            target_map[console]=1
+          fi
+          for d in services/*/; do
+            [ -f "${d}Dockerfile" ] || continue
+            svc=$(basename "$d")
+            if echo "$changed" | grep -qE "^services/${svc}/"; then
+              target_map["$svc"]=1
+            fi
+          done
+          # 若共享 Go SDK 变更而未触发具体服务构建，抽样构建 svc-grants 验证容器内 SDK 打包链路
+          if echo "$changed" | grep -qE '^sdk/go/' && [ ${#target_map[@]} -eq 0 ]; then
+            target_map[svc-grants]=1
+          fi
+
+          targets=("${!target_map[@]}")
+          if [ ${#targets[@]} -eq 0 ]; then
+            echo "本次提交未涉及镜像构建目录，跳过 Docker 构建。"
+            exit 0
+          fi
+
+          echo "开始增量构建镜像: ${targets[*]}"
+          docker compose build --build-arg CN_MIRROR=0 "${targets[@]}"
