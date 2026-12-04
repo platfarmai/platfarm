@@ -435,3 +435,149 @@ func TestExternalRedirectAllowlistHMACAndAESGCMAndTicketMode(t *testing.T) {
 		t.Fatalf("expected 401 on ticket replay, got %d", vReplayW.Code)
 	}
 }
+
+func TestProfileAvatarExtraErrorRedirectAndJSONTokenStyle(t *testing.T) {
+	t.Setenv("OAUTH_SECRET_KEY", "test-secret-key-for-avatar-and-json-token")
+	t.Setenv("SELF_URL", "http://platfarm.test")
+	authOverride := stubAdminAuth(t)
+	defer authOverride()
+
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/discord/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "dc-tok"})
+		case "/discord/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":            "99887766",
+				"username":      "gamer01",
+				"global_name":   "Gamer Zero",
+				"discriminator": "0001",
+				"avatar":        "a_hash123",
+				"email":         "gamer01@test.gg",
+			})
+		case "/wallet/token":
+			if !strings.Contains(r.Header.Get("Content-Type"), "application/json") {
+				w.WriteHeader(http.StatusUnsupportedMediaType)
+				return
+			}
+			// Non-standard nested token envelope
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"access_token": "w-tok-1"},
+			})
+		case "/wallet/userinfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"sub":            "wallet-sub-42",
+					"username":       "sol_user",
+					"avatar":         "https://cdn.example.com/u/42.png",
+					"wallet_address": "0xAbCd1234",
+					"wallet_type":    "evm",
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockUpstream.Close()
+
+	db := openTestOAuthDB(t)
+	r := newRouter(db)
+
+	// 1. Configure Discord & custom JSON-token OAuth2 provider + broker client
+	putJSON := func(path string, body map[string]any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPut, path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("PUT %s failed: %d %s", path, w.Code, w.Body.String())
+		}
+		return w
+	}
+	putJSON("/api/oauth/admin/providers/discord", map[string]any{
+		"driver": "discord", "displayName": "Discord", "enabled": true,
+		"clientId": "dc-id", "clientSecret": "dc-sec",
+		"authUrl": mockUpstream.URL + "/discord/auth", "tokenUrl": mockUpstream.URL + "/discord/token",
+		"userInfoUrl": mockUpstream.URL + "/discord/me",
+	})
+	putJSON("/api/oauth/admin/providers/walletgw", map[string]any{
+		"driver": "oauth2", "displayName": "WalletGW", "enabled": true,
+		"clientId": "wg-id", "clientSecret": "wg-sec", "authStyle": "json",
+		"authUrl": mockUpstream.URL + "/wallet/auth", "tokenUrl": mockUpstream.URL + "/wallet/token",
+		"userInfoUrl": mockUpstream.URL + "/wallet/userinfo",
+	})
+	clW := putJSON("/api/oauth/admin/clients/gametrade", map[string]any{
+		"name": "GameTrade", "enabled": true,
+		"allowedRedirects":  "https://www.clearfell.gg/auth/callback",
+		"allowedProviders":  "discord,walletgw",
+		"encryptPayload":    true,
+		"deliveryMode":      "payload",
+		"issuePlatformUser": false,
+	})
+	var clResp struct {
+		GeneratedSecret string `json:"generatedSecret"`
+	}
+	_ = json.Unmarshal(clW.Body.Bytes(), &clResp)
+
+	// 2. Discord callback includes CDN avatar URL, username, avatarHash, and discriminator
+	wA := httptest.NewRecorder()
+	r.ServeHTTP(wA, httptest.NewRequest(http.MethodGet,
+		"/api/oauth/discord/authorize?client_id=gametrade&ext_state=bind:1&redirect_uri="+url.QueryEscape("https://www.clearfell.gg/auth/callback"), nil))
+	uA, _ := url.Parse(wA.Header().Get("Location"))
+	wCb := httptest.NewRecorder()
+	r.ServeHTTP(wCb, httptest.NewRequest(http.MethodGet, "/api/oauth/discord/callback?code=c1&state="+url.QueryEscape(uA.Query().Get("state")), nil))
+	if wCb.Code != http.StatusFound {
+		t.Fatalf("discord cb got %d %s", wCb.Code, wCb.Body.String())
+	}
+	fURL, _ := url.Parse(wCb.Header().Get("Location"))
+	fq := fURL.Query()
+	assertion, err := verifyAndDecodeAssertion(clResp.GeneratedSecret, fq.Get("pf_client"), fq.Get("pf_ts"), fq.Get("pf_nonce"), fq.Get("pf_enc"), fq.Get("pf_payload"), fq.Get("pf_sig"), 300)
+	if err != nil {
+		t.Fatalf("verify discord assertion: %v", err)
+	}
+	if assertion.Username != "gamer01" || assertion.Avatar != "https://cdn.discordapp.com/avatars/99887766/a_hash123.png" {
+		t.Fatalf("missing username/avatar: %+v", assertion)
+	}
+	if assertion.Extra["discriminator"] != "0001" || assertion.Extra["avatarHash"] != "a_hash123" {
+		t.Fatalf("missing discord extra fields: %+v", assertion.Extra)
+	}
+
+	// 3. Upstream cancellation (?error=access_denied) redirects cleanly back to allowlisted redirect_uri
+	wCancelA := httptest.NewRecorder()
+	r.ServeHTTP(wCancelA, httptest.NewRequest(http.MethodGet,
+		"/api/oauth/discord/authorize?client_id=gametrade&ext_state=st-cancel&redirect_uri="+url.QueryEscape("https://www.clearfell.gg/auth/callback"), nil))
+	uCancelA, _ := url.Parse(wCancelA.Header().Get("Location"))
+	wCancelCb := httptest.NewRecorder()
+	r.ServeHTTP(wCancelCb, httptest.NewRequest(http.MethodGet,
+		"/api/oauth/discord/callback?error=access_denied&error_description=user+cancelled&state="+url.QueryEscape(uCancelA.Query().Get("state")), nil))
+	if wCancelCb.Code != http.StatusFound {
+		t.Fatalf("cancel callback want 302, got %d %s", wCancelCb.Code, wCancelCb.Body.String())
+	}
+	cURL, _ := url.Parse(wCancelCb.Header().Get("Location"))
+	if cURL.Host != "www.clearfell.gg" || cURL.Query().Get("error") != "access_denied" || cURL.Query().Get("state") != "st-cancel" {
+		t.Fatalf("unexpected cancel redirect: %s", cURL.String())
+	}
+
+	// 4. Custom JSON-token provider with nested data.access_token and wallet extra claims
+	wWA := httptest.NewRecorder()
+	r.ServeHTTP(wWA, httptest.NewRequest(http.MethodGet,
+		"/api/oauth/walletgw/authorize?client_id=gametrade&redirect_uri="+url.QueryEscape("https://www.clearfell.gg/auth/callback"), nil))
+	uWA, _ := url.Parse(wWA.Header().Get("Location"))
+	wWCb := httptest.NewRecorder()
+	r.ServeHTTP(wWCb, httptest.NewRequest(http.MethodGet, "/api/oauth/walletgw/callback?code=w1&state="+url.QueryEscape(uWA.Query().Get("state")), nil))
+	if wWCb.Code != http.StatusFound {
+		t.Fatalf("walletgw cb got %d %s", wWCb.Code, wWCb.Body.String())
+	}
+	wfURL, _ := url.Parse(wWCb.Header().Get("Location"))
+	wq := wfURL.Query()
+	wAssert, err := verifyAndDecodeAssertion(clResp.GeneratedSecret, wq.Get("pf_client"), wq.Get("pf_ts"), wq.Get("pf_nonce"), wq.Get("pf_enc"), wq.Get("pf_payload"), wq.Get("pf_sig"), 300)
+	if err != nil {
+		t.Fatalf("verify walletgw assertion: %v", err)
+	}
+	if wAssert.Subject != "wallet-sub-42" || wAssert.Avatar != "https://cdn.example.com/u/42.png" || wAssert.Extra["wallet_address"] != "0xAbCd1234" {
+		t.Fatalf("unexpected walletgw assertion: %+v", wAssert)
+	}
+}

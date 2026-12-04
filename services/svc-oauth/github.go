@@ -113,10 +113,11 @@ func (p *githubProvider) Callback(code string) (*ExternalProfile, error) {
 	}
 	defer uresp.Body.Close()
 	var u struct {
-		ID    int64  `json:"id"`
-		Login string `json:"login"`
-		Name  string `json:"name"`
-		Email string `json:"email"`
+		ID        int64  `json:"id"`
+		Login     string `json:"login"`
+		Name      string `json:"name"`
+		Email     string `json:"email"`
+		AvatarURL string `json:"avatar_url"`
 	}
 	if err := json.NewDecoder(uresp.Body).Decode(&u); err != nil {
 		return nil, fmt.Errorf("github user decode: %w", err)
@@ -132,6 +133,8 @@ func (p *githubProvider) Callback(code string) (*ExternalProfile, error) {
 		Provider:    p.ID(),
 		Subject:     fmt.Sprintf("%d", u.ID),
 		DisplayName: display,
+		Username:    u.Login,
 		Email:       u.Email,
+		Avatar:      u.AvatarURL,
 	}, nil
 }

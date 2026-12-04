@@ -41,15 +41,18 @@ func (OAuthClientRow) TableName() string {
 
 // ExternalAssertion 传递给第三方回调站点的已认证身份载荷。
 type ExternalAssertion struct {
-	ClientID     string `json:"clientId"`
-	Provider     string `json:"provider"`
-	Subject      string `json:"subject"`
-	DisplayName  string `json:"displayName"`
-	Email        string `json:"email,omitempty"`
-	State        string `json:"state,omitempty"`
-	ExchangeCode string `json:"exchangeCode,omitempty"`
-	IssuedAt     int64  `json:"iat"`
-	ExpiresAt    int64  `json:"exp"`
+	ClientID     string         `json:"clientId"`
+	Provider     string         `json:"provider"`
+	Subject      string         `json:"subject"`
+	DisplayName  string         `json:"displayName"`
+	Username     string         `json:"username,omitempty"`
+	Email        string         `json:"email,omitempty"`
+	Avatar       string         `json:"avatar,omitempty"`
+	Extra        map[string]any `json:"extra,omitempty"`
+	State        string         `json:"state,omitempty"`
+	ExchangeCode string         `json:"exchangeCode,omitempty"`
+	IssuedAt     int64          `json:"iat"`
+	ExpiresAt    int64          `json:"exp"`
 }
 
 func generateSigningSecretHex() (string, error) {

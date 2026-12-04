@@ -44,19 +44,22 @@ func buildDriverFromRow(row OAuthProviderRow, secret string) (Provider, error) {
 			scopes = "openid email profile"
 		}
 		return &standardOAuth2Provider{
-			id:          row.ID,
-			clientID:    strings.TrimSpace(row.ClientID),
-			secret:      strings.TrimSpace(secret),
-			scopes:      scopes,
-			authURL:     firstNonEmpty(row.AuthURL, "https://accounts.google.com/o/oauth2/v2/auth"),
-			tokenURL:    firstNonEmpty(row.TokenURL, "https://oauth2.googleapis.com/token"),
-			userInfoURL: firstNonEmpty(row.UserInfoURL, "https://openidconnect.googleapis.com/v1/userinfo"),
-			idFields:    splitCSVOrDefault(row.IDField, "sub", "id"),
-			nameFields:  splitCSVOrDefault(row.NameField, "name", "email", "given_name"),
-			emailFields: splitCSVOrDefault(row.EmailField, "email"),
-			useProxy:    firstNonEmpty(row.UseProxy, "auto"),
-			authStyle:   "post",
-			extraAuth:   map[string]string{"access_type": "online"},
+			id:             row.ID,
+			driver:         "google",
+			clientID:       strings.TrimSpace(row.ClientID),
+			secret:         strings.TrimSpace(secret),
+			scopes:         scopes,
+			authURL:        firstNonEmpty(row.AuthURL, "https://accounts.google.com/o/oauth2/v2/auth"),
+			tokenURL:       firstNonEmpty(row.TokenURL, "https://oauth2.googleapis.com/token"),
+			userInfoURL:    firstNonEmpty(row.UserInfoURL, "https://openidconnect.googleapis.com/v1/userinfo"),
+			idFields:       splitCSVOrDefault(row.IDField, "sub", "id"),
+			nameFields:     splitCSVOrDefault(row.NameField, "name", "email", "given_name"),
+			usernameFields: []string{"email", "name"},
+			emailFields:    splitCSVOrDefault(row.EmailField, "email"),
+			avatarFields:   []string{"picture", "avatar", "avatar_url"},
+			useProxy:       firstNonEmpty(row.UseProxy, "auto"),
+			authStyle:      firstNonEmpty(row.AuthStyle, "post"),
+			extraAuth:      map[string]string{"access_type": "online", "prompt": "select_account"},
 		}, nil
 	case "discord":
 		scopes := strings.TrimSpace(row.Scopes)
@@ -64,19 +67,22 @@ func buildDriverFromRow(row OAuthProviderRow, secret string) (Provider, error) {
 			scopes = "identify email"
 		}
 		return &standardOAuth2Provider{
-			id:          row.ID,
-			clientID:    strings.TrimSpace(row.ClientID),
-			secret:      strings.TrimSpace(secret),
-			scopes:      scopes,
-			authURL:     firstNonEmpty(row.AuthURL, "https://discord.com/api/oauth2/authorize"),
-			tokenURL:    firstNonEmpty(row.TokenURL, "https://discord.com/api/oauth2/token"),
-			userInfoURL: firstNonEmpty(row.UserInfoURL, "https://discord.com/api/users/@me"),
-			idFields:    splitCSVOrDefault(row.IDField, "id"),
-			nameFields:  splitCSVOrDefault(row.NameField, "global_name", "username"),
-			emailFields: splitCSVOrDefault(row.EmailField, "email"),
-			useProxy:    firstNonEmpty(row.UseProxy, "auto"),
-			authStyle:   "post",
-			extraAuth:   map[string]string{"prompt": "none"},
+			id:             row.ID,
+			driver:         "discord",
+			clientID:       strings.TrimSpace(row.ClientID),
+			secret:         strings.TrimSpace(secret),
+			scopes:         scopes,
+			authURL:        firstNonEmpty(row.AuthURL, "https://discord.com/api/oauth2/authorize"),
+			tokenURL:       firstNonEmpty(row.TokenURL, "https://discord.com/api/oauth2/token"),
+			userInfoURL:    firstNonEmpty(row.UserInfoURL, "https://discord.com/api/users/@me"),
+			idFields:       splitCSVOrDefault(row.IDField, "id"),
+			nameFields:     splitCSVOrDefault(row.NameField, "global_name", "username"),
+			usernameFields: []string{"username"},
+			emailFields:    splitCSVOrDefault(row.EmailField, "email"),
+			avatarFields:   []string{"avatar"},
+			useProxy:       firstNonEmpty(row.UseProxy, "auto"),
+			authStyle:      firstNonEmpty(row.AuthStyle, "post"),
+			extraAuth:      map[string]string{"prompt": "none"},
 		}, nil
 	case "feishu":
 		return &feishuProvider{
@@ -91,20 +97,23 @@ func buildDriverFromRow(row OAuthProviderRow, secret string) (Provider, error) {
 		}, nil
 	case "oidc", "oauth2":
 		return &standardOAuth2Provider{
-			id:          row.ID,
-			isOIDC:      strings.EqualFold(row.Driver, "oidc"),
-			issuerURL:   strings.TrimRight(strings.TrimSpace(row.IssuerURL), "/"),
-			clientID:    strings.TrimSpace(row.ClientID),
-			secret:      strings.TrimSpace(secret),
-			scopes:      firstNonEmpty(row.Scopes, "openid profile email"),
-			authURL:     strings.TrimSpace(row.AuthURL),
-			tokenURL:    strings.TrimSpace(row.TokenURL),
-			userInfoURL: strings.TrimSpace(row.UserInfoURL),
-			idFields:    splitCSVOrDefault(row.IDField, "sub", "id", "user_id", "uid", "data.id", "data.sub"),
-			nameFields:  splitCSVOrDefault(row.NameField, "name", "preferred_username", "global_name", "username", "login", "nickname", "email", "data.name", "data.username"),
-			emailFields: splitCSVOrDefault(row.EmailField, "email", "data.email"),
-			useProxy:    firstNonEmpty(row.UseProxy, "auto"),
-			authStyle:   firstNonEmpty(row.AuthStyle, "post"),
+			id:             row.ID,
+			driver:         strings.ToLower(strings.TrimSpace(row.Driver)),
+			isOIDC:         strings.EqualFold(row.Driver, "oidc"),
+			issuerURL:      strings.TrimRight(strings.TrimSpace(row.IssuerURL), "/"),
+			clientID:       strings.TrimSpace(row.ClientID),
+			secret:         strings.TrimSpace(secret),
+			scopes:         firstNonEmpty(row.Scopes, "openid profile email"),
+			authURL:        strings.TrimSpace(row.AuthURL),
+			tokenURL:       strings.TrimSpace(row.TokenURL),
+			userInfoURL:    strings.TrimSpace(row.UserInfoURL),
+			idFields:       splitCSVOrDefault(row.IDField, "sub", "id", "user_id", "uid", "data.sub", "data.id", "data.user_id"),
+			nameFields:     splitCSVOrDefault(row.NameField, "name", "preferred_username", "global_name", "username", "login", "nickname", "email", "data.name", "data.username", "data.nickname"),
+			usernameFields: []string{"preferred_username", "username", "login", "nickname", "data.username", "data.nickname"},
+			emailFields:    splitCSVOrDefault(row.EmailField, "email", "data.email"),
+			avatarFields:   []string{"picture", "avatar", "avatar_url", "data.picture", "data.avatar", "data.avatar_url"},
+			useProxy:       firstNonEmpty(row.UseProxy, "auto"),
+			authStyle:      firstNonEmpty(row.AuthStyle, "post"),
 		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported oauth driver %q", row.Driver)
@@ -113,21 +122,24 @@ func buildDriverFromRow(row OAuthProviderRow, secret string) (Provider, error) {
 
 // standardOAuth2Provider 同时支撑 Google、Discord 以及任意零代码自定义 OAuth2 / OIDC 平台（如 LinuxDo、Twitch、GitLab、Keycloak、Okta）。
 type standardOAuth2Provider struct {
-	id          string
-	isOIDC      bool
-	issuerURL   string
-	clientID    string
-	secret      string
-	scopes      string
-	authURL     string
-	tokenURL    string
-	userInfoURL string
-	idFields    []string
-	nameFields  []string
-	emailFields []string
-	useProxy    string
-	authStyle   string // post | basic
-	extraAuth   map[string]string
+	id             string
+	driver         string
+	isOIDC         bool
+	issuerURL      string
+	clientID       string
+	secret         string
+	scopes         string
+	authURL        string
+	tokenURL       string
+	userInfoURL    string
+	idFields       []string
+	nameFields     []string
+	usernameFields []string
+	emailFields    []string
+	avatarFields   []string
+	useProxy       string
+	authStyle      string // post | basic | json
+	extraAuth      map[string]string
 }
 
 func (p *standardOAuth2Provider) ID() string { return p.id }
@@ -202,24 +214,41 @@ func (p *standardOAuth2Provider) Callback(code string) (*ExternalProfile, error)
 	if err := p.ensureEndpoints(); err != nil {
 		return nil, err
 	}
-	form := url.Values{
-		"grant_type":   {"authorization_code"},
-		"code":         {code},
-		"redirect_uri": {callbackURLFor(p.id)},
+	var req *http.Request
+	var err error
+	if strings.EqualFold(p.authStyle, "json") {
+		bodyJSON, _ := json.Marshal(map[string]string{
+			"grant_type":    "authorization_code",
+			"code":          code,
+			"redirect_uri":  callbackURLFor(p.id),
+			"client_id":     p.clientID,
+			"client_secret": p.secret,
+		})
+		req, err = http.NewRequest(http.MethodPost, p.tokenURL, bytes.NewReader(bodyJSON))
+		if err != nil {
+			return nil, fmt.Errorf("%s token req: %w", p.id, err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+	} else {
+		form := url.Values{
+			"grant_type":   {"authorization_code"},
+			"code":         {code},
+			"redirect_uri": {callbackURLFor(p.id)},
+		}
+		if !strings.EqualFold(p.authStyle, "basic") {
+			form.Set("client_id", p.clientID)
+			form.Set("client_secret", p.secret)
+		}
+		req, err = http.NewRequest(http.MethodPost, p.tokenURL, strings.NewReader(form.Encode()))
+		if err != nil {
+			return nil, fmt.Errorf("%s token req: %w", p.id, err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if strings.EqualFold(p.authStyle, "basic") {
+			req.SetBasicAuth(p.clientID, p.secret)
+		}
 	}
-	if !strings.EqualFold(p.authStyle, "basic") {
-		form.Set("client_id", p.clientID)
-		form.Set("client_secret", p.secret)
-	}
-	req, err := http.NewRequest(http.MethodPost, p.tokenURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, fmt.Errorf("%s token req: %w", p.id, err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	if strings.EqualFold(p.authStyle, "basic") {
-		req.SetBasicAuth(p.clientID, p.secret)
-	}
 	resp, err := oauthHTTPClient(p.tokenURL, p.useProxy).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%s token exchange: %w", p.id, err)
@@ -233,6 +262,9 @@ func (p *standardOAuth2Provider) Callback(code string) (*ExternalProfile, error)
 		AccessToken string `json:"access_token"`
 		Error       string `json:"error"`
 		ErrorDesc   string `json:"error_description"`
+		Data        *struct {
+			AccessToken string `json:"access_token"`
+		} `json:"data"`
 	}
 	if err := json.Unmarshal(rawTok, &tok); err != nil {
 		return nil, fmt.Errorf("%s token decode (HTTP %d): %w", p.id, resp.StatusCode, err)
@@ -240,7 +272,11 @@ func (p *standardOAuth2Provider) Callback(code string) (*ExternalProfile, error)
 	if tok.Error != "" {
 		return nil, fmt.Errorf("%s token error: %s (%s)", p.id, tok.Error, tok.ErrorDesc)
 	}
-	if tok.AccessToken == "" {
+	accessToken := strings.TrimSpace(tok.AccessToken)
+	if accessToken == "" && tok.Data != nil {
+		accessToken = strings.TrimSpace(tok.Data.AccessToken)
+	}
+	if accessToken == "" {
 		return nil, fmt.Errorf("%s token: empty access_token (HTTP %d)", p.id, resp.StatusCode)
 	}
 
@@ -248,7 +284,7 @@ func (p *standardOAuth2Provider) Callback(code string) (*ExternalProfile, error)
 	if err != nil {
 		return nil, fmt.Errorf("%s userinfo req: %w", p.id, err)
 	}
-	ureq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	ureq.Header.Set("Authorization", "Bearer "+accessToken)
 	ureq.Header.Set("Accept", "application/json")
 	uresp, err := oauthHTTPClient(p.userInfoURL, p.useProxy).Do(ureq)
 	if err != nil {
@@ -275,13 +311,37 @@ func (p *standardOAuth2Provider) Callback(code string) (*ExternalProfile, error)
 	if name == "" {
 		name = p.id + "_" + sub
 	}
+	username := extractJSONPathFirst(doc, p.usernameFields...)
 	email := extractJSONPathFirst(doc, p.emailFields...)
+	avatar := extractJSONPathFirst(doc, p.avatarFields...)
+
+	extra := map[string]any{}
+	if p.driver == "discord" {
+		if avatar != "" && !strings.HasPrefix(avatar, "http://") && !strings.HasPrefix(avatar, "https://") {
+			extra["avatarHash"] = avatar
+			avatar = fmt.Sprintf("https://cdn.discordapp.com/avatars/%s/%s.png", sub, avatar)
+		}
+		if disc := extractJSONPathFirst(doc, "discriminator"); disc != "" {
+			extra["discriminator"] = disc
+		}
+	}
+	for _, key := range []string{"wallet_address", "wallet_type", "locale"} {
+		if v := extractJSONPathFirst(doc, key, "data."+key); v != "" {
+			extra[key] = v
+		}
+	}
+	if len(extra) == 0 {
+		extra = nil
+	}
 
 	return &ExternalProfile{
 		Provider:    p.id,
 		Subject:     sub,
 		DisplayName: name,
+		Username:    username,
 		Email:       email,
+		Avatar:      avatar,
+		Extra:       extra,
 	}, nil
 }
 
@@ -361,10 +421,11 @@ func (p *feishuProvider) Callback(code string) (*ExternalProfile, error) {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
 		Data struct {
-			UnionID string `json:"union_id"`
-			OpenID  string `json:"open_id"`
-			Name    string `json:"name"`
-			Email   string `json:"email"`
+			UnionID   string `json:"union_id"`
+			OpenID    string `json:"open_id"`
+			Name      string `json:"name"`
+			Email     string `json:"email"`
+			AvatarURL string `json:"avatar_url"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(uresp.Body, 1<<20)).Decode(&u); err != nil {
@@ -379,6 +440,7 @@ func (p *feishuProvider) Callback(code string) (*ExternalProfile, error) {
 		Subject:     sub,
 		DisplayName: firstNonEmpty(u.Data.Name, "feishu_"+sub),
 		Email:       u.Data.Email,
+		Avatar:      u.Data.AvatarURL,
 	}, nil
 }
 

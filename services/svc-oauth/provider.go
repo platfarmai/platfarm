@@ -14,12 +14,15 @@ import (
 	"gorm.io/gorm"
 )
 
-// ExternalProfile 已由 provider 验证的外部身份，交给 auth external-login 兑换。
+// ExternalProfile 已由 provider 验证的外部身份，交给 auth external-login 或外部跳板断言兑换。
 type ExternalProfile struct {
 	Provider    string
 	Subject     string // externalId：sub / discord id / github id / unionid 等
 	DisplayName string
+	Username    string
 	Email       string
+	Avatar      string
+	Extra       map[string]any
 }
 
 // Provider 第三方登录提供方接口：Start 发起授权，Callback 用 code 换身份。

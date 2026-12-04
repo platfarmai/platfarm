@@ -98,11 +98,12 @@ func (p *wechatProvider) Callback(code string) (*ExternalProfile, error) {
 	}
 
 	var u struct {
-		OpenID   string `json:"openid"`
-		Nickname string `json:"nickname"`
-		UnionID  string `json:"unionid"`
-		ErrCode  int    `json:"errcode"`
-		ErrMsg   string `json:"errmsg"`
+		OpenID     string `json:"openid"`
+		Nickname   string `json:"nickname"`
+		UnionID    string `json:"unionid"`
+		HeadImgURL string `json:"headimgurl"`
+		ErrCode    int    `json:"errcode"`
+		ErrMsg     string `json:"errmsg"`
 	}
 	if err := json.Unmarshal(ubody, &u); err != nil {
 		return nil, fmt.Errorf("wechat userinfo decode: %w", err)
@@ -125,5 +126,6 @@ func (p *wechatProvider) Callback(code string) (*ExternalProfile, error) {
 		Provider:    "wechat",
 		Subject:     subject,
 		DisplayName: u.Nickname,
+		Avatar:      u.HeadImgURL,
 	}, nil
 }

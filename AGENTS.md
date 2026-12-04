@@ -36,6 +36,7 @@
 ### 2.2 Ready-to-Install Official Plugins (`platfarmai/market-index` & `platfarmai/demos`)
 
 - **`svc-pay`** (`E:\work\demos\incubating\svc-pay`, `/api/pay`): Unified Collect, Refund (anti-over-refund two-phase lock), Transfer/Payout, and Active Query across **Stripe, PayPal, WeChat Pay v3, Alipay, EPay, and Sandbox**.
+- **`svc-crypto`** (`E:\work\demos\incubating\svc-crypto`, `/api/crypto`) + `sdk/go/pfcrypto`: Bi-directional API payload encryption (ECDH P-256 / PSK + HKDF-SHA256 + AES-256-GCM), zero-code full-ciphertext gateway tunnel (`POST /api/crypto/tunnel`), anti-replay nonce guard, and smooth key rotation.
 - **`svc-cms`** (`E:\work\platfarm-cms`, `/api/cms`): Editorial CMS with `admin / editor / author` roles & publish workflow.
 - **`svc-gitpulse`** (`/api/gitpulse`), **`svc-vision`** (`/api/vision`), **`svc-ads`** (`/api/ads`): Available via `pctl market search` or [https://platfarmai.github.io/market-index/](https://platfarmai.github.io/market-index/).
 

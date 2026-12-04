@@ -389,7 +389,7 @@ func newRouter(db *gorm.DB) *gin.Engine {
 				useProxy = firstNonEmpty(existing.UseProxy, "auto")
 			}
 			authStyle := strings.ToLower(strings.TrimSpace(in.AuthStyle))
-			if authStyle != "post" && authStyle != "basic" {
+			if authStyle != "post" && authStyle != "basic" && authStyle != "json" {
 				authStyle = firstNonEmpty(existing.AuthStyle, "post")
 			}
 
@@ -683,6 +683,42 @@ func newRouter(db *gorm.DB) *gin.Engine {
 			c.JSON(401, gin.H{"error": "invalid or expired state"})
 			return
 		}
+		if upstreamErr := strings.TrimSpace(c.Query("error")); upstreamErr != "" {
+			errDesc := strings.TrimSpace(c.Query("error_description"))
+			if meta.ClientID != "" {
+				var cl OAuthClientRow
+				if err := db.Where("client_id = ? AND enabled = ?", meta.ClientID, true).First(&cl).Error; err == nil && matchRedirectAllowlist(meta.RedirectURI, cl.AllowedRedirects) {
+					if u, perr := url.Parse(meta.RedirectURI); perr == nil {
+						q := u.Query()
+						q.Set("error", upstreamErr)
+						if errDesc != "" {
+							q.Set("error_description", errDesc)
+						}
+						q.Set("provider", provID)
+						if meta.ExtState != "" {
+							q.Set("state", meta.ExtState)
+						}
+						u.RawQuery = q.Encode()
+						c.Redirect(http.StatusFound, u.String())
+						return
+					}
+				}
+			} else if rt := sanitizeReturnTo(meta.ReturnTo); rt != "" {
+				if u, perr := url.Parse(rt); perr == nil {
+					q := u.Query()
+					q.Set("oauth_error", upstreamErr)
+					if errDesc != "" {
+						q.Set("error_description", errDesc)
+					}
+					q.Set("provider", provID)
+					u.RawQuery = q.Encode()
+					c.Redirect(http.StatusFound, u.String())
+					return
+				}
+			}
+			c.JSON(400, gin.H{"error": upstreamErr, "errorDescription": errDesc, "provider": provID})
+			return
+		}
 		profile, err := p.Callback(code)
 		if err != nil {
 			if errors.Is(err, ErrNotConfigured) {
@@ -727,7 +763,10 @@ func newRouter(db *gorm.DB) *gin.Engine {
 				Provider:     profile.Provider,
 				Subject:      profile.Subject,
 				DisplayName:  profile.DisplayName,
+				Username:     profile.Username,
 				Email:        profile.Email,
+				Avatar:       profile.Avatar,
+				Extra:        profile.Extra,
 				State:        meta.ExtState,
 				ExchangeCode: exchangeCode,
 				IssuedAt:     now,
@@ -737,7 +776,7 @@ func newRouter(db *gorm.DB) *gin.Engine {
 			delivery := firstNonEmpty(meta.Delivery, cl.DeliveryMode, "payload")
 			if delivery == "ticket" {
 				ticket := newState()
-				st.putCode("ext:"+ticket, map[string]any{
+				ticketData := map[string]any{
 					"clientId":     assertion.ClientID,
 					"provider":     assertion.Provider,
 					"subject":      assertion.Subject,
@@ -747,7 +786,17 @@ func newRouter(db *gorm.DB) *gin.Engine {
 					"exchangeCode": assertion.ExchangeCode,
 					"iat":          assertion.IssuedAt,
 					"exp":          assertion.ExpiresAt,
-				})
+				}
+				if assertion.Username != "" {
+					ticketData["username"] = assertion.Username
+				}
+				if assertion.Avatar != "" {
+					ticketData["avatar"] = assertion.Avatar
+				}
+				if len(assertion.Extra) > 0 {
+					ticketData["extra"] = assertion.Extra
+				}
+				st.putCode("ext:"+ticket, ticketData)
 				loc, berr := buildSignedTicketRedirectURL(meta.RedirectURI, cl.ClientID, signingSecret, ticket, meta.ExtState)
 				if berr != nil {
 					c.JSON(500, gin.H{"error": berr.Error()})
