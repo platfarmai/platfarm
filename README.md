@@ -187,6 +187,9 @@ Generate a standalone full-stack project pre-wired with `pfauth` + `pform` (mult
 
 Install from **`/platform/console/` → Plugin Marketplace** or via `pctl market install <id>`:
 - 💳 **`svc-pay`**: Unified Collect, two-phase Refund, Transfer/Payout, and Active Query across **Stripe, PayPal, WeChat Pay v3, Alipay, EPay, and Sandbox**.
+- 🎫 **`svc-sub`**: SaaS subscription tiers (`free / pro / team`), period stacking, batch coupon/redeem codes (`PF-XXXX-XXXX`), bridging `svc-pay` ↔ `svc-billing` via `sdk/go/pfclient`.
+- 🧠 **`svc-rag`**: Multi-tenant enterprise knowledge base with smart chunking, dual embeddings, and **BM25 × Cosine Vector RRF hybrid retrieval** (zero extra vector DB required).
+- ⚡ **`svc-realtime`**: Zero-dep browser SSE (`Last-Event-ID` gapless replay) + RFC 6455 WebSocket push gateway with Redis Pub/Sub multi-host fanout.
 - 🔐 **`svc-crypto`**: Zero-code full-ciphertext gateway tunnel (`/api/crypto/tunnel`), ECDH P-256 key rotation, PSK channels, and live browser WebCrypto sandbox.
 - 📝 **`svc-cms`** · 📊 **`svc-gitpulse`** · 🎥 **`svc-vision`** · 📢 **`svc-ads`**.
 

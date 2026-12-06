@@ -89,7 +89,8 @@
 | 模块 | 路径 | 核心能力 |
 | :--- | :--- | :--- |
 | **Go 认证 SDK** | [`sdk/go/pfauth`](../sdk/go/pfauth) | RS256 公钥验签、多密钥轮换、通配服务白名单与 OBO 身份提取 |
-| **Go ORM SDK** | [`sdk/go/pform`](../sdk/go/pform) | GORM 封装（单库多 Schema 自动创建与隔离 + 纯 Go `:memory:` SQLite 毫秒级单测自动适配 Postgres DDL）、`(db, schema)` 级 `pg_advisory_lock` 并发迁移锁、`Repo[T]` 泛型仓储 |
+| **Go 服务间调用 SDK** | [`sdk/go/pfclient`](../sdk/go/pfclient) | 零依赖内网客户端：自动缓存续期 `/auth/service-token`、透传 `X-Request-Id` / `X-PF-User-Token`（OBO），内置 `Billing` / `Audit` / `Notify` / `Jobs` / `Pay` / `Realtime` 强类型调用 |
+| **Go ORM SDK** | [`sdk/go/pform`](../sdk/go/pform) | GORM 封装（单库多 Schema 自动创建与隔离 + 纯 Go `:memory:` SQLite 毫秒级单测自动适配 Postgres DDL）、`(db, schema)` 级 `pg_advisory_lock`、`Repo[T]` 与防跨租户越权 `TenantRepo[T]` |
 | **Go Inertia SDK** | [`sdk/go/pfinertia`](../sdk/go/pfinertia) | Gin + Inertia.js 服务端渲染适配、`DefaultPFUIHead`、`MountConsole`、局部重载与 Flash Cookie |
 | **Go 接口加解密 SDK** | [`sdk/go/pfcrypto`](../sdk/go/pfcrypto) | ECDH P-256 + HKDF-SHA256 + AES-256-GCM 双向报文加解密与 Nonce 防重放中间件；**默认南北向公网按需/强制密文，东西向内网（私网直连或验签 `service` JWT）明文零损耗直通** |
 | **可观测与前端加解密** | [`sdk/go/metrics`](../sdk/go/metrics) · [`otelx`](../sdk/go/otelx) · [`sdk/js`](../sdk/js) | Prometheus 指标、OTLP 追踪、浏览器 WebCrypto 透明解密（`pfInstallFetch`） |

@@ -26,6 +26,7 @@ exposes:
   scopes:
     - { name: read, desc: 查询租户额度余额与账单流水 }
     - { name: charge, desc: 原子扣减或退回租户额度并记录幂等流水 }
+    - { name: topup, desc: 为租户钱包发放套餐订阅或卡密充值额度 }
 
 runtime:
   port: 8080

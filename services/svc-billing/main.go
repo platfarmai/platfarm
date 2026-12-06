@@ -273,6 +273,23 @@ func canCharge(claims *Claims) bool {
 	return false
 }
 
+func canTopup(claims *Claims) bool {
+	if claims == nil {
+		return false
+	}
+	if claims.Role == "admin" {
+		return true
+	}
+	if claims.TokenType == "service" {
+		for _, s := range claims.Scopes {
+			if s == "svc-billing" || s == "svc-billing:topup" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func handleGetWallet(ormDB *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := claimsOf(c)
@@ -295,8 +312,8 @@ func handleMutate(ormDB *gorm.DB, kind string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := claimsOf(c)
 		if kind == "topup" {
-			if claims.Role != "admin" {
-				c.JSON(403, gin.H{"error": "admin required for topup"})
+			if !canTopup(claims) {
+				c.JSON(403, gin.H{"error": "admin or svc-billing:topup scope required"})
 				return
 			}
 		} else if !canCharge(claims) {

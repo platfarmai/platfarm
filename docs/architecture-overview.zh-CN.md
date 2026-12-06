@@ -43,7 +43,7 @@ flowchart TB
 
     subgraph Sandbox["第三方插件零信任沙箱与静态市场 (net-plugin-* & market-index)"]
         MarketCDN["静态插件市场 (GitHub Pages CDN + Git Raw 自动容灾)"]
-        Plugin["第三方/垂直插件容器 (OCI 自包含镜像 /.platfarm/plugin.yaml)"]
+        Plugin["生态与行业插件容器 (svc-sub 订阅 · svc-rag 知识库 · svc-realtime 实时推送 · svc-cms)"]
         SquidPG["专属 plugin-pg 隔离库 + Squid 域名白名单代理"]
     end
 
@@ -281,4 +281,34 @@ sequenceDiagram
         PCTL->>Kong: 4. 热挂载网关至隔离网络并推送内存声明式路由 (POST :8001/config, <50ms 生效)
         Kong-->>PCTL: 全程不重启网关进程，不断开任何在途 HTTP 或大模型 SSE 流式连接!
     end
+```
+
+---
+
+## 8. SaaS 商业化闭环、知识库 RAG 与实时推送协同逻辑（`svc-sub` × `svc-rag` × `svc-realtime`）
+
+借助统一内网客户端 `sdk/go/pfclient`（自动缓存 `service` 令牌并走东西向明文零损耗快路径），业务插件与平台底座形成完整的 **AI 产品商业化生产闭环**：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Browser as 租户浏览器 (SSE/WS 长连接)
+    participant Sub as svc-sub 套餐与卡密中心
+    participant Pay as svc-pay 多渠道收单
+    participant Bill as svc-billing 行锁额度钱包
+    participant RT as svc-realtime 实时推送网关
+    participant RAG as svc-rag 知识库混合检索
+
+    Browser->>Sub: 购买 Pro 套餐 或 输入促销卡密 PF-XXXX-XXXX
+    opt 在线支付链路
+        Sub->>Pay: pfclient.PayCreateOrder 创建微信/Stripe 收银单
+        Pay-->>Sub: 支付成功回调 (CAS 幂等跃迁 pending -> paid, 到期顺延)
+    end
+    Sub->>Bill: pfclient.BillingTopup (Idempotency-Key 防双发, 原子发放 5000 额度)
+    Sub->>RT: pfclient.RealtimePush 推送套餐生效与到账事件
+    RT-->>Browser: EventSource / WebSocket 毫秒级弹窗通知到账!
+
+    Browser->>RAG: POST /api/rag/query 发起企业知识库问答检索
+    Note over RAG: pform.TenantRepo 强租户隔离 · BM25 双语词法分 × 256/1536维余弦分 → RRF 融合排序
+    RAG-->>Browser: 返回 Top-K 精准溯源切片与组装好的大模型 Context Prompt
 ```

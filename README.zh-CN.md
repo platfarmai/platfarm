@@ -203,6 +203,9 @@ docker compose --profile bundled-db --profile bundled-s3 --profile proxy --profi
 
 在控制台 **`/platform/console/` →「插件商店」** 或通过 `pctl market install <id>` 一键零停机热装官方与社区插件：
 - 💳 **`svc-pay`（统一多渠道收单插件）**：打通 **Stripe、PayPal、微信支付 v3、支付宝、易支付与沙箱** 的收款、两阶段防超退退款、企业付款与主动查单。
+- 🎫 **`svc-sub`（SaaS 套餐订阅与卡密兑换）**：内置多档套餐权益、周期续订顺延、批量生成促销兑换码（`PF-XXXX-XXXX`），通过 `sdk/go/pfclient` 自动串联 `svc-pay` 收钱与 `svc-billing` 发点。
+- 🧠 **`svc-rag`（企业知识库与混合检索）**：零额外向量库运维，基于智能文档切片 + 双模 Embedding + **BM25 × Vector RRF 混合召回**构建多租户知识库。
+- ⚡ **`svc-realtime`（WebSocket / SSE 实时推送）**：零依赖浏览器 SSE（支持 `Last-Event-ID` 断线回放）+ RFC 6455 WebSocket 长连接网关，支持 Redis Pub/Sub 跨机广播。
 - 🔐 **`svc-crypto`（全密文通信与防重放隧道）**：零改业务代码为前端/App 提供 ECDH P-256 / PSK 全密文网关隧道、在线 WebCrypto 联调沙箱与平滑密钥轮换。
 - 📝 **`svc-cms`（企业内容管理套件）** · 📊 **`svc-gitpulse`（研发效能分析）** · 🎥 **`svc-vision`（智能视觉 NVR）** · 📢 **`svc-ads`（广告投放管理）**。
 
