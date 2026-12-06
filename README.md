@@ -25,7 +25,7 @@ LLMs can write a microservice in minutes, yet turning a dozen services into a **
 
 | Core Advantage | What You Get Out of the Box |
 | :--- | :--- |
-| **🏢 13 Production Capability Services** | Multi-tenant identity, 2FA user center, **universal OAuth2/OIDC federation (Google / Discord / GitHub / WeChat / Feishu + zero-code custom OIDC + external URL HMAC/AES redirect broker)**, cross-service role grants, **hot config & secret vault (two-way Nacos / Apollo interop)**, compliance audit, credit wallet, S3 presigned files, notifications, crash-healing jobs, partner OpenAPI quotas, and webhook hub. |
+| **🏢 13 Production Capability Services** | Multi-tenant identity, 2FA user center, **universal OAuth2/OIDC + non-custodial Web3 Wallet Login (Google / Discord / GitHub / WeChat / Feishu + EVM `EIP-4361 SIWE` & Solana `SIWS` + external URL/DApp HMAC/AES redirect broker)**, cross-service role grants, **hot config & secret vault (two-way Nacos / Apollo interop)**, compliance audit, credit wallet, S3 presigned files, notifications, crash-healing jobs, partner OpenAPI quotas, and webhook hub. |
 | **🔐 North-South Ciphertext × East-West Plaintext** | Full-ciphertext anti-replay tunnel (`svc-crypto`) + native Go middleware (`sdk/go/pfcrypto` using ECDH P-256 / PSK + AES-256-GCM + Timestamp/Nonce replay guard). **External public traffic is encrypted against sniffing/replay, while internal `core-net` microservice calls automatically take a zero-overhead plaintext fast path.** |
 | **🗄️ Single-DB Multi-Schema Auto-Isolation** | Requires only **one PostgreSQL database** (`DATABASE_URL`) per instance — `pform` automatically creates and isolates a dedicated schema (`?search_path=svc_<name>`) per service on startup, while still allowing seamless `<SVC>_DATABASE_URL` physical DB overrides for hot services. |
 | **🤖 Dual-Engine AI & Zero-Sidecar Agent Mesh** | Combines an **LLM API Gateway** + **on-demand AI CLI Sandbox** (`Claude Code`, `Codex`, `Antigravity`, `Grok` via browser PTY) with **`svc-mesh` Agent Mesh** — auto-compiling microservice manifests into governed **MCP tools**, supporting **Google A2A** delegation, hop/budget circuit breakers, and Human-in-the-Loop approvals. |
@@ -190,6 +190,7 @@ Install from **`/platform/console/` → Plugin Marketplace** or via `pctl market
 - 💳 **`svc-pay`**: Unified Collect, two-phase Refund, Transfer/Payout, and Active Query across **Stripe, PayPal, WeChat Pay v3, Alipay, EPay, and Sandbox**.
 - 🎫 **`svc-sub`**: SaaS subscription tiers (`free / pro / team`), period stacking, batch coupon/redeem codes (`PF-XXXX-XXXX`), bridging `svc-pay` ↔ `svc-billing` via `sdk/go/pfclient`.
 - 🧠 **`svc-rag`**: Multi-tenant enterprise knowledge base with smart chunking, dual embeddings, and **BM25 × Cosine Vector RRF hybrid retrieval** (zero extra vector DB required).
+- 🧭 **`svc-scout`**: Compliant web & news intelligence center — Clean Markdown Readability extractor, RSS/Atom/Sitemap & list-to-detail pipelines, `robots.txt`/quota guards, optional SPA browser render bridge, and automatic `svc-rag` / `svc-mesh` integration.
 - ⚡ **`svc-realtime`**: Zero-dep browser SSE (`Last-Event-ID` gapless replay) + RFC 6455 WebSocket push gateway with Redis Pub/Sub multi-host fanout.
 - 📥 **`svc-io`**: Crash-healing async batch Import & Export center (native `.xlsx` / BOM-CSV / JSONL) tightly linked with `svc-file` presigned S3 storage, failed-row CSV reports, and `svc-realtime` progress push.
 - 🔐 **`svc-crypto`**: Zero-code full-ciphertext gateway tunnel (`/api/crypto/tunnel`), ECDH P-256 key rotation, PSK channels, and live browser WebCrypto sandbox.
@@ -208,7 +209,7 @@ Install from **`/platform/console/` → Plugin Marketplace** or via `pctl market
 | :--- | :--- | :--- | :--- |
 | **Identity & Access** | `auth` (Core) | `/auth` | Multi-tenant auth, RS256 JWT issuance/rotation/revocation, JWKS, `service` credentials |
 | | `svc-users` | `/api/users` | Self-registration, email verification, password reset, TOTP 2FA, user admin UI |
-| | `svc-oauth` | `/api/oauth` | **Google / Discord / GitHub / WeChat / Feishu + zero-code custom OIDC/OAuth2 + external URL HMAC/AES redirect broker** |
+| | `svc-oauth` | `/api/oauth` | **Google / Discord / GitHub / WeChat / Feishu + zero-code custom OIDC/OAuth2 + non-custodial Web3 Wallet Login (EVM SIWE & Solana SIWS) + external URL/DApp HMAC/AES redirect broker** |
 | | `svc-grants` | `/api/grants` | Centralized cross-service business role assignment |
 | **Governance & Billing** | `svc-config` | `/api/config` | Multi-tenant hot config & AES-GCM secret vault (**two-way Nacos / Apollo interop**) |
 | | `svc-audit` | `/api/audit` | Cluster-wide append-only compliance audit ledger |

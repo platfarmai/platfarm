@@ -155,27 +155,34 @@ func (s *store) takeStateMeta(state string) (stateMeta, bool) {
 }
 
 func (s *store) putCode(code string, tokens map[string]any) {
+	s.putCodeTTL(code, tokens, codeTTL)
+}
+
+func (s *store) putCodeTTL(code string, tokens map[string]any, ttl time.Duration) {
 	if code == "" {
 		return
+	}
+	if ttl <= 0 {
+		ttl = codeTTL
 	}
 	raw, _ := json.Marshal(tokens)
 	if s.rdb != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = s.rdb.Set(ctx, "pf:oauth:code:"+code, raw, codeTTL).Err()
+		_ = s.rdb.Set(ctx, "pf:oauth:code:"+code, raw, ttl).Err()
 		return
 	}
 	if s.db != nil {
 		row := OAuthTicketRow{
 			TicketKey: "code:" + code,
 			Payload:   string(raw),
-			ExpiresAt: time.Now().Add(codeTTL).Unix(),
+			ExpiresAt: time.Now().Add(ttl).Unix(),
 		}
 		_ = s.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&row).Error
 		return
 	}
 	s.mu.Lock()
-	s.codes[code] = codeEntry{exp: time.Now().Add(codeTTL), tokens: tokens}
+	s.codes[code] = codeEntry{exp: time.Now().Add(ttl), tokens: tokens}
 	s.mu.Unlock()
 }
 

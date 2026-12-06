@@ -25,7 +25,7 @@
 
 | 核心亮点 | 你直接获得的能力 |
 | :--- | :--- |
-| **🏢 开箱即齐 13 大底座服务** | 内置统一身份与多租户、2FA 用户中心、**全渠道 OAuth2/OIDC 联合登录（Google / Discord / GitHub / 微信 / 飞书 + 零代码自定义渠道 + 第三方站点 HMAC/AES 加密跳板）**、跨服务角色授权、**动态配置与密钥中心（双向互通 Nacos / Apollo）**、合规审计、多租户额度钱包、S3 文件直传、事务通知、崩溃自愈任务队列、开放平台配额与通用数据网关。 |
+| **🏢 开箱即齐 13 大底座服务** | 内置统一身份与多租户、2FA 用户中心、**全渠道 OAuth2/OIDC + 非托管 Web3 钱包登录（Google / Discord / GitHub / 微信 / 飞书 + EVM `EIP-4361 SIWE` & Solana `SIWS` 钱包验签 + 第三方站点/DApp 加密跳板）**、跨服务角色授权、**动态配置与密钥中心（双向互通 Nacos / Apollo）**、合规审计、多租户额度钱包、S3 文件直传、事务通知、崩溃自愈任务队列、开放平台配额与通用数据网关。 |
 | **🔐 南北向全密文 × 东西向零损耗** | 提供全密文防重放隧道插件 `svc-crypto` 与原生中间件 `sdk/go/pfcrypto`（ECDH P-256 / PSK + AES-256-GCM + 时间戳/Nonce 防重放）；**对外公网接口防抓包防篡改，对内 `core-net` 微服务互调默认明文直通零 CPU 损耗**。 |
 | **🗄️ 单库多 Schema 零运维隔离** | 整套实例仅需配置**单个 PostgreSQL 数据库**（`DATABASE_URL`），启动时自动为每个服务创建并隔离专属 Schema（`?search_path=svc_<name>`），告别繁琐手工建库；高吞吐核心服务随时可通过 `<SVC>_DATABASE_URL` 零改代码热拆独立物理库。 |
 | **🤖 API + CLI 双引擎 AI 与 Agent Mesh** | 既提供多协议互转的 **LLM API 网关**与 **官方 CLI 沙箱工作台**（`Claude Code` / `Codex` / `Antigravity` / `Grok` 网页真终端免重装登录），又提供**零 Sidecar 智能体网格 `svc-mesh`**（自动将微服务清单汇聚为受控 **MCP 工具**，支持 **Google A2A** 专职委派、跳数/预算硬熔断与高危操作人工审批）。 |
@@ -206,6 +206,7 @@ docker compose --profile bundled-db --profile bundled-s3 --profile proxy --profi
 - 💳 **`svc-pay`（统一多渠道收单插件）**：打通 **Stripe、PayPal、微信支付 v3、支付宝、易支付与沙箱** 的收款、两阶段防超退退款、企业付款与主动查单。
 - 🎫 **`svc-sub`（SaaS 套餐订阅与卡密兑换）**：内置多档套餐权益、周期续订顺延、批量生成促销兑换码（`PF-XXXX-XXXX`），通过 `sdk/go/pfclient` 自动串联 `svc-pay` 收钱与 `svc-billing` 发点。
 - 🧠 **`svc-rag`（企业知识库与混合检索）**：零额外向量库运维，基于智能文档切片 + 双模 Embedding + **BM25 × Vector RRF 混合召回**构建多租户知识库。
+- 🧭 **`svc-scout`（外部情报侦察与正文提纯）**：融合 RSS/Atom/Sitemap、八爪鱼式列表→详情流水线、双层自适应渲染（极速 HTTP Readability × 可选浏览器沙箱）与 `robots.txt` 合规护栏，一键输出 Clean Markdown 直通 `svc-rag` 与 `svc-mesh`。
 - ⚡ **`svc-realtime`（WebSocket / SSE 实时推送）**：零依赖浏览器 SSE（支持 `Last-Event-ID` 断线回放）+ RFC 6455 WebSocket 长连接网关，支持 Redis Pub/Sub 跨机广播。
 - 📥 **`svc-io`（异步批量导入导出中心）**：后台租约队列异步处理原生 `.xlsx` / 防乱码 `CSV` / `JSONL`，深度联动 `svc-file` 直传归档结果与失败行明细报告，并通过 `svc-realtime` 实时推送进度。
 - 🔐 **`svc-crypto`（全密文通信与防重放隧道）**：零改业务代码为前端/App 提供 ECDH P-256 / PSK 全密文网关隧道、在线 WebCrypto 联调沙箱与平滑密钥轮换。
@@ -224,7 +225,7 @@ docker compose --profile bundled-db --profile bundled-s3 --profile proxy --profi
 | :--- | :--- | :--- | :--- |
 | **身份与组织** | `auth` (底座核) | `/auth` | 多租户身份认证、RS256 JWT 签发/轮换/秒级吊销、JWKS、服务间 `service` 凭据 |
 | | `svc-users` | `/api/users` | 自助注册、邮箱验证、找回密码、TOTP 双因素认证、个人中心与用户管理台 |
-| | `svc-oauth` | `/api/oauth` | **Google / Discord / GitHub / 微信 / 飞书 + 零代码自定义 OIDC/OAuth2 + 第三方白名单 URL HMAC/AES 加密重定向跳板** |
+| | `svc-oauth` | `/api/oauth` | **Google / Discord / GitHub / 微信 / 飞书 + 零代码自定义 OIDC/OAuth2 + 非托管 Web3 钱包登录（EVM SIWE & Solana）+ 第三方白名单 URL/DApp 加密跳板** |
 | | `svc-grants` | `/api/grants` | 跨服务业务角色集中分配与成员关系查询 |
 | **治理与商业化** | `svc-config` | `/api/config` | 多租户动态热配置与 AES-GCM 密钥保险箱（**上下游双向兼容 Nacos / Apollo**） |
 | | `svc-audit` | `/api/audit` | 全集群只追加（Append-Only）多租户合规操作审计账本 |

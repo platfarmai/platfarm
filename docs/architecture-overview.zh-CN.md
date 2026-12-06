@@ -168,12 +168,12 @@ flowchart LR
 
 ---
 
-## 4. `svc-oauth` 全渠道身份联邦与第三方站点加密跳板逻辑
+## 4. `svc-oauth` 全渠道身份联邦、Web3 非托管钱包登录与第三方站点/DApp 加密跳板逻辑
 
-`svc-oauth` 同时承担**「平台内部多源统一登录」**与**「外部异构系统免建 OAuth 的安全认证跳板（Identity Broker）」**双重角色：
+`svc-oauth` 同时承担**「平台内部 Web2 + Web3 统一登录」**与**「外部异构站点 / DApp 免建认证的安全跳板（Identity Broker）」**双重角色：
 - 内置 **Google、Discord、GitHub、微信（WeChat）、飞书（Feishu）** 预设，并支持后台**零改代码新增任意标准 OIDC / OAuth2 渠道**；
-- 自动根据渠道属性执行智能代理路由（国内微信/飞书强制直连，海外 Google/Discord/GitHub 自动走 `PF_OUTBOUND_PROXY`）；
-- 认证成功后既可签发平台内部 SSO 会话（分支 A），也可按白名单安全重定向至外部第三方系统（分支 B，支持 `HMAC-SHA256 + AES-256-GCM` 密文推送或一次性 `ticket` 后台核销，不污染平台内部用户表）。
+- 原生内置 **100% 非托管 Web3 钱包免密登录与已有账号绑钱包**（`/api/oauth/web3/challenge` → `verify` / `bind`）：纯 Go 实现 **EVM `EIP-4361 SIWE`（`secp256k1 ecrecover`，兼容 MetaMask / OKX / Rabby）** 与 **Solana `SIWS`（`Ed25519` Base58，兼容 Phantom / Backpack）**，零 Gas 消耗、私钥永不出钱包；
+- 认证或钱包验签成功后既可签发平台内部 SSO 会话（分支 A），也可按白名单安全重定向至外部第三方站点或独立 DApp（分支 B，支持 `HMAC-SHA256 + AES-256-GCM` 密文推送或一次性 `ticket` 后台核销）。
 
 ```mermaid
 sequenceDiagram
@@ -413,4 +413,38 @@ sequenceDiagram
         IO->>FileSvc: 3. pfclient.FileUploadBytes 预签名直传归档至 S3 (记录 resultFileId)
         IO->>RT: 4. 毫秒级推送导出就绪弹窗 → 浏览器经 svc-file 预签名直下成品文件!
     end
+```
+
+---
+
+## 11. 合规外部情报采集与 AI 正文提纯流水线（`svc-scout` × `svc-rag` × `svc-mesh`）
+
+`svc-scout` 采用**「主控轻量 Go 极速通道（RSS / Sitemap / HTTP Readability）+ 按需外部浏览器渲染沙箱桥接（`SCOUT_BROWSER_URL`）」**双层架构，内置严格的 `robots.txt`、日配额与反爬挑战即停告警机制，将公网公开资讯转化为高纯度 Markdown 沉淀入库：
+
+```mermaid
+flowchart LR
+    subgraph Sources["公开合规信息源"]
+        RSS["RSS 2.0 / Atom / JSON Feed"]
+        Map["XML Sitemap"]
+        ListPage["公开资讯列表页 / 动态 SPA"]
+    end
+
+    subgraph Scout["svc-scout 情报提纯与规则流水线 (/api/scout)"]
+        Guard["合规前置护栏: SSRF 拦截 · robots.txt 核验 · 域名日配额 · 遇人机验证挑战立即停机告警"]
+        L1["L1 极速 HTTP 通道 (ETag 304 增量缓存 · 占 80% 站点)"]
+        L2["L2 可选浏览器渲染桥接 (SCOUT_BROWSER_URL · SPA 动态 DOM 与 API 包捕获)"]
+        Prune["Readability 降噪转 Clean Markdown + 八爪鱼式 CSS/正则字段抽取 + 指纹去重"]
+    end
+
+    subgraph Sinks["平台 AI 与归档闭环"]
+        RAGSink["svc-rag 知识库自动切片入库"]
+        IOSink["svc-io 配图异步转存 svc-file"]
+        MeshMCP["svc-mesh 暴露 scout.extract_url / list_items MCP 工具"]
+    end
+
+    RSS & Map & ListPage --> Guard
+    Guard --> L1
+    L1 -.->|"SPA 空壳按需降级"| L2
+    L1 & L2 --> Prune
+    Prune --> RAGSink & IOSink & MeshMCP
 ```

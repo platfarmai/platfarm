@@ -336,6 +336,93 @@ async function removeClient(cid) {
     errorMsg.value = e.message || String(e);
   }
 }
+
+// ── Web3 Wallet Login / Bind Sandbox (EVM EIP-4361 SIWE & Solana SIWS) ──
+const web3Result = ref("");
+const web3Busy = ref(false);
+
+function bytesToHex(bytes) {
+  return "0x" + Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function connectAndVerifyEVM(bindOnly = false) {
+  if (!window.ethereum) {
+    errorMsg.value = "未检测到 EVM 浏览器钱包插件（请安装 MetaMask、OKX Wallet 或 Rabby）";
+    return;
+  }
+  web3Busy.value = true;
+  errorMsg.value = "";
+  try {
+    const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+    const address = accounts?.[0];
+    if (!address) throw new Error("未获取到钱包地址");
+    const chainHex = await window.ethereum.request({ method: "eth_chainId" });
+    const chainId = parseInt(chainHex, 16) || 1;
+
+    const ch = await fetch("/api/oauth/web3/challenge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chainType: "evm", address, chainId }),
+    }).then((r) => r.json());
+    if (ch.error) throw new Error(ch.error);
+
+    const signature = await window.ethereum.request({
+      method: "personal_sign",
+      params: [ch.message, address],
+    });
+    const endpoint = bindOnly ? "/api/oauth/web3/bind" : "/api/oauth/web3/verify";
+    const ver = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ nonce: ch.nonce, message: ch.message, signature }),
+    }).then((r) => r.json());
+    if (ver.error) throw new Error(ver.error);
+    web3Result.value = JSON.stringify(ver, null, 2);
+    flashOk(`✅ EVM 钱包 ${ver.address} ${bindOnly ? "绑定当前账号" : "SIWE 验签登录"}成功！`);
+  } catch (e) {
+    errorMsg.value = e.message || String(e);
+  } finally {
+    web3Busy.value = false;
+  }
+}
+
+async function connectAndVerifySolana(bindOnly = false) {
+  const provider = window.phantom?.solana || window.solana;
+  if (!provider) {
+    errorMsg.value = "未检测到 Solana 浏览器钱包插件（请安装 Phantom 或 Backpack）";
+    return;
+  }
+  web3Busy.value = true;
+  errorMsg.value = "";
+  try {
+    const resp = await provider.connect();
+    const address = resp.publicKey.toString();
+    const ch = await fetch("/api/oauth/web3/challenge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chainType: "solana", address }),
+    }).then((r) => r.json());
+    if (ch.error) throw new Error(ch.error);
+
+    const signed = await provider.signMessage(new TextEncoder().encode(ch.message), "utf8");
+    const sigBytes = signed.signature || signed;
+    const endpoint = bindOnly ? "/api/oauth/web3/bind" : "/api/oauth/web3/verify";
+    const ver = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ nonce: ch.nonce, message: ch.message, signature: bytesToHex(sigBytes) }),
+    }).then((r) => r.json());
+    if (ver.error) throw new Error(ver.error);
+    web3Result.value = JSON.stringify(ver, null, 2);
+    flashOk(`✅ Solana 钱包 ${ver.address} ${bindOnly ? "绑定当前账号" : "SIWS 验签登录"}成功！`);
+  } catch (e) {
+    errorMsg.value = e.message || String(e);
+  } finally {
+    web3Busy.value = false;
+  }
+}
 </script>
 
 <template>
@@ -402,11 +489,18 @@ async function removeClient(cid) {
           3. 第三方 URL 重定向跳板 ({{ clients.length }})
         </pf-button>
         <pf-button
+          :variant="tab === 'web3' ? 'primary' : 'default'"
+          size="sm"
+          @click="tab = 'web3'"
+        >
+          4. 🦊 Web3 钱包登录 (EVM SIWE &amp; Solana)
+        </pf-button>
+        <pf-button
           :variant="tab === 'guide' ? 'primary' : 'default'"
           size="sm"
           @click="tab = 'guide'"
         >
-          4. 系统内 & 第三方验签解密代码
+          5. 系统内 & 第三方验签解密代码
         </pf-button>
       </div>
 
@@ -781,7 +875,67 @@ async function removeClient(cid) {
         </div>
       </div>
 
-      <!-- Tab 4: Integration Code Snippets -->
+      <!-- Tab 4: Web3 Non-Custodial Wallet Login (EVM SIWE & Solana SIWS) -->
+      <div v-else-if="tab === 'web3'" class="flex flex-col gap-4">
+        <div class="pf-card">
+          <h2 class="m-0 mb-2 text-[16px] font-semibold">
+            🦊 非托管 Web3 钱包免密登录与账号绑定（EIP-4361 SIWE &amp; Solana SIWS）
+          </h2>
+          <p class="pf-muted text-[13px] mt-0 mb-3">
+            <strong>100% 非托管安全</strong>：私钥永不离开用户浏览器钱包插件，零 Gas 消耗。后端内置纯 Go
+            <code>secp256k1 ecrecover</code>（兼容 MetaMask / OKX / Rabby / WalletConnect）与
+            <code>Ed25519</code>（兼容 Phantom / Backpack），既可直接登录本平台签发同源 SSO 会话，也支持通过
+            <code>clientId + redirectUri</code> 为外部独立 DApp 提供加密重定向认证跳板！
+          </p>
+
+          <div class="flex flex-wrap gap-2 mb-3">
+            <pf-button variant="primary" :loading="web3Busy || undefined" @click="connectAndVerifyEVM(false)">
+              🦊 连接 EVM 钱包登录 (MetaMask / OKX)
+            </pf-button>
+            <pf-button variant="default" :loading="web3Busy || undefined" @click="connectAndVerifyEVM(true)">
+              🔗 将 EVM 钱包绑定到当前账号
+            </pf-button>
+            <pf-button variant="primary" :loading="web3Busy || undefined" @click="connectAndVerifySolana(false)">
+              👻 连接 Solana 钱包登录 (Phantom)
+            </pf-button>
+            <pf-button variant="default" :loading="web3Busy || undefined" @click="connectAndVerifySolana(true)">
+              🔗 将 Solana 钱包绑定到当前账号
+            </pf-button>
+          </div>
+
+          <div v-if="web3Result" class="mt-2">
+            <div class="text-[12px] font-semibold mb-1">验签返回载荷：</div>
+            <pre class="p-3 rounded bg-slate-900 text-emerald-300 text-[12px] overflow-x-auto">{{
+              web3Result
+            }}</pre>
+          </div>
+        </div>
+
+        <div class="pf-card">
+          <h3 class="m-0 mb-2 text-[15px] font-semibold">前端 DApp / 登录页极简接入示例（零第三方 Web3 库依赖）</h3>
+          <pre class="p-3 rounded bg-slate-900 text-slate-100 text-[12.5px] overflow-x-auto">// 1. 请求用户 EVM 钱包地址并拉取防重放 SIWE 挑战消息（若为外部 DApp 跳板，附加 clientId 与白名单 redirectUri）
+const [address] = await window.ethereum.request({ method: "eth_requestAccounts" });
+const chainId = parseInt(await window.ethereum.request({ method: "eth_chainId" }), 16);
+const ch = await fetch("/api/oauth/web3/challenge", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ chainType: "evm", address, chainId /*, clientId: "my-dapp", redirectUri: "https://dapp.io/cb" */ }),
+}).then((r) => r.json());
+
+// 2. 唤起钱包对 EIP-4361 标准文本签名（零 Gas，私钥永不出钱包）
+const signature = await window.ethereum.request({ method: "personal_sign", params: [ch.message, address] });
+
+// 3. 提交签名换取平台 JWT（或获取第三方 DApp 加密签名回调 redirectUrl）
+const res = await fetch("/api/oauth/web3/verify", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ nonce: ch.nonce, message: ch.message, signature }),
+}).then((r) => r.json());
+if (res.mode === "external_redirect") location.href = res.redirectUrl;</pre>
+        </div>
+      </div>
+
+      <!-- Tab 5: Integration Code Snippets -->
       <div v-else class="flex flex-col gap-4">
         <div class="pf-card">
           <h2 class="m-0 mb-2 text-[16px] font-semibold">场景 A：系统内应用默认跳转接入</h2>

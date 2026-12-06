@@ -49,7 +49,7 @@ var (
 	}
 	reservedRouteIDs = map[string]bool{
 		"mock": true, "admin": true, "console": true,
-		"providers": true, "exchange": true, "external": true,
+		"providers": true, "exchange": true, "external": true, "web3": true,
 	}
 )
 
@@ -232,6 +232,9 @@ func newRouter(db *gorm.DB) *gin.Engine {
 
 	// 2. 系统内一次性兑换码换平台 JWT 对
 	r.POST("/api/oauth/exchange", handleExchange)
+
+	// 2b. Web3 非托管钱包登录与绑定（EVM EIP-4361 SIWE & Solana Ed25519 SIWS + 第三方 DApp 加密跳板）
+	mountWeb3Routes(r, db)
 
 	// 3. 第三方外部应用服务端 Ticket 一次性核验接口（HMAC-SHA256 验签 + 防重放）
 	r.POST("/api/oauth/external/verify", func(c *gin.Context) {

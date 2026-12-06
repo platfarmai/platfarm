@@ -21,7 +21,7 @@
 | :--- | :--- | :--- | :--- |
 | Identity / Tenants / SSO / RS256 JWT | `auth` | `/auth`, `/oauth` | Issues 2h `access` tokens, internal `service` tokens (`client_credentials`), and partner `app` tokens |
 | User Profile / TOTP 2FA | `svc-users` | `/api/users` | User directory, password reset, MFA |
-| Social / Custom OIDC & OAuth2 Broker | `svc-oauth` | `/api/oauth` | Built-in **Google, Discord, GitHub, WeChat, Feishu** + zero-code custom OAuth2/OIDC + allowlisted external URL redirect broker (HMAC-SHA256 + AES-256-GCM) |
+| Social, Custom OIDC & Web3 Wallet Auth Broker | `svc-oauth` | `/api/oauth` | Built-in **Google, Discord, GitHub, WeChat, Feishu** + zero-code custom OAuth2/OIDC + **non-custodial Web3 Wallet Login (EVM EIP-4361 SIWE `secp256k1` & Solana `Ed25519` SIWS + account binding)** + allowlisted external URL/DApp redirect broker (HMAC-SHA256 + AES-256-GCM) |
 | Cross-Service RBAC Grants | `svc-grants` | `/api/grants` | Assigns `roles.vocabulary` declared in each service manifest |
 | Dynamic Config & Secret Vault | `svc-config` | `/api/config` | PostgreSQL + AES-256-GCM vault; two-way Nacos (`/v1/cs/configs`) & Apollo (`/configs/...`) interop |
 | Compliance Audit Trail | `svc-audit` | `/api/audit` | Cluster-wide append-only audit log (`exposes.scopes: [read, write]`) |
@@ -39,6 +39,7 @@
 - **`svc-pay`** (`E:\work\demos\incubating\svc-pay`, `/api/pay`): Unified Collect, Refund (anti-over-refund two-phase lock), Transfer/Payout, and Active Query across **Stripe, PayPal, WeChat Pay v3, Alipay, EPay, and Sandbox**.
 - **`svc-sub`** (`E:\work\demos\incubating\svc-sub`, `/api/sub`): SaaS subscription plans (`free / pro / team`), tenant entitlement periods, batch coupon / redeem code (`PF-XXXX-XXXX`) generator & atomic redemption, bridging `svc-pay` ↔ `svc-billing`.
 - **`svc-rag`** (`E:\work\demos\incubating\svc-rag`, `/api/rag`): Multi-tenant knowledge base chunking, dual embeddings (`svc-ai`/OpenAI + local 256-dim hash fallback), and BM25 × Cosine Vector RRF hybrid retrieval.
+- **`svc-scout`** (`E:\work\demos\incubating\svc-scout`, `/api/scout`): Compliant web & news intelligence engine — Clean Markdown Readability extractor, RSS/Atom/Sitemap + Octoparse-style `list_detail` pipelines, `robots.txt` & daily quota guardrails (halts immediately on anti-bot challenges without bypass), optional `SCOUT_BROWSER_URL` SPA render bridge, and auto-sync into `svc-rag` / `svc-mesh` MCP tools.
 - **`svc-realtime`** (`E:\work\demos\incubating\svc-realtime`, `/api/realtime`): Browser SSE (`Last-Event-ID` gapless replay) + zero-dep RFC 6455 WebSocket push gateway with Redis Pub/Sub multi-replica fanout.
 - **`svc-io`** (`E:\work\demos\incubating\svc-io`, `/api/io`): Crash-healing async batch Import & Export center (native zero-CGO `.xlsx` / BOM-CSV / JSONL) tightly integrated with `svc-file` presigned S3/MinIO storage, downloadable failed-row error reports, and `svc-realtime` progress push.
 - **`svc-crypto`** (`E:\work\demos\incubating\svc-crypto`, `/api/crypto`) + `sdk/go/pfcrypto`: Bi-directional API payload encryption (ECDH P-256 / PSK + HKDF-SHA256 + AES-256-GCM), zero-code full-ciphertext gateway tunnel (`POST /api/crypto/tunnel`), anti-replay nonce guard, smooth key rotation, and **North-South encrypted × East-West internal plaintext zero-overhead fast path**.
