@@ -210,6 +210,9 @@ docker compose --profile bundled-db --profile bundled-s3 --profile proxy --profi
 - ⚡ **`svc-realtime`（WebSocket / SSE 实时推送）**：零依赖浏览器 SSE（支持 `Last-Event-ID` 断线回放）+ RFC 6455 WebSocket 长连接网关，支持 Redis Pub/Sub 跨机广播。
 - 📥 **`svc-io`（异步批量导入导出中心）**：后台租约队列异步处理原生 `.xlsx` / 防乱码 `CSV` / `JSONL`，深度联动 `svc-file` 直传归档结果与失败行明细报告，并通过 `svc-realtime` 实时推送进度。
 - 🔐 **`svc-crypto`（全密文通信与防重放隧道）**：零改业务代码为前端/App 提供 ECDH P-256 / PSK 全密文网关隧道、在线 WebCrypto 联调沙箱与平滑密钥轮换。
+- ⛓️ **`svc-chain`（多链 RPC 容灾与区块索引底座）**：100% 非托管多链只读 RPC 熔断容灾池、纯 Go ABI `ownerOf`/`balanceOf`/ENS 解析与防分叉回滚（Reorg-Safe）合约事件监听。
+- ✉️ **`svc-nftmail`（NFT 身份动态路由加密邮箱）**：发往 `bayc-8888` 等 NFT 身份的端到端加密信件通过实时 `ownerOf` 自动追随最新持有人，内置持仓白名单与陌生人质押邮资（认可退还 / 垃圾罚没）防钓鱼门禁。
+- 💱 **`svc-dex`（非托管 DEX 聚合路由与 EIP-712 链下订单簿）**：零私钥触网多跳最优闪兑路由 + 零 Gas 费 EIP-712/Ed25519 链下签名限价单与 NFT 盘口，输出未签名原子交割 Calldata 并联动 `svc-mesh` 人工确认闸门。
 - 📝 **`svc-cms`（企业内容管理套件）** · 📊 **`svc-gitpulse`（研发效能分析）** · 🎥 **`svc-vision`（智能视觉 NVR）** · 📢 **`svc-ads`（广告投放管理）**。
 
 ---

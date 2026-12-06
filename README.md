@@ -194,6 +194,9 @@ Install from **`/platform/console/` → Plugin Marketplace** or via `pctl market
 - ⚡ **`svc-realtime`**: Zero-dep browser SSE (`Last-Event-ID` gapless replay) + RFC 6455 WebSocket push gateway with Redis Pub/Sub multi-host fanout.
 - 📥 **`svc-io`**: Crash-healing async batch Import & Export center (native `.xlsx` / BOM-CSV / JSONL) tightly linked with `svc-file` presigned S3 storage, failed-row CSV reports, and `svc-realtime` progress push.
 - 🔐 **`svc-crypto`**: Zero-code full-ciphertext gateway tunnel (`/api/crypto/tunnel`), ECDH P-256 key rotation, PSK channels, and live browser WebCrypto sandbox.
+- ⛓️ **`svc-chain`**: 100% non-custodial multi-chain RPC failover pool (`EVM` & `Solana`), pure-Go ABI `ownerOf`/`balanceOf`/ENS queries, and Reorg-safe contract event indexer.
+- ✉️ **`svc-nftmail`**: Ownership-routed Web3 & NFT E2EE mailbox — mail sent to NFT identities (`bayc-8888@...`) dynamically follows live `ownerOf` holders, backed by Token-Gated allowlists and `svc-billing` refundable micro-postage staking.
+- 💱 **`svc-dex`**: Non-custodial multi-hop Swap router & zero-gas EIP-712 / Solana off-chain signed orderbook (CLOB) generating unsigned atomic settlement calldata with `svc-mesh` HITL wallet approval gates.
 - 📝 **`svc-cms`** · 📊 **`svc-gitpulse`** · 🎥 **`svc-vision`** · 📢 **`svc-ads`**.
 
 ---

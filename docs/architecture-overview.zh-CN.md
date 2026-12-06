@@ -448,3 +448,39 @@ flowchart LR
     L1 & L2 --> Prune
     Prune --> RAGSink & IOSink & MeshMCP
 ```
+
+---
+
+## 12. 100% 非托管 Web3 插件矩阵拓扑（`svc-oauth` × `svc-chain` × `svc-nftmail` × `svc-dex`）
+
+PlatFarm 的区块链扩展严格遵循**「私钥永不触网（100% Non-Custodial），链下做毫秒级索引/隐私信封/订单撮合，链上做所有权验签与原子交割」**原则，底座与三大垂直 Web3 插件各司其职、深度协同：
+
+```mermaid
+flowchart TB
+    Wallet["用户自有钱包 (MetaMask · Rabby · OKX · Phantom · 硬件钱包)<br/>私钥 100% 留存本地 · 仅签署 SIWE / EIP-712 / 最终上链交易"]
+
+    subgraph BaseAuth["身份底座 (services/svc-oauth)"]
+        WLogin["Web3 钱包登录与账号绑定 (/api/oauth/web3/*)<br/>纯 Go EIP-4361 SIWE (secp256k1) & Solana SIWS (Ed25519) 验签<br/>签发标准平台 RS256 JWT + 支持外部 DApp 加密重定向跳板"]
+    end
+
+    subgraph Web3Suite["非托管 Web3 业务插件矩阵 (platfarmai/demos)"]
+        Chain["svc-chain (/api/chain)<br/>多链 RPC 熔断容灾池 · 纯 Go ABI ownerOf/balanceOf/ENS<br/>Reorg-Safe 防分叉确认块事件索引"]
+        NFTMail["svc-nftmail (/api/nftmail)<br/>NFT 资产身份动态路由 (bayc-8888 随 ownerOf 自动移交新主人)<br/>Token-Gated 持仓门禁 + 陌生人质押邮资 + ECDH P-256 E2EE 信封"]
+        DEX["svc-dex (/api/dex)<br/>多跳 AMM 最优闪兑路由 + 滑点/冲击熔断护栏<br/>零 Gas EIP-712 链下签名订单簿 (CLOB) -> 输出未签名原子结算 Calldata"]
+    end
+
+    subgraph CoreCap["零重复造轮子：复用的底座能力"]
+        File["svc-file (S3/MinIO E2EE 密文信封归档)"]
+        Billing["svc-billing (陌生人防钓鱼邮资冻结/认可原路退还)"]
+        RT["svc-realtime (WebSocket 秒级盘口深度/区块确认/新信弹窗)"]
+        Mesh["svc-mesh (DeFAI 交易寻优与 approval_required 人工确认闸门)"]
+    end
+
+    Wallet -->|"1. SIWE / SIWS 签名"| WLogin
+    Wallet -->|"2. 本地加密发信 / EIP-712 零 Gas 挂单 / 最终广播"| NFTMail & DEX
+    NFTMail -->|"实时核验 ownerOf & 持仓"| Chain
+    DEX -->|"核验 Maker 持仓 & 追踪链上交割"| Chain
+    Chain -->|"海外公链 RPC 按需经 outbound-proxy"| PublicChains[("Ethereum · Base · Arbitrum · BSC · Solana")]
+    NFTMail --> File & Billing & RT
+    DEX --> RT & Mesh
+```
