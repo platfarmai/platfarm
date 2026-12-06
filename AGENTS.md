@@ -43,6 +43,7 @@
 - **`svc-realtime`** (`E:\work\demos\incubating\svc-realtime`, `/api/realtime`): Browser SSE (`Last-Event-ID` gapless replay) + zero-dep RFC 6455 WebSocket push gateway with Redis Pub/Sub multi-replica fanout.
 - **`svc-io`** (`E:\work\demos\incubating\svc-io`, `/api/io`): Crash-healing async batch Import & Export center (native zero-CGO `.xlsx` / BOM-CSV / JSONL) tightly integrated with `svc-file` presigned S3/MinIO storage, downloadable failed-row error reports, and `svc-realtime` progress push.
 - **`svc-crypto`** (`E:\work\demos\incubating\svc-crypto`, `/api/crypto`) + `sdk/go/pfcrypto`: Bi-directional API payload encryption (ECDH P-256 / PSK + HKDF-SHA256 + AES-256-GCM), zero-code full-ciphertext gateway tunnel (`POST /api/crypto/tunnel`), anti-replay nonce guard, smooth key rotation, and **North-South encrypted × East-West internal plaintext zero-overhead fast path**.
+- **`svc-orderbook`** (`E:\work\demos\incubating\svc-orderbook`, `/api/orderbook`): Multi-tenant P2P Escrow Orderbook & OTC Matching Engine — fixed-point micro-unit pricing, 24h anti-wash-trade median reference price (±15% band), seller supply declarations & whole-order quote matcher, atomic lock & 15-min buyer reservation, idempotent escrow/settlement/refund ledger, permission-gated private delivery links, pluggable external listing verifier (`none` / `webhook` / `poe2_trade` Gzip L1+L2), and embedded `/console` dispute arbitration UI.
 - **`svc-cms`** (`E:\work\platfarm-cms`, `/api/cms`): Editorial CMS with `admin / editor / author` roles & publish workflow.
 - **`svc-gitpulse`** (`/api/gitpulse`), **`svc-vision`** (`/api/vision`), **`svc-ads`** (`/api/ads`): Available via `pctl market search` or [https://platfarmai.github.io/market-index/](https://platfarmai.github.io/market-index/).
 
@@ -58,6 +59,9 @@ E:\work\platfarm\tools\pctl\pctl.exe new svc-<name> --full --out E:\work\<my-pro
 
 # Or minimal API-only service (Go / Rust / Python / PHP):
 E:\work\platfarm\tools\pctl\pctl.exe new svc-<name> --lang go --out E:\work\<my-project>\svc-<name>
+
+# Strangler-Fig migration parity check (strict-type JSON diff between legacy & PlatFarm Go):
+go run ./tools/pf-diff --legacy http://127.0.0.1:3000 --platfarm http://127.0.0.1:18000 --paths "/api/items"
 ```
 
 ---
