@@ -189,6 +189,7 @@ services:
       S3_ACCESS_KEY: ${SVC_FILE_S3_ACCESS_KEY:-${S3_ACCESS_KEY:-}}
       S3_SECRET_KEY: ${SVC_FILE_S3_SECRET_KEY:-${S3_SECRET_KEY:-}}
       S3_BUCKET: ${SVC_FILE_S3_BUCKET:-${S3_BUCKET:-}}
+      PF_ACCEPT_SERVICE_TOKENS: '*'
     volumes:
       - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro
       - ./.keys/jwks-extra:/pf/jwt-extra:ro

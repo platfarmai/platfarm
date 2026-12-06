@@ -312,3 +312,105 @@ sequenceDiagram
     Note over RAG: pform.TenantRepo 强租户隔离 · BM25 双语词法分 × 256/1536维余弦分 → RRF 融合排序
     RAG-->>Browser: 返回 Top-K 精准溯源切片与组装好的大模型 Context Prompt
 ```
+
+---
+
+## 9. 零 Sidecar 智能体网格（Agent Mesh：`svc-mesh` · MCP + Google A2A 双栈架构）
+
+传统多智能体框架常共用单一特权密钥、缺乏跨租户隔离与死循环熔断；若效仿重型 Service Mesh 为每个容器挂载 Sidecar，又会让单机内存翻倍。PlatFarm 采用**「清单驱动自动汇聚（`PF_MCP_CATALOG`）+ 零 Sidecar 协议与护栏中枢（`svc-mesh`）」**设计：
+
+### 9.1 智能体网格总体协同拓扑图
+
+```mermaid
+flowchart TB
+    ExtIDE["外部 AI 客户端 (Cursor · Claude Desktop · Antigravity · Web 端)"] -->|"MCP JSON-RPC 2.0 / A2A HTTP"| KongGW["Kong :18000 (锚定真实用户身份与 TenantID)"]
+
+    subgraph MeshCore["svc-mesh 零 Sidecar 智能体网格中枢 (/api/mesh)"]
+        Catalog["全局工具与专职 Agent 注册表 (pctl sync 自动注入 PF_MCP_CATALOG + 自定义工具)"]
+        Supervisor["Supervisor 语义路由器 & Google A2A 委派器"]
+        Guardrails["四重企业级护栏: 1. OBO 租户继承与最小 Scope 降权 · 2. X-PF-Mesh-Hop 环路/跳数熔断 · 3. 单任务积分预算上限 · 4. 高危工具 HITL 人工审批闸门"]
+    end
+
+    subgraph Compute["异构推理算力层"]
+        LLMAgent["毫秒级 API 智能体 (svc-ai)"]
+        CLIAgent["重型沙箱智能体 (ai-cli-worker)"]
+        RemoteA2A["外部合作方远程 A2A Agent"]
+    end
+
+    subgraph GovernedTools["平台全量微服务即受控 MCP Tools (内网明文零损耗调用)"]
+        ToolRAG["rag.query / rag.list_collections"]
+        ToolSubPay["sub.current_entitlement / pay.create_order / pay.refund (需审批!)"]
+        ToolInfra["svc-billing 扣点 · svc-realtime 实时弹窗 · svc-audit 全链路留痕"]
+    end
+
+    KongGW --> MeshCore
+    Catalog --> Supervisor --> Guardrails
+    Guardrails --> LLMAgent & CLIAgent & RemoteA2A
+    Guardrails -->|"透传 X-PF-User-Token (OBO) + X-PF-Mesh-Hop"| ToolRAG & ToolSubPay & ToolInfra
+```
+
+### 9.2 A2A 专职委派与高危工具人工审批（Human-in-the-Loop）时序逻辑图
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant User as 业务人员 / 管理员浏览器
+    participant Mesh as svc-mesh 智能体网格
+    participant FinAgent as finops-specialist 财务智能体
+    participant RT as svc-realtime 实时推送
+    participant Pay as svc-pay 收付中心
+
+    User->>Mesh: POST /api/mesh/a2a/tasks ("对订单 ORD-1001 发起 99 元原路退款")
+    Note over Mesh: 1. 校验 X-PF-Mesh-Hop < maxHops 且无环路 · 2. Supervisor 匹配技能路由至 finops-specialist
+    Mesh->>FinAgent: 委派子任务 (hop=1, 锁定最大预算 maxCredits)
+    FinAgent->>Mesh: 请求调用工具 pay.refund (orderNo=ORD-1001, amount=9900)
+    Note over Mesh: 校验 finops-specialist 具备 svc-pay:pay.refund.write 权限 · 检测到 approval_required=true!
+
+    Mesh->>Mesh: 拦截真实下游调用 → 写入 mesh_approvals(status=pending) 并将任务置为 awaiting_approval
+    Mesh->>RT: pfclient.RealtimePush 广播高危操作待审批事件
+    RT-->>User: 管理台毫秒级弹出待审批卡片 (#approvalId)
+    Mesh-->>User: 返回 { status: "awaiting_approval", approvalId }
+
+    User->>Mesh: 管理员点击「批准放行」 POST /api/mesh/approvals/{id}/decide (approve)
+    Mesh->>Pay: 携带原发起人 X-PF-User-Token (OBO) 执行 POST /api/pay/v1/refunds
+    Pay-->>Mesh: 两阶段行锁防超退执行成功
+    Mesh-->>User: 更新 mesh_runs 状态为 succeeded 并记录完整审计瀑布流!
+```
+
+---
+
+## 10. 异步批量导入导出与文件中心协同逻辑（`svc-io` × `svc-file` × `svc-realtime`）
+
+海量数据导入导出绝不能在同步 HTTP 请求内阻塞执行，也绝不能把临时文件堆在无状态业务容器本地磁盘。`svc-io` 通过**两阶段租约后台队列 + 原生零 CGO `.xlsx`/BOM-CSV/JSONL 编解码 + `svc-file` S3/MinIO 预签名直传直下**实现全链路无状态解耦：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Browser as 用户浏览器
+    participant FileSvc as svc-file 文件管理中心
+    participant S3 as MinIO / S3 对象存储
+    participant IO as svc-io 异步导入导出中心
+    participant Biz as 目标业务服务 (如 svc-order)
+    participant RT as svc-realtime 实时推送
+
+    rect rgb(240, 248, 255)
+        Note over Browser,RT: 场景 A：大文件异步批量导入 + 失败行报告归档
+        Browser->>FileSvc: 1. POST /api/file/upload-url 申请预签名上传
+        Browser->>S3: 2. 浏览器直传 .xlsx / .csv 源文件 (不占网关内存)
+        Browser->>IO: 3. POST /api/io/imports (提交 sourceFileId + 模板编码, 立即返回 202 pending)
+        IO->>FileSvc: 4. 后台租约 Worker 携带 OBO 身份获取下载链接并流式读取 S3 源文件
+        IO->>Biz: 5. 逐行校验必填/类型 → 合法行分批写入目标服务 (非法行收集错误原因)
+        opt 存在校验失败行
+            IO->>FileSvc: 6. 自动生成「失败行明细 CSV」并经预签名 PUT 归档至 svc-file (errorFileId)
+        end
+        IO->>RT: 7. 推送实时进度与完成通知 (succeeded / partial_failed)
+    end
+
+    rect rgb(245, 255, 245)
+        Note over Browser,RT: 场景 B：海量数据异步导出归档
+        Browser->>IO: 1. POST /api/io/exports (format=xlsx/csv/jsonl, 立即返回 202 pending)
+        IO->>Biz: 2. 后台 Worker 拉取业务数据 → 纯 Go 编码生成原生 OpenXML .xlsx 或防乱码 CSV
+        IO->>FileSvc: 3. pfclient.FileUploadBytes 预签名直传归档至 S3 (记录 resultFileId)
+        IO->>RT: 4. 毫秒级推送导出就绪弹窗 → 浏览器经 svc-file 预签名直下成品文件!
+    end
+```

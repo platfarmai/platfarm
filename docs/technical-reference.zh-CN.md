@@ -42,7 +42,7 @@
 | :--- | :--- | :--- |
 | **基础元数据** | `manifest: v1`, `id`, `version`, `lang`, `trust` | `id` 必须与目录名一致；第三方插件设 `trust: third-party` |
 | **网关挂载** | `mount.path`, `strip_path`, `public_routes`, `admin_routes`, `website` | 禁止占用保留前缀 `/auth`、`/platform`、`/internal`、`/docs`；`website: true` 独占根路径 `/` |
-| **认证与授权** | `auth.required`, `accept_service_tokens`, `roles`, `exposes.scopes`, `open_api` | L1 网关验签、L2 网关 Scope/Admin 拦截、L3 业务细粒度语义 |
+| **认证与授权** | `auth.required`, `accept_service_tokens`, `roles`, `exposes.scopes`, `open_api`, `mcp_tools` | L1 网关验签、L2 网关 Scope/Admin 拦截、L3 业务语义；`mcp_tools`（及 `open_api` 自动映射）由 `pctl sync` 汇聚为 `PF_MCP_CATALOG` 供智能体网格受控调用 |
 | **运行与代理** | `runtime.port`, `health`, `healthcheck`, `drain_seconds`, `outbound_proxy`, `extra_networks`, `env` | `outbound_proxy: optional\|required` 自动接入 `proxy-net` 并合成防误伤 `NO_PROXY`（仅限第一方） |
 | **数据隔离** | `data.database`, `data.schema`, `data.table_prefix` | 默认共享单实例 `DATABASE_URL` 并按服务自动隔离独立 PostgreSQL Schema（`?search_path=svc_<name>`）；支持显式 `<SVC>_DATABASE_URL` 无缝覆盖独立物理库 |
 | **第三方沙箱** | `source.image`, `source.digest`, `permissions.needs_identity`, `permissions.calls`, `permissions.egress`, `resources` | 镜像 Digest + Cosign 锁定；出网仅允许走 Squid 域名白名单代理 |

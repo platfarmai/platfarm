@@ -291,10 +291,13 @@ func sameTenant(f fileRow, claims *Claims) bool {
 	return f.TenantID == claims.TenantId
 }
 
-// L3 归属判定（架构 §5）：private 仅 owner；admin 越权；public 任意登录者可读。
+// L3 归属判定（架构 §5）：private 仅 owner；admin 或授权 service token 放行；public 任意登录者可读。
 func canRead(f fileRow, claims *Claims) bool {
 	if !sameTenant(f, claims) {
 		return false
+	}
+	if claims.TokenType == "service" {
+		return true
 	}
 	return f.Visibility == "public" || f.OwnerID == claims.UserId || claims.Role == "admin"
 }

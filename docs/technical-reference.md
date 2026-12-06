@@ -30,7 +30,7 @@ This document consolidates PlatFarm's wire contracts, manifest specification, `p
 | :--- | :--- | :--- |
 | **Metadata** | `manifest: v1`, `id`, `version`, `lang`, `trust` | `id` must match directory name; third-party plugins set `trust: third-party` |
 | **Routing** | `mount.path`, `strip_path`, `public_routes`, `admin_routes`, `website` | Reserved prefixes `/auth`, `/platform`, `/internal`, `/docs` are forbidden |
-| **Access Control** | `auth.required`, `accept_service_tokens`, `roles`, `exposes.scopes`, `open_api` | Enforces L1 JWT, L2 gateway scope/admin gates, and L3 service semantics |
+| **Access Control & Agent Mesh** | `auth.required`, `accept_service_tokens`, `roles`, `exposes.scopes`, `open_api`, `mcp_tools` | Enforces L1 JWT, L2 gateway scope/admin gates, L3 service semantics, and auto-compiles `mcp_tools` / `open_api` into `PF_MCP_CATALOG` for `svc-mesh` |
 | **Runtime & Proxy** | `runtime.port`, `health`, `healthcheck`, `drain_seconds`, `outbound_proxy`, `extra_networks`, `env` | `outbound_proxy: optional\|required` attaches `proxy-net` and injects auto-synthesized `NO_PROXY` (first-party only) |
 | **Data Isolation** | `data.database`, `data.schema`, `data.table_prefix` | Shares single root `DATABASE_URL` by default with automatic per-service PostgreSQL schema isolation (`?search_path=svc_<name>`); supports optional `<SVC>_DATABASE_URL` dedicated DB overrides |
 | **Sandbox** | `source.image`, `source.digest`, `permissions.needs_identity`, `permissions.calls`, `permissions.egress`, `resources` | Digest + Cosign pinned; outbound traffic restricted to Squid domain allowlists |

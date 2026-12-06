@@ -35,10 +35,12 @@
 
 ### 2.2 Ready-to-Install Official Plugins (`platfarmai/market-index` & `platfarmai/demos`)
 
+- **`svc-mesh`** (`E:\work\demos\incubating\svc-mesh`, `/api/mesh`): Zero-sidecar **Agent Mesh** control plane & runtime — auto-discovers cluster `mcp_tools` (`PF_MCP_CATALOG`), exposes **MCP JSON-RPC 2.0 Streamable HTTP** (`/api/mesh/mcp`) + **Google A2A Agent Cards & Delegation** (`/api/mesh/a2a/tasks`), and enforces 4-layer guardrails (OBO tenant + least-privilege scope, `X-PF-Mesh-Hop` loop breaker, per-run credit budget cap, and Human-in-the-Loop high-risk tool approval).
 - **`svc-pay`** (`E:\work\demos\incubating\svc-pay`, `/api/pay`): Unified Collect, Refund (anti-over-refund two-phase lock), Transfer/Payout, and Active Query across **Stripe, PayPal, WeChat Pay v3, Alipay, EPay, and Sandbox**.
 - **`svc-sub`** (`E:\work\demos\incubating\svc-sub`, `/api/sub`): SaaS subscription plans (`free / pro / team`), tenant entitlement periods, batch coupon / redeem code (`PF-XXXX-XXXX`) generator & atomic redemption, bridging `svc-pay` ↔ `svc-billing`.
 - **`svc-rag`** (`E:\work\demos\incubating\svc-rag`, `/api/rag`): Multi-tenant knowledge base chunking, dual embeddings (`svc-ai`/OpenAI + local 256-dim hash fallback), and BM25 × Cosine Vector RRF hybrid retrieval.
 - **`svc-realtime`** (`E:\work\demos\incubating\svc-realtime`, `/api/realtime`): Browser SSE (`Last-Event-ID` gapless replay) + zero-dep RFC 6455 WebSocket push gateway with Redis Pub/Sub multi-replica fanout.
+- **`svc-io`** (`E:\work\demos\incubating\svc-io`, `/api/io`): Crash-healing async batch Import & Export center (native zero-CGO `.xlsx` / BOM-CSV / JSONL) tightly integrated with `svc-file` presigned S3/MinIO storage, downloadable failed-row error reports, and `svc-realtime` progress push.
 - **`svc-crypto`** (`E:\work\demos\incubating\svc-crypto`, `/api/crypto`) + `sdk/go/pfcrypto`: Bi-directional API payload encryption (ECDH P-256 / PSK + HKDF-SHA256 + AES-256-GCM), zero-code full-ciphertext gateway tunnel (`POST /api/crypto/tunnel`), anti-replay nonce guard, smooth key rotation, and **North-South encrypted × East-West internal plaintext zero-overhead fast path**.
 - **`svc-cms`** (`E:\work\platfarm-cms`, `/api/cms`): Editorial CMS with `admin / editor / author` roles & publish workflow.
 - **`svc-gitpulse`** (`/api/gitpulse`), **`svc-vision`** (`/api/vision`), **`svc-ads`** (`/api/ads`): Available via `pctl market search` or [https://platfarmai.github.io/market-index/](https://platfarmai.github.io/market-index/).
@@ -77,7 +79,7 @@ Located at `sdk/go/pform` (auto-staged into `./sdk/pform` by `pctl new` / `pctl 
    - `repo := pform.NewRepo[Order](db)` provides `Find(ctx, id)`, `FirstWhere`, `All`, `Create`, `Save`, `Updates`, `Delete`, `Exists`, `Count`, `Paginate(ctx, page, perPage, scopes...)`, and transactional `repo.WithTx(tx)` inside `pform.Transaction(ctx, db, fn)`.
    - For multi-tenant tables (`tenant_id`), prefer `trepo := pform.NewTenantRepo[Order](db)` paired with `ctx = pform.WithTenantID(ctx, claims.TenantId)` to enforce fail-closed tenant isolation across all queries, updates, and deletes.
 4. **Inter-Service Client SDK (`sdk/go/pfclient`)**:
-   - `cli := pfclient.FromEnv()` automatically caches and refreshes `client_credentials` `service` tokens (`/auth/service-token`), propagates `X-Request-Id` & `X-PF-User-Token` (OBO), and provides typed helpers (`BillingWallet`, `BillingCharge`, `BillingTopup`, `AuditRecord`, `NotifySend`, `JobsEnqueue`, `PayCreateOrder`, `RealtimePush`).
+   - `cli := pfclient.FromEnv()` automatically caches and refreshes `client_credentials` `service` tokens (`/auth/service-token`), propagates `X-Request-Id`, `X-PF-User-Token` (OBO), & `X-PF-Mesh-Hop` / `X-PF-Mesh-Trace`, and provides typed helpers (`BillingWallet`, `BillingCharge`, `BillingTopup`, `AuditRecord`, `NotifySend`, `JobsEnqueue`, `PayCreateOrder`, `RealtimePush`, `MeshDelegate`, `MeshCallTool`, `FileUploadBytes`, `FileDownloadBytes`).
 
 ---
 

@@ -28,7 +28,7 @@
 | **🏢 开箱即齐 13 大底座服务** | 内置统一身份与多租户、2FA 用户中心、**全渠道 OAuth2/OIDC 联合登录（Google / Discord / GitHub / 微信 / 飞书 + 零代码自定义渠道 + 第三方站点 HMAC/AES 加密跳板）**、跨服务角色授权、**动态配置与密钥中心（双向互通 Nacos / Apollo）**、合规审计、多租户额度钱包、S3 文件直传、事务通知、崩溃自愈任务队列、开放平台配额与通用数据网关。 |
 | **🔐 南北向全密文 × 东西向零损耗** | 提供全密文防重放隧道插件 `svc-crypto` 与原生中间件 `sdk/go/pfcrypto`（ECDH P-256 / PSK + AES-256-GCM + 时间戳/Nonce 防重放）；**对外公网接口防抓包防篡改，对内 `core-net` 微服务互调默认明文直通零 CPU 损耗**。 |
 | **🗄️ 单库多 Schema 零运维隔离** | 整套实例仅需配置**单个 PostgreSQL 数据库**（`DATABASE_URL`），启动时自动为每个服务创建并隔离专属 Schema（`?search_path=svc_<name>`），告别繁琐手工建库；高吞吐核心服务随时可通过 `<SVC>_DATABASE_URL` 零改代码热拆独立物理库。 |
-| **🤖 API + CLI 双引擎 AI 中心** | 既提供多协议互转的 **LLM API 网关**（国内模型直连 × 海外模型自动走代理智能分流），又独创 **官方 CLI 沙箱工作台**——后台点选按需安装 `Claude Code` / `Codex` / `Antigravity` / `Grok`，浏览器内嵌真终端（Web Console）直接扫码/设备码授权，升级容器免重装免重登。 |
+| **🤖 API + CLI 双引擎 AI 与 Agent Mesh** | 既提供多协议互转的 **LLM API 网关**与 **官方 CLI 沙箱工作台**（`Claude Code` / `Codex` / `Antigravity` / `Grok` 网页真终端免重装登录），又提供**零 Sidecar 智能体网格 `svc-mesh`**（自动将微服务清单汇聚为受控 **MCP 工具**，支持 **Google A2A** 专职委派、跳数/预算硬熔断与高危操作人工审批）。 |
 | **🛡️ 零信任沙箱 + 静态插件市场** | 对外仅开放 `:18000` 唯一网关端口；第三方插件运行在独立隔离网络 + 专属数据库 + Squid 域名白名单沙箱中；官方静态插件市场支持 **CDN + Git Raw 双源自动容灾**，已内置统一支付 `svc-pay`、加密隧道 `svc-crypto`、内容管理 `svc-cms` 等生产级套件。 |
 
 ---
@@ -202,10 +202,12 @@ docker compose --profile bundled-db --profile bundled-s3 --profile proxy --profi
 ### 6.2 通道二：可视化插件商店 & 官方精品插件即装即用
 
 在控制台 **`/platform/console/` →「插件商店」** 或通过 `pctl market install <id>` 一键零停机热装官方与社区插件：
+- 🕸️ **`svc-mesh`（零 Sidecar 智能体网格 · MCP & A2A）**：`pctl sync` 自动将各服务清单汇聚为全局受控 MCP 工具，支持专职智能体语义委派（Google A2A）、OBO 租户防越权、跳数/预算硬熔断与高危操作人工审批挂起。
 - 💳 **`svc-pay`（统一多渠道收单插件）**：打通 **Stripe、PayPal、微信支付 v3、支付宝、易支付与沙箱** 的收款、两阶段防超退退款、企业付款与主动查单。
 - 🎫 **`svc-sub`（SaaS 套餐订阅与卡密兑换）**：内置多档套餐权益、周期续订顺延、批量生成促销兑换码（`PF-XXXX-XXXX`），通过 `sdk/go/pfclient` 自动串联 `svc-pay` 收钱与 `svc-billing` 发点。
 - 🧠 **`svc-rag`（企业知识库与混合检索）**：零额外向量库运维，基于智能文档切片 + 双模 Embedding + **BM25 × Vector RRF 混合召回**构建多租户知识库。
 - ⚡ **`svc-realtime`（WebSocket / SSE 实时推送）**：零依赖浏览器 SSE（支持 `Last-Event-ID` 断线回放）+ RFC 6455 WebSocket 长连接网关，支持 Redis Pub/Sub 跨机广播。
+- 📥 **`svc-io`（异步批量导入导出中心）**：后台租约队列异步处理原生 `.xlsx` / 防乱码 `CSV` / `JSONL`，深度联动 `svc-file` 直传归档结果与失败行明细报告，并通过 `svc-realtime` 实时推送进度。
 - 🔐 **`svc-crypto`（全密文通信与防重放隧道）**：零改业务代码为前端/App 提供 ECDH P-256 / PSK 全密文网关隧道、在线 WebCrypto 联调沙箱与平滑密钥轮换。
 - 📝 **`svc-cms`（企业内容管理套件）** · 📊 **`svc-gitpulse`（研发效能分析）** · 🎥 **`svc-vision`（智能视觉 NVR）** · 📢 **`svc-ads`（广告投放管理）**。
 
