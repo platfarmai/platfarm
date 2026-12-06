@@ -48,6 +48,10 @@ func main() {
 	gin.SetMode(gin.ReleaseMode)
 	r, _ := newRouter(ormDB)
 
+	sweeperCtx, stopSweeper := context.WithCancel(context.Background())
+	defer stopSweeper()
+	StartHoldSweeper(sweeperCtx, ormDB)
+
 	srv := &http.Server{Addr: ":8080", Handler: r}
 	go func() {
 		log.Println("svc-billing listening on :8080")
@@ -59,6 +63,7 @@ func main() {
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
 	<-ch
 	draining.Store(true)
+	stopSweeper()
 	sctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(sctx)
@@ -131,6 +136,7 @@ func newRouter(ormDB *gorm.DB) (*gin.Engine, *pfinertia.Engine) {
 	api.POST("/topup", handleMutate(ormDB, "topup"))
 	api.POST("/charge", handleMutate(ormDB, "charge"))
 	api.POST("/refund", handleMutate(ormDB, "refund"))
+	mountHoldRoutes(api, ormDB)
 
 	return r, inertia
 }
@@ -209,7 +215,7 @@ func applyLedgerMutation(ctx context.Context, ormDB *gorm.DB, tenantID int, kind
 	return out, err
 }
 
-func queryWalletView(ctx context.Context, ormDB *gorm.DB, tenantID int) (int64, []ledgerDTO, error) {
+func queryWalletView(ctx context.Context, ormDB *gorm.DB, tenantID int) (int64, int64, []ledgerDTO, error) {
 	var w Wallet
 	_ = ormDB.WithContext(ctx).Where("tenant_id = ?", tenantID).First(&w).Error
 
@@ -219,7 +225,7 @@ func queryWalletView(ctx context.Context, ormDB *gorm.DB, tenantID int) (int64, 
 		Order("id DESC").
 		Limit(200).
 		Find(&rows).Error; err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
 	entries := make([]ledgerDTO, 0, len(rows))
 	for _, r := range rows {
@@ -240,7 +246,7 @@ func queryWalletView(ctx context.Context, ormDB *gorm.DB, tenantID int) (int64, 
 			CreatedAt:      ts,
 		})
 	}
-	return w.Balance, entries, nil
+	return w.Balance, w.HeldBalance, entries, nil
 }
 
 func resolveTargetTenant(claims *Claims, requested int) int {
@@ -295,15 +301,16 @@ func handleGetWallet(ormDB *gorm.DB) gin.HandlerFunc {
 		claims := claimsOf(c)
 		reqTID, _ := strconv.Atoi(c.DefaultQuery("tenantId", "0"))
 		tid := resolveTargetTenant(claims, reqTID)
-		bal, entries, err := queryWalletView(c.Request.Context(), ormDB, tid)
+		bal, heldBal, entries, err := queryWalletView(c.Request.Context(), ormDB, tid)
 		if err != nil {
 			c.JSON(500, gin.H{"error": "query failed"})
 			return
 		}
 		c.JSON(200, gin.H{
-			"tenantId": tid,
-			"balance":  bal,
-			"entries":  entries,
+			"tenantId":    tid,
+			"balance":     bal,
+			"heldBalance": heldBal,
+			"entries":     entries,
 		})
 	}
 }
@@ -395,13 +402,13 @@ func mountConsole(r *gin.Engine, inertia *pfinertia.Engine, ormDB *gorm.DB) {
 			"tenantId": tid,
 			"wallet": pfinertia.LazyOnVisit(func(c *gin.Context) (any, error) {
 				if claims == nil {
-					return gin.H{"balance": 0, "entries": []ledgerDTO{}}, nil
+					return gin.H{"balance": 0, "heldBalance": 0, "entries": []ledgerDTO{}}, nil
 				}
-				bal, entries, err := queryWalletView(c.Request.Context(), ormDB, tid)
+				bal, heldBal, entries, err := queryWalletView(c.Request.Context(), ormDB, tid)
 				if err != nil {
 					return nil, err
 				}
-				return gin.H{"balance": bal, "entries": entries}, nil
+				return gin.H{"balance": bal, "heldBalance": heldBal, "entries": entries}, nil
 			}),
 		})
 	}

@@ -323,8 +323,9 @@ func parseAPIError(status int, raw []byte) error {
 // ── Typed Capability Helpers ────────────────────────────────────────
 
 type WalletView struct {
-	TenantID int   `json:"tenantId"`
-	Balance  int64 `json:"balance"`
+	TenantID    int   `json:"tenantId"`
+	Balance     int64 `json:"balance"`
+	HeldBalance int64 `json:"heldBalance,omitempty"`
 }
 
 type LedgerMutationRequest struct {
@@ -364,6 +365,86 @@ func (c *Client) BillingRefund(ctx context.Context, in LedgerMutationRequest) (*
 	var out LedgerMutationResult
 	err := c.DoJSON(ctx, http.MethodPost, "/api/billing/refund", in, &out)
 	return &out, err
+}
+
+// ── Two-Phase Balance Holds (svc-billing:hold) ──────────────────────
+
+type BillingHold struct {
+	ID                  int64           `json:"id"`
+	HoldNo              string          `json:"holdNo"`
+	TenantID            int             `json:"tenantId"`
+	IdempotencyKey      string          `json:"idempotencyKey"`
+	Amount              int64           `json:"amount"`
+	CapturedAmount      int64           `json:"capturedAmount"`
+	ReleasedAmount      int64           `json:"releasedAmount"`
+	RemainingAmount     int64           `json:"remainingAmount"`
+	Status              string          `json:"status"` // "held" | "captured" | "released" | "expired"
+	OnExpire            string          `json:"onExpire"`
+	AllowPartialCapture bool            `json:"allowPartialCapture"`
+	TargetTenantID      int             `json:"targetTenantId"`
+	ExpiresAt           string          `json:"expiresAt,omitempty"`
+	Reason              string          `json:"reason,omitempty"`
+	Metadata            json.RawMessage `json:"metadata,omitempty"`
+	CreatedAt           string          `json:"createdAt"`
+	UpdatedAt           string          `json:"updatedAt"`
+}
+
+type BillingHoldResult struct {
+	OK          bool        `json:"ok"`
+	Duplicate   bool        `json:"duplicate"`
+	Balance     int64       `json:"balance"`
+	HeldBalance int64       `json:"heldBalance"`
+	Hold        BillingHold `json:"hold"`
+}
+
+type BillingCreateHoldRequest struct {
+	TenantID            int            `json:"tenantId,omitempty"`
+	Amount              int64          `json:"amount"`
+	IdempotencyKey      string         `json:"idempotencyKey"`
+	TTLSeconds          int64          `json:"ttlSeconds,omitempty"`
+	OnExpire            string         `json:"onExpire,omitempty"`            // "release" (default) | "manual"
+	AllowPartialCapture *bool          `json:"allowPartialCapture,omitempty"` // defaults to true
+	TargetTenantID      int            `json:"targetTenantId,omitempty"`      // >0 enables P2P escrow settlement
+	Reason              string         `json:"reason,omitempty"`
+	Metadata            map[string]any `json:"metadata,omitempty"`
+}
+
+type BillingCaptureHoldRequest struct {
+	Amount           *int64 `json:"amount,omitempty"`           // defaults to remaining held amount
+	ReleaseRemainder *bool  `json:"releaseRemainder,omitempty"` // defaults to true when allowPartialCapture
+	TargetTenantID   int    `json:"targetTenantId,omitempty"`   // optional override only if hold.targetTenantId == 0
+	Reason           string `json:"reason,omitempty"`
+}
+
+type BillingReleaseHoldRequest struct {
+	Amount *int64 `json:"amount,omitempty"` // defaults to full remaining held amount
+	Reason string `json:"reason,omitempty"`
+}
+
+func (c *Client) BillingCreateHold(ctx context.Context, in BillingCreateHoldRequest) (*BillingHoldResult, error) {
+	var out BillingHoldResult
+	err := c.DoJSON(ctx, http.MethodPost, "/api/billing/holds", in, &out)
+	return &out, err
+}
+
+func (c *Client) BillingCaptureHold(ctx context.Context, holdID string, in BillingCaptureHoldRequest) (*BillingHoldResult, error) {
+	var out BillingHoldResult
+	err := c.DoJSON(ctx, http.MethodPost, "/api/billing/holds/"+url.PathEscape(strings.TrimSpace(holdID))+"/capture", in, &out)
+	return &out, err
+}
+
+func (c *Client) BillingReleaseHold(ctx context.Context, holdID string, in BillingReleaseHoldRequest) (*BillingHoldResult, error) {
+	var out BillingHoldResult
+	err := c.DoJSON(ctx, http.MethodPost, "/api/billing/holds/"+url.PathEscape(strings.TrimSpace(holdID))+"/release", in, &out)
+	return &out, err
+}
+
+func (c *Client) BillingGetHold(ctx context.Context, holdID string) (*BillingHold, error) {
+	var out struct {
+		Hold BillingHold `json:"hold"`
+	}
+	err := c.DoJSON(ctx, http.MethodGet, "/api/billing/holds/"+url.PathEscape(strings.TrimSpace(holdID)), nil, &out)
+	return &out.Hold, err
 }
 
 type AuditEvent struct {
@@ -634,4 +715,94 @@ func (c *Client) ConfigGet(ctx context.Context, namespace, key string) (string, 
 		return "", parseAPIError(resp.StatusCode, b)
 	}
 	return string(b), nil
+}
+
+// ---------------------------------------------------------------------------
+// Typed Capability Helpers: svc-chain (Multi-Chain Non-Custodial RPC & Asset Query)
+// ---------------------------------------------------------------------------
+
+type ChainOwnerRequest struct {
+	Chain         string `json:"chain"`                   // e.g. "ethereum", "base", "solana"
+	Contract      string `json:"contract"`                // NFT contract or mint address
+	TokenID       string `json:"tokenId,omitempty"`       // ERC-721/1155 tokenId (optional for Solana SPL NFT mint)
+	TokenStandard string `json:"tokenStandard,omitempty"` // "erc721" | "erc1155" | "spl"
+}
+
+type ChainOwnerResult struct {
+	Chain    string `json:"chain"`
+	Contract string `json:"contract"`
+	TokenID  string `json:"tokenId,omitempty"`
+	Owner    string `json:"owner"`
+	Cached   bool   `json:"cached,omitempty"`
+	Source   string `json:"source,omitempty"`
+}
+
+func (c *Client) ChainOwnerOf(ctx context.Context, req ChainOwnerRequest) (*ChainOwnerResult, error) {
+	var out ChainOwnerResult
+	err := c.DoJSON(ctx, http.MethodPost, "/api/chain/query/owner-of", req, &out)
+	return &out, err
+}
+
+type ChainBalanceRequest struct {
+	Chain         string `json:"chain"`
+	Address       string `json:"address"`
+	Contract      string `json:"contract,omitempty"`      // empty = native coin (ETH/BNB/MATIC/SOL); set = ERC-20/721/1155/SPL
+	TokenID       string `json:"tokenId,omitempty"`       // for ERC-1155
+	TokenStandard string `json:"tokenStandard,omitempty"` // "native" | "erc20" | "erc721" | "erc1155" | "spl"
+}
+
+type ChainBalanceResult struct {
+	Chain    string `json:"chain"`
+	Address  string `json:"address"`
+	Contract string `json:"contract,omitempty"`
+	Balance  string `json:"balance"` // decimal string in base units (wei / lamports / token count)
+	Decimals int    `json:"decimals,omitempty"`
+	Cached   bool   `json:"cached,omitempty"`
+}
+
+func (c *Client) ChainBalanceOf(ctx context.Context, req ChainBalanceRequest) (*ChainBalanceResult, error) {
+	var out ChainBalanceResult
+	err := c.DoJSON(ctx, http.MethodPost, "/api/chain/query/balance", req, &out)
+	return &out, err
+}
+
+type ChainResolveRequest struct {
+	Name  string `json:"name"`            // e.g. "vitalik.eth", "alice.sol", or direct wallet address
+	Chain string `json:"chain,omitempty"` // default "ethereum" for .eth, "solana" for .sol
+}
+
+type ChainResolveResult struct {
+	Name     string `json:"name"`
+	Chain    string `json:"chain"`
+	Address  string `json:"address"`
+	Resolved bool   `json:"resolved"`
+	Source   string `json:"source,omitempty"`
+}
+
+func (c *Client) ChainResolveName(ctx context.Context, req ChainResolveRequest) (*ChainResolveResult, error) {
+	var out ChainResolveResult
+	err := c.DoJSON(ctx, http.MethodPost, "/api/chain/query/resolve", req, &out)
+	return &out, err
+}
+
+type ChainReadCallRequest struct {
+	Chain    string `json:"chain"`
+	Method   string `json:"method"`             // e.g. "eth_call", "eth_blockNumber", "getBalance"
+	Params   any    `json:"params,omitempty"`   // JSON-RPC params array
+	To       string `json:"to,omitempty"`       // convenience shortcut for eth_call
+	Data     string `json:"data,omitempty"`     // convenience shortcut for eth_call 0x calldata
+	BlockTag string `json:"blockTag,omitempty"` // default "latest"
+}
+
+type ChainReadCallResult struct {
+	Chain    string          `json:"chain"`
+	Endpoint string          `json:"endpoint,omitempty"`
+	Result   json.RawMessage `json:"result"`
+	Cached   bool            `json:"cached,omitempty"`
+}
+
+func (c *Client) ChainReadCall(ctx context.Context, req ChainReadCallRequest) (*ChainReadCallResult, error) {
+	var out ChainReadCallResult
+	err := c.DoJSON(ctx, http.MethodPost, "/api/chain/rpc/call", req, &out)
+	return &out, err
 }

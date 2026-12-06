@@ -27,12 +27,14 @@ exposes:
     - { name: read, desc: 查询租户额度余额与账单流水 }
     - { name: charge, desc: 原子扣减或退回租户额度并记录幂等流水 }
     - { name: topup, desc: 为租户钱包发放套餐订阅或卡密充值额度 }
+    - { name: hold, desc: 预占冻结、结算核销与解冻退回租户额度（支持按量计量与托管担保） }
 
 runtime:
   port: 8080
   health: /healthz
   env:
     - BILLING_DATABASE_URL
+    - BILLING_HOLDS_ENABLED
 
 data:
   database: pf_svc_billing
