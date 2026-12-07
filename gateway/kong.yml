@@ -44,7 +44,7 @@ services:
     retries: 2
     routes:
       - name: svc-ai-public-0
-        paths: ['~^/api/ai/console(/.*)?$']
+        paths: ['~/api/ai/console(/.*)?$']
         methods: ["GET", "HEAD"]
         strip_path: false
         plugins:
@@ -571,14 +571,14 @@ services:
     retries: 2
     routes:
       - name: svc-data-public-0
-        paths: ['~^/api/data/public(/.*)?$']
+        paths: ['~/api/data/public(/.*)?$']
         methods: ["GET", "HEAD"]
         strip_path: false
         plugins:
           - name: rate-limiting
             config: { minute: 240, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: ip }
       - name: svc-data-public-1
-        paths: ['~^/api/data/ingest(/.*)?$']
+        paths: ['~/api/data/ingest(/.*)?$']
         methods: ["POST"]
         strip_path: false
         plugins:
@@ -870,7 +870,7 @@ services:
     retries: 2
     routes:
       - name: svc-demo-public-0
-        paths: ['~^/api/demo/public(/.*)?$']
+        paths: ['~/api/demo/public(/.*)?$']
         methods: ["GET", "HEAD"]
         strip_path: false
         plugins:
@@ -1823,21 +1823,21 @@ services:
     retries: 2
     routes:
       - name: svc-users-public-0
-        paths: ['~^/api/users/forgot(/.*)?$']
+        paths: ['~/api/users/forgot(/.*)?$']
         methods: ["POST"]
         strip_path: false
         plugins:
           - name: rate-limiting
             config: { minute: 120, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: ip }
       - name: svc-users-public-1
-        paths: ['~^/api/users/reset(/.*)?$']
+        paths: ['~/api/users/reset(/.*)?$']
         methods: ["POST"]
         strip_path: false
         plugins:
           - name: rate-limiting
             config: { minute: 120, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: ip }
       - name: svc-users-public-2
-        paths: ['~^/api/users/account(/.*)?$']
+        paths: ['~/api/users/account(/.*)?$']
         methods: ["GET", "HEAD"]
         strip_path: false
         plugins:
