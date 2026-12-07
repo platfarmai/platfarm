@@ -349,3 +349,70 @@ func TestJobsStaleRunningRecoveryAndScheduleIdempotency(t *testing.T) {
 		t.Fatalf("expected exactly 1 spawned job across duplicate scheduler ticks, got %d err=%v", spawned, err)
 	}
 }
+
+func TestJobsSecurityHardeningAndDelayContract(t *testing.T) {
+	key, router := setupJobsTestEnv(t)
+	t.Setenv("PF_ACCEPT_SERVICE_TOKENS", "*")
+	pfauth.Load()
+
+	// 1. platformWebhook MUST reject external domains starting with "svc-" (preventing service token leak)
+	if platformWebhook("https://svc-hook.example.com/cb") {
+		t.Fatal("platformWebhook leaked true for external https://svc-hook.example.com!")
+	}
+	if !platformWebhook("http://svc-notify:8080/api/notify/send") {
+		t.Fatal("platformWebhook should accept internal http://svc-notify:8080/api/notify/send")
+	}
+
+	// 2. Empty-auth console request MUST return 401 (no empty-auth superadmin!)
+	wAnon := httptest.NewRecorder()
+	router.ServeHTTP(wAnon, httptest.NewRequest(http.MethodGet, "/api/jobs/console", nil))
+	if wAnon.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /api/jobs/console, got %d", wAnon.Code)
+	}
+
+	// 3. Service token with svc-jobs:enqueue can POST /api/jobs with delaySeconds
+	now := time.Now()
+	svcTok, _ := jwt.NewWithClaims(jwt.SigningMethodRS256, pfauth.Claims{
+		TokenType: "service", Svc: "svc-plugin-x", Scopes: []string{"svc-jobs:enqueue"},
+		RegisteredClaims: jwt.RegisteredClaims{Issuer: "pf-auth", ExpiresAt: jwt.NewNumericDate(now.Add(time.Hour))},
+	}).SignedString(key)
+	body, _ := json.Marshal(map[string]any{
+		"type":         "delayed.ping",
+		"webhook":      "https://hooks.example.com/ping",
+		"delaySeconds": 120,
+		"tenantId":     4,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/jobs", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+svcTok)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /api/jobs with delaySeconds failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 4. Tenant admin isolation on schedules (tenant 1 admin cannot delete tenant 2 schedule)
+	t1Admin := signJobsToken(t, key, "admin", 1)
+	t2Admin := signJobsToken(t, key, "admin", 2)
+	sBody, _ := json.Marshal(map[string]any{"name": "t2-cron", "cron": "0 * * * *", "type": "x", "webhook": "https://hooks.example.com/t2"})
+	reqS := httptest.NewRequest(http.MethodPost, "/api/jobs/schedules", bytes.NewReader(sBody))
+	reqS.Header.Set("Authorization", "Bearer "+t2Admin)
+	reqS.Header.Set("Content-Type", "application/json")
+	wS := httptest.NewRecorder()
+	router.ServeHTTP(wS, reqS)
+	if wS.Code != http.StatusOK {
+		t.Fatalf("create schedule failed: %d %s", wS.Code, wS.Body.String())
+	}
+	var sOut struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(wS.Body.Bytes(), &sOut)
+
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/jobs/schedules/"+strconv.FormatInt(sOut.ID, 10), nil)
+	delReq.Header.Set("Authorization", "Bearer "+t1Admin)
+	wDel := httptest.NewRecorder()
+	router.ServeHTTP(wDel, delReq)
+	if wDel.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when tenant 1 admin deletes tenant 2 schedule, got %d", wDel.Code)
+	}
+}

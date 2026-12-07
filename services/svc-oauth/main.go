@@ -23,6 +23,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/platfarmai/sdk/go/pfinertia"
+	"github.com/platfarmai/sdk/go/pfnet"
 	"github.com/platfarmai/sdk/go/pform"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -68,7 +69,9 @@ func main() {
 		log.Fatalf("init oauth db: %v", err)
 	}
 
-	registerProvider(newMockProvider())
+	if isDevMockEnabled() {
+		registerProvider(newMockProvider())
+	}
 	st = newStore(db)
 
 	gin.SetMode(gin.ReleaseMode)
@@ -286,7 +289,7 @@ func newRouter(db *gorm.DB) *gin.Engine {
 	// 4. 管理后台 UI（Inertia + Vue 3 + pf-ui）
 	inertia.MountConsole(r, func(c *gin.Context) {
 		claims, authErr := identity(c)
-		isAdmin := authErr == nil && claims != nil && claims.Role == "admin"
+		isAdmin := authErr == nil && claims != nil && claims.IsSuperAdmin()
 		inertia.Render(c, "Console/Index", pfinertia.Props{
 			"selfUrl": selfURL(),
 			"hasProxy": strings.TrimSpace(os.Getenv("PF_OUTBOUND_PROXY")) != "" ||
@@ -364,6 +367,20 @@ func newRouter(db *gorm.DB) *gin.Engine {
 			if !validDriver[driver] {
 				c.JSON(400, gin.H{"error": "unsupported driver (allowed: google, discord, github, wechat, feishu, oidc, oauth2)"})
 				return
+			}
+
+			for fieldName, rawURL := range map[string]string{
+				"issuerUrl":   strings.TrimSpace(in.IssuerURL),
+				"authUrl":     strings.TrimSpace(in.AuthURL),
+				"tokenUrl":    strings.TrimSpace(in.TokenURL),
+				"userInfoUrl": strings.TrimSpace(in.UserInfoURL),
+			} {
+				if rawURL != "" {
+					if uerr := pfnet.ValidateExternalURL(rawURL); uerr != nil {
+						c.JSON(400, gin.H{"error": "invalid " + fieldName + ": " + uerr.Error()})
+						return
+					}
+				}
 			}
 
 			encSecret := existing.ClientSecretEnc
@@ -848,13 +865,26 @@ func handleExchange(c *gin.Context) {
 	var in struct {
 		Code string `json:"code"`
 	}
-	_ = c.ShouldBindJSON(&in)
-	tokens := st.takeCode(in.Code)
+	if err := c.ShouldBindJSON(&in); err != nil {
+		c.JSON(400, gin.H{"error": "invalid request json"})
+		return
+	}
+	code := strings.TrimSpace(in.Code)
+	if code == "" || strings.Contains(code, ":") {
+		c.JSON(400, gin.H{"error": "invalid exchange code"})
+		return
+	}
+	tokens := st.takeCode(code)
 	if tokens == nil {
 		c.JSON(401, gin.H{"error": "invalid or expired exchange code"})
 		return
 	}
 	c.JSON(200, tokens)
+}
+
+func isDevMockEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("OAUTH_DEV_MOCK")))
+	return v == "true" || v == "1"
 }
 
 func newState() string {

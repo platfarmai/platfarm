@@ -118,3 +118,81 @@ func TestBillingTopupIdempotentChargeAndInsufficientCredits(t *testing.T) {
 		t.Fatalf("billing console HTML failed: %d", htmlW.Code)
 	}
 }
+
+func TestBillingRefundGuardCrossTenantIdempotencyAndOBOScopes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	priv := setupTestAuth(t)
+
+	superAdminTok := signTestToken(t, priv, pfauth.Claims{TokenType: "access", UserId: 1, Username: "root", Role: "admin", TenantId: 0})
+	chargeSvcTok := signTestToken(t, priv, pfauth.Claims{TokenType: "service", Svc: "svc-meter", TenantId: 0, Scopes: []string{"svc-billing:charge"}})
+	readSvcTok := signTestToken(t, priv, pfauth.Claims{TokenType: "service", Svc: "svc-dash", TenantId: 0, Scopes: []string{"svc-billing:read"}})
+	userT1Tok := signTestToken(t, priv, pfauth.Claims{TokenType: "access", UserId: 11, Username: "u1", Role: "user", TenantId: 1})
+
+	ormDB, err := pform.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runMigrations(ormDB); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := newRouter(ormDB)
+
+	post := func(path, bearer, userTok string, payload map[string]any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		if userTok != "" {
+			req.Header.Set("X-PF-User-Token", userTok)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Cross-tenant idempotency isolation: tenant 1 and tenant 2 CAN both use idempotencyKey="shared-key-1"
+	if w := post("/api/billing/topup", superAdminTok, "", map[string]any{"tenantId": 1, "amount": 200, "idempotencyKey": "shared-key-1"}); w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"duplicate":true`) {
+		t.Fatalf("tenant 1 topup failed: %d %s", w.Code, w.Body.String())
+	}
+	if w := post("/api/billing/topup", superAdminTok, "", map[string]any{"tenantId": 2, "amount": 300, "idempotencyKey": "shared-key-1"}); w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"duplicate":true`) {
+		t.Fatalf("tenant 2 topup with same idempotencyKey collided across tenants: %d %s", w.Code, w.Body.String())
+	}
+
+	// Same tenant + same idempotencyKey + DIFFERENT amount or kind -> 409 Conflict
+	if w := post("/api/billing/topup", superAdminTok, "", map[string]any{"tenantId": 1, "amount": 999, "idempotencyKey": "shared-key-1"}); w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on mismatched amount for same idempotencyKey, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 2. OBO charge (service token with svc-billing:charge + X-PF-User-Token) succeeds
+	if w := post("/api/billing/charge", chargeSvcTok, userT1Tok, map[string]any{"amount": 80, "subject": "obo-job", "idempotencyKey": "obo-chg-1"}); w.Code != http.StatusOK {
+		t.Fatalf("expected OBO charge 200, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 3. Privilege escalation check: charge-only caller CANNOT mint arbitrary free credits via /refund without referencing a prior charge
+	if w := post("/api/billing/refund", chargeSvcTok, "", map[string]any{"tenantId": 1, "amount": 5000, "idempotencyKey": "evil-mint-1"}); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on unreferenced refund by charge-only caller, got %d %s", w.Code, w.Body.String())
+	}
+	// Referencing real prior charge (80) with <=80 succeeds, but exceeding remaining refundable balance fails with 409
+	if w := post("/api/billing/refund", chargeSvcTok, "", map[string]any{"tenantId": 1, "amount": 50, "originalIdempotencyKey": "obo-chg-1", "idempotencyKey": "ref-part-1"}); w.Code != http.StatusOK {
+		t.Fatalf("expected valid partial refund 200, got %d %s", w.Code, w.Body.String())
+	}
+	if w := post("/api/billing/refund", chargeSvcTok, "", map[string]any{"tenantId": 1, "amount": 40, "originalIdempotencyKey": "obo-chg-1", "idempotencyKey": "ref-over-2"}); w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when cumulative refunds (50+40) exceed original charge (80), got %d %s", w.Code, w.Body.String())
+	}
+
+	// 4. GET /wallet enforces svc-billing:read on service tokens
+	wForbid := httptest.NewRecorder()
+	reqF := httptest.NewRequest(http.MethodGet, "/api/billing/wallet?tenantId=1", nil)
+	reqF.Header.Set("Authorization", "Bearer "+chargeSvcTok)
+	r.ServeHTTP(wForbid, reqF)
+	if wForbid.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on GET /wallet without svc-billing:read, got %d", wForbid.Code)
+	}
+	wOK := httptest.NewRecorder()
+	reqOK := httptest.NewRequest(http.MethodGet, "/api/billing/wallet?tenantId=1", nil)
+	reqOK.Header.Set("Authorization", "Bearer "+readSvcTok)
+	r.ServeHTTP(wOK, reqOK)
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /wallet with svc-billing:read, got %d", wOK.Code)
+	}
+}

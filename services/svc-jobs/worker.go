@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/platfarmai/sdk/go/pfnet"
 	"github.com/platfarmai/sdk/go/pform"
 	"github.com/robfig/cron/v3"
 	"gorm.io/gorm"
@@ -30,7 +31,9 @@ const (
 )
 
 var (
-	webhookClient = &http.Client{Timeout: 10 * time.Second}
+	defaultSafeWebhookClient = pfnet.NewSafeExternalClient(10 * time.Second)
+	webhookClient            = defaultSafeWebhookClient
+	internalWebhookClient    = &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil}}
 
 	tokenMu        sync.Mutex
 	tokenVal       string
@@ -163,18 +166,25 @@ func reclaimExpiredRunning(ctx context.Context) {
 // deliver POST job.webhook。service token 只附给平台内服务名（svc-* / auth），
 // 外网回调不带凭据——否则任意 webhook 会把平台身份带出 core-net（审计 H1）。
 func deliver(ctx context.Context, id int64, jobType, payload, webhook string) error {
+	if err := validateWebhook(webhook); err != nil {
+		return err
+	}
 	body, _ := json.Marshal(map[string]any{"jobId": id, "type": jobType, "payload": payload})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhook, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	cli := webhookClient
 	if platformWebhook(webhook) {
 		if tok, terr := serviceToken(); terr == nil && tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
+		if cli == defaultSafeWebhookClient {
+			cli = internalWebhookClient
+		}
 	}
-	resp, err := webhookClient.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
 		return err
 	}

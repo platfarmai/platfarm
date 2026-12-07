@@ -4,20 +4,32 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
 	"flag"
 	"log"
+	"math/big"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/bcrypt"
 )
+
+type authDB interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Ping(ctx context.Context) error
+}
 
 type user struct {
 	ID            int
@@ -33,13 +45,15 @@ type user struct {
 }
 
 type server struct {
-	db            *pgxpool.Pool
+	db            authDB
 	key           *rsa.PrivateKey
+	extraPubs     []*rsa.PublicKey
 	loginServices map[string]bool
 	rdb           *redis.Client
 	mu            sync.Mutex
 	revoked       map[string]time.Time
-	userKill      map[int]time.Time // 用户级吊销 iat 截止（specs/011）
+	userKill      map[int]time.Time    // 用户级吊销 iat 截止（specs/011）
+	totpUsed      map[string]time.Time // TOTP 防重放：(userId, secretFP, step) → 过期时间（90s）
 	regLimit      *registerLimiter
 }
 
@@ -79,22 +93,37 @@ func main() {
 	}
 
 	s := &server{
-		db: db, key: key, loginServices: loginServiceWhitelist(),
-		rdb: openRedis(), revoked: map[string]time.Time{}, userKill: map[int]time.Time{},
-		regLimit: newRegisterLimiter(),
+		db:            db,
+		key:           key,
+		extraPubs:     loadExtraPubKeys(extraPubDir()),
+		loginServices: loginServiceWhitelist(),
+		rdb:           openRedis(),
+		revoked:       map[string]time.Time{},
+		userKill:      map[int]time.Time{},
+		totpUsed:      map[string]time.Time{},
+		regLimit:      newRegisterLimiter(),
 	}
 	go s.janitor()
 
+	mux := s.routes()
+	log.Println("pf-auth (RS256) listening on :8080")
+	serveHTTP(mux)
+}
+
+func (s *server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /auth/login", s.handleLogin)
 	mux.HandleFunc("POST /auth/refresh", s.handleRefresh)
 	mux.HandleFunc("POST /auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /auth/me", s.handleMe)
+	mux.HandleFunc("GET /auth/identities", s.handleIdentities)
 	mux.HandleFunc("POST /auth/change-password", s.handleChangePassword) // 用户自助（specs/011）
+	mux.HandleFunc("POST /auth/password", s.handleChangePassword)        // 兼容别名
 	mux.HandleFunc("POST /auth/register", s.handleRegister)              // 自助注册（specs/018，PF_SELF_REGISTER 门控）
 	mux.HandleFunc("POST /auth/totp/setup", s.handleTOTPSetup)           // TOTP 二次验证（specs/018）
 	mux.HandleFunc("POST /auth/totp/enable", s.handleTOTPEnable)
 	mux.HandleFunc("POST /auth/totp/disable", s.handleTOTPDisable)
+	mux.HandleFunc("POST /auth/totp/verify", s.handleTOTPVerify)
 	mux.HandleFunc("GET /internal/auth/users/lookup", s.handleUserLookup)                         // 找回密码流（specs/018）
 	mux.HandleFunc("POST /internal/auth/users/{id}/set-password", s.handleSetPassword)            // 同上
 	mux.HandleFunc("POST /internal/auth/users/{id}/reset-totp", s.handleTOTPReset)                // admin 解锁
@@ -121,9 +150,7 @@ func main() {
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /{$}", handlePlatformInfo)
 	mux.HandleFunc("/", handleNotFound) // 网关兜底路由指向 auth：未匹配路径返回平台风格 JSON 404
-
-	log.Println("pf-auth (RS256) listening on :8080")
-	serveHTTP(mux)
+	return mux
 }
 
 func requireEnv(name string) string {
@@ -229,17 +256,65 @@ func migrate(db *pgxpool.Pool) error {
 	if err := migrateApps(db); err != nil {
 		return err
 	}
-	// 试运行种子用户；生产删除
-	for _, u := range []struct{ name, pass, role string }{
-		{"admin", "admin123", "admin"}, {"alice", "user123", "user"},
-	} {
-		hash, herr := bcrypt.GenerateFromPassword([]byte(u.pass), bcrypt.DefaultCost)
+	return seedInitialUsers(ctx, db)
+}
+
+const initialPassAlphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+func randomInitialPassword(length int) string {
+	if length <= 0 {
+		length = 20
+	}
+	out := make([]byte, length)
+	max := big.NewInt(int64(len(initialPassAlphabet)))
+	for i := 0; i < length; i++ {
+		n, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			out[i] = 'X'
+			continue
+		}
+		out[i] = initialPassAlphabet[n.Int64()]
+	}
+	return string(out)
+}
+
+func seedInitialUsers(ctx context.Context, db authDB) error {
+	isProd := strings.EqualFold(strings.TrimSpace(os.Getenv("PF_ENV")), "production")
+	seedDemo := !isProd && !strings.EqualFold(strings.TrimSpace(os.Getenv("PF_SEED_DEMO_USERS")), "off")
+
+	adminPass := os.Getenv("PF_ADMIN_INITIAL_PASSWORD")
+	generatedProdPass := false
+	if adminPass == "" {
+		if isProd {
+			adminPass = randomInitialPassword(20)
+			generatedProdPass = true
+		} else {
+			adminPass = "admin123"
+		}
+	}
+
+	adminHash, err := bcrypt.GenerateFromPassword([]byte(adminPass), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	ct, err := db.Exec(ctx,
+		`INSERT INTO users (username, password_hash, role) VALUES ($1,$2,$3) ON CONFLICT (username) DO NOTHING`,
+		"admin", string(adminHash), "admin")
+	if err != nil {
+		return err
+	}
+	if generatedProdPass && ct.RowsAffected() > 0 {
+		log.Printf("[BOOTSTRAP] Initialized superadmin 'admin' with random initial password: %s (change immediately)", adminPass)
+	}
+
+	if seedDemo {
+		demoHash, herr := bcrypt.GenerateFromPassword([]byte("user123"), bcrypt.DefaultCost)
 		if herr != nil {
 			return herr
 		}
 		if _, err = db.Exec(ctx,
 			`INSERT INTO users (username, password_hash, role) VALUES ($1,$2,$3) ON CONFLICT (username) DO NOTHING`,
-			u.name, string(hash), u.role); err != nil {
+			"alice", string(demoHash), "user"); err != nil {
 			return err
 		}
 	}
@@ -259,6 +334,16 @@ func (s *server) loadUser(ctx context.Context, by string, val any) (user, error)
 	return u, err
 }
 
+func (s *server) isTenantActive(ctx context.Context, tenantID int) bool {
+	if tenantID <= 0 {
+		return true
+	}
+	var active bool
+	err := s.db.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM tenants WHERE id = $1 AND status = 1)`, tenantID).Scan(&active)
+	return err == nil && active
+}
+
 func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Username, Password, Totp string }
 	if json.NewDecoder(r.Body).Decode(&in) != nil || in.Username == "" {
@@ -271,13 +356,17 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "invalid credentials")
 		return
 	}
-	// TOTP 二次验证（specs/018）：开启后密码正确仍须验证码
+	if u.TenantID > 0 && !s.isTenantActive(r.Context(), u.TenantID) {
+		writeErr(w, 403, "tenant is disabled")
+		return
+	}
+	// TOTP 二次验证（specs/018）：开启后密码正确仍须验证码（带 90s 步长防重放）
 	if u.TotpEnabled {
 		if in.Totp == "" {
 			writeJSON(w, 401, map[string]any{"error": "totp required", "mfaRequired": true})
 			return
 		}
-		if !verifyTOTP(u.TotpSecret, in.Totp) {
+		if !s.verifyAndConsumeTOTP(u.ID, u.TotpSecret, in.Totp) {
 			writeErr(w, 401, "invalid totp code")
 			return
 		}
@@ -299,6 +388,10 @@ func (s *server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	u, err := s.loadUser(r.Context(), "id", c.UserId)
 	if err != nil || u.Status != 1 {
 		writeErr(w, 401, "user unavailable")
+		return
+	}
+	if u.TenantID > 0 && !s.isTenantActive(r.Context(), u.TenantID) {
+		writeErr(w, 403, "tenant is disabled")
 		return
 	}
 	s.revoke(c) // refresh 轮换

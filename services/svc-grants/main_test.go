@@ -93,8 +93,8 @@ func TestGrantsMigrationCRUDAndInertiaConsole(t *testing.T) {
 	}
 
 	var migCount int64
-	if err := ormDB.Raw("SELECT COUNT(1) FROM schema_migrations").Scan(&migCount).Error; err != nil || migCount != 2 {
-		t.Fatalf("expected 2 applied migrations, got %d (err=%v)", migCount, err)
+	if err := ormDB.Raw("SELECT COUNT(1) FROM schema_migrations").Scan(&migCount).Error; err != nil || migCount != 3 {
+		t.Fatalf("expected 3 applied migrations, got %d (err=%v)", migCount, err)
 	}
 
 	r, eng := newRouter(ormDB)
@@ -205,5 +205,23 @@ func TestGrantsMigrationCRUDAndInertiaConsole(t *testing.T) {
 	r.ServeHTTP(del404W, del404Req)
 	if del404W.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on second DELETE, got %d", del404W.Code)
+	}
+
+	// 8. Multi-tenant unique index & ?tenantId= filter: user 42 can hold editor in BOTH tenant 1 and tenant 2
+	for _, tid := range []string{"1", "2"} {
+		reqT := httptest.NewRequest(http.MethodPut, "/api/grants/svc-file/editor/42?tenantId="+tid, nil)
+		reqT.Header.Set("Authorization", "Bearer "+adminTok)
+		wT := httptest.NewRecorder()
+		r.ServeHTTP(wT, reqT)
+		if wT.Code != http.StatusOK {
+			t.Fatalf("PUT tenant %s grant failed: %d %s", tid, wT.Code, wT.Body.String())
+		}
+	}
+	t2ListReq := httptest.NewRequest(http.MethodGet, "/api/grants/users?service=svc-file&tenantId=2", nil)
+	t2ListReq.Header.Set("Authorization", "Bearer "+svcTok)
+	t2ListW := httptest.NewRecorder()
+	r.ServeHTTP(t2ListW, t2ListReq)
+	if t2ListW.Code != http.StatusOK || !strings.Contains(t2ListW.Body.String(), `"tenantId":2`) {
+		t.Fatalf("expected tenantId:2 in GET /users?tenantId=2, got %d %s", t2ListW.Code, t2ListW.Body.String())
 	}
 }

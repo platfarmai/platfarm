@@ -5,17 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/platfarmai/sdk/go/pfnet"
 )
+
+var errSuperAdminRequired = errors.New("platform superadmin required")
 
 func requireAdmin(c *gin.Context) (*Claims, error) {
 	claims, err := identity(c)
 	if err != nil {
 		return nil, err
 	}
-	if claims.Role != "admin" {
-		return nil, errors.New("admin role required")
+	if !claims.IsSuperAdmin() {
+		return nil, errSuperAdminRequired
 	}
 	return claims, nil
 }
@@ -34,7 +38,11 @@ type datasetInput struct {
 func registerAdminRoutes(r *gin.Engine) {
 	g := r.Group(mount+"/admin", func(c *gin.Context) {
 		if _, err := requireAdmin(c); err != nil {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			if errors.Is(err, errSuperAdminRequired) {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": err.Error()})
+				return
+			}
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		}
 	})
 
@@ -67,7 +75,13 @@ func registerAdminRoutes(r *gin.Engine) {
 		}
 		notifyURL := ""
 		if in.NotifyURL != nil {
-			notifyURL = *in.NotifyURL
+			notifyURL = strings.TrimSpace(*in.NotifyURL)
+		}
+		if notifyURL != "" {
+			if err := pfnet.ValidateExternalURL(notifyURL); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid notifyUrl: " + err.Error()})
+				return
+			}
 		}
 		tag, err := db.Exec(c.Request.Context(), `
 			INSERT INTO dataset (id, name, source, webhook_secret, pk_field, index_rules, retention_days, notify_url)
@@ -98,6 +112,12 @@ func registerAdminRoutes(r *gin.Engine) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+		if in.NotifyURL != nil && strings.TrimSpace(*in.NotifyURL) != "" {
+			if err := pfnet.ValidateExternalURL(strings.TrimSpace(*in.NotifyURL)); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid notifyUrl: " + err.Error()})
+				return
+			}
+		}
 		ds, err := loadDataset(c.Request.Context(), c.Param("id"))
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "dataset not found"})
@@ -116,7 +136,7 @@ func registerAdminRoutes(r *gin.Engine) {
 		}
 		notifyURL := ds.NotifyURL
 		if in.NotifyURL != nil {
-			notifyURL = *in.NotifyURL
+			notifyURL = strings.TrimSpace(*in.NotifyURL)
 		}
 		notifySecret := ds.NotifySecret
 		if in.NotifySecret != nil && *in.NotifySecret != "" {

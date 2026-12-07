@@ -25,25 +25,51 @@ async def lifespan(_app: FastAPI):
     yield
     _begin_drain()
 
-# RS256 公钥由平台挂载（pctl sync 生成的 compose 注入；公钥非密）
-PUB = open(os.environ.get("JWT_PUBLIC_KEY_FILE", "/pf/jwt.pub")).read()
+# RS256 公钥由平台挂载（支持 JWT_PUBLIC_KEY_FILE 与 JWT_EXTRA_PUB_DIR/*.pub 轮换旧钥）
+def _load_keys() -> tuple[str, dict[str, str]]:
+    pub_path = os.environ.get("JWT_PUBLIC_KEY_FILE", "/pf/jwt.pub")
+    with open(pub_path, encoding="utf-8") as fh:
+        pub = fh.read()
+    extra: dict[str, str] = {}
+    extra_dir = os.environ.get("JWT_EXTRA_PUB_DIR", "")
+    if extra_dir and os.path.isdir(extra_dir):
+        for name in os.listdir(extra_dir):
+            if name.endswith(".pub"):
+                with open(os.path.join(extra_dir, name), encoding="utf-8") as efh:
+                    extra[name[:-4]] = efh.read()
+    return pub, extra
+
+
+PUB, EXTRA_PUBS = _load_keys()
 ISSUER = "pf-auth"
 MOUNT = "/api/demo"
-# 允许用 service token 调本服务的调用方白名单（service.yaml accept_service_tokens 注入）
-ACCEPT_SERVICES = {s for s in os.environ.get("PF_ACCEPT_SERVICE_TOKENS", "").split(",") if s}
+# 允许用 service token 调本服务的调用方白名单（service.yaml accept_service_tokens 注入，支持 "*"）
+ACCEPT_SERVICES = {
+    s.strip() for s in os.environ.get("PF_ACCEPT_SERVICE_TOKENS", "").split(",") if s.strip()
+}
 
 app = FastAPI(lifespan=lifespan)
 
 
+def _service_allowed(svc: str | None) -> bool:
+    return "*" in ACCEPT_SERVICES or (bool(svc) and svc in ACCEPT_SERVICES)
+
+
 def decode(token: str) -> dict:
+    token = token.strip()
+    if not token:
+        raise HTTPException(401, "missing bearer token")
     try:
-        return jwt.decode(token, PUB, algorithms=["RS256"], issuer=ISSUER)
+        header = jwt.get_unverified_header(token)
+        kid = header.get("kid") or ""
+        key = EXTRA_PUBS.get(kid, PUB)
+        return jwt.decode(token, key, algorithms=["RS256"], issuer=ISSUER)
     except jwt.PyJWTError as e:
         raise HTTPException(401, f"invalid token: {e}")
 
 
 def identity(authorization: str | None, x_user_token: str | None = None) -> dict:
-    """六步约定 + OBO：access 直接得身份；service 需在白名单，可携 X-PF-User-Token 代表用户。"""
+    """六步约定 + OBO：access 直接得身份；service 需在白名单（含 '*'），可携 X-PF-User-Token 代表用户。"""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "missing bearer token")
     claims = decode(authorization[7:])
@@ -51,10 +77,13 @@ def identity(authorization: str | None, x_user_token: str | None = None) -> dict
     if kind == "access":
         return claims
     if kind == "service":
-        if claims.get("svc") not in ACCEPT_SERVICES:
+        if not _service_allowed(claims.get("svc")):
             raise HTTPException(401, "service caller not allowed")
-        if x_user_token:  # On-Behalf-Of：代表用户
-            uc = decode(x_user_token)
+        ut = (x_user_token or "").strip()
+        if ut.lower().startswith("bearer "):
+            ut = ut[7:].strip()
+        if ut:  # On-Behalf-Of：代表用户
+            uc = decode(ut)
             if uc.get("tokenType") != "access":
                 raise HTTPException(401, "X-PF-User-Token must be an access token")
             return uc
@@ -69,9 +98,20 @@ def ping():
 
 @app.get(f"{MOUNT}/data")
 def open_data(authorization: str | None = Header(None)):
-    """开放平台样例（specs/009）：网关已做 tokenType=app + scope 校验，
-    这里只按 appKey 做行级过滤。app token 无用户身份。"""
-    claims = decode((authorization or "")[7:]) if authorization else {}
+    """开放平台样例（specs/009）：即便经 core-net 直连，也强制校验 Bearer JWT 与 scope。"""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "missing bearer token")
+    claims = decode(authorization[7:])
+    kind = claims.get("tokenType")
+    if kind == "app":
+        scopes = claims.get("scopes") or []
+        if "data.orders.read" not in scopes and "*" not in scopes:
+            raise HTTPException(403, "missing scope data.orders.read")
+    elif kind == "service":
+        if not _service_allowed(claims.get("svc")):
+            raise HTTPException(401, "service caller not allowed")
+    elif kind != "access":
+        raise HTTPException(401, "valid token required")
     return {
         "service": "svc-demo",
         "appKey": claims.get("appKey"),

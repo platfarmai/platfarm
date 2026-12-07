@@ -25,6 +25,7 @@ services:
       KONG_DNS_ORDER: A,CNAME
       KONG_DNS_VALID_TTL: "5"
       KONG_NGINX_WORKER_PROCESSES: ${KONG_NGINX_WORKER_PROCESSES:-1}
+      KONG_UNTRUSTED_LUA_SANDBOX_REQUIRES: cjson,resty.redis,resty.openssl.kdf,resty.openssl.cipher,resty.random
     ports:
       - "18000:8000"
     volumes:

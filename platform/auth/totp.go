@@ -5,13 +5,18 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base32"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"net/url"
+	"strconv"
 	"time"
 )
+
+const totpReplayTTL = 90 * time.Second
 
 var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
 
@@ -37,20 +42,40 @@ func hotp(key []byte, counter uint64) string {
 	return fmt.Sprintf("%06d", code)
 }
 
-// verifyTOTP 允许 ±1 步（30s）时钟偏移。
-func verifyTOTP(secret, code string) bool {
+// verifyTOTPStep 允许 ±1 步（30s）时钟偏移，并返回命中的 30s 时间步长。
+func verifyTOTPStep(secret, code string) (uint64, bool) {
 	if len(code) != 6 {
-		return false
+		return 0, false
 	}
 	key, err := b32.DecodeString(secret)
 	if err != nil {
-		return false
+		return 0, false
 	}
 	counter := uint64(time.Now().Unix() / 30)
 	for _, c := range []uint64{counter, counter - 1, counter + 1} {
 		if subtle.ConstantTimeCompare([]byte(hotp(key, c)), []byte(code)) == 1 {
-			return true
+			return c, true
 		}
 	}
-	return false
+	return 0, false
+}
+
+// verifyTOTP 允许 ±1 步（30s）时钟偏移（纯密码学校验）。
+func verifyTOTP(secret, code string) bool {
+	_, ok := verifyTOTPStep(secret, code)
+	return ok
+}
+
+func totpReplayKey(userID int, secret string, step uint64) string {
+	sum := sha256.Sum256([]byte(secret))
+	return strconv.Itoa(userID) + ":" + hex.EncodeToString(sum[:4]) + ":" + strconv.FormatUint(step, 10)
+}
+
+// verifyAndConsumeTOTP 校验 TOTP 并在 90s 窗口内记录 (userId, totpStep) 防止 30s 重放攻击。
+func (s *server) verifyAndConsumeTOTP(userID int, secret, code string) bool {
+	step, ok := verifyTOTPStep(secret, code)
+	if !ok {
+		return false
+	}
+	return s.consumeTOTPStep(userID, secret, step, totpReplayTTL)
 }

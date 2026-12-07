@@ -177,4 +177,74 @@ func TestCliTasksTerminalTicketAndWSProxy(t *testing.T) {
 	} else if replayResp != nil && replayResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on replayed ticket, got %d", replayResp.StatusCode)
 	}
+
+	// 3. Security hardening checks: prefix bypass, task IDOR, CLI RCE guard, allowedTools, webhookUrl SSRF, tenantAdmin
+	adminPrefixUserTok := signAITestJWT(t, priv, pfauth.Claims{
+		TokenType: "access", UserId: 99, Username: "admin_hacker", Role: "user", TenantId: 2,
+	})
+	otherSvcTok := signAITestJWT(t, priv, pfauth.Claims{
+		TokenType: "service", Svc: "svc-other", TenantId: 2, Scopes: []string{"svc-ai:cli"},
+	})
+	tenantAdminTok := signAITestJWT(t, priv, pfauth.Claims{
+		TokenType: "access", UserId: 88, Username: "tadmin", Role: "admin", TenantId: 5,
+	})
+
+	// Regular user CANNOT submit CLI tasks
+	uSubReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/ai/v1/cli/tasks", bytes.NewReader([]byte(`{"runner":"claude","prompt":"whoami"}`)))
+	uSubReq.Header.Set("Authorization", "Bearer "+adminPrefixUserTok)
+	uSubReq.Header.Set("Content-Type", "application/json")
+	uSubResp, _ := http.DefaultClient.Do(uSubReq)
+	uSubResp.Body.Close()
+	if uSubResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when regular user submits CLI task, got %d", uSubResp.StatusCode)
+	}
+
+	// "user:admin_hacker" MUST NOT see svc-cms's tasks via list or get (IDOR)
+	listReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/ai/v1/cli/tasks", nil)
+	listReq.Header.Set("Authorization", "Bearer "+adminPrefixUserTok)
+	listResp, _ := http.DefaultClient.Do(listReq)
+	var listBody struct {
+		Items []CliTask `json:"items"`
+	}
+	_ = json.NewDecoder(listResp.Body).Decode(&listBody)
+	listResp.Body.Close()
+	if len(listBody.Items) != 0 {
+		t.Fatalf("user:admin_hacker bypassed caller scoping and saw %d tasks!", len(listBody.Items))
+	}
+
+	idorReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/ai/v1/cli/tasks/"+created.ID, nil)
+	idorReq.Header.Set("Authorization", "Bearer "+otherSvcTok)
+	idorResp, _ := http.DefaultClient.Do(idorReq)
+	idorResp.Body.Close()
+	if idorResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on cross-caller GET /v1/cli/tasks/:id IDOR, got %d", idorResp.StatusCode)
+	}
+
+	// Non-superadmin service token CANNOT request Bash in allowedTools or internal SSRF webhookUrl
+	bashReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/ai/v1/cli/tasks", bytes.NewReader([]byte(`{"runner":"claude","prompt":"ls","allowedTools":"Bash"}`)))
+	bashReq.Header.Set("Authorization", "Bearer "+svcTok)
+	bashReq.Header.Set("Content-Type", "application/json")
+	bashResp, _ := http.DefaultClient.Do(bashReq)
+	bashResp.Body.Close()
+	if bashResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed Bash tool on non-superadmin, got %d", bashResp.StatusCode)
+	}
+
+	ssrfReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/ai/v1/cli/tasks", bytes.NewReader([]byte(`{"runner":"claude","prompt":"ls","webhookUrl":"http://169.254.169.254/latest/meta-data"}`)))
+	ssrfReq.Header.Set("Authorization", "Bearer "+svcTok)
+	ssrfReq.Header.Set("Content-Type", "application/json")
+	ssrfResp, _ := http.DefaultClient.Do(ssrfReq)
+	ssrfResp.Body.Close()
+	if ssrfResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on SSRF webhookUrl, got %d", ssrfResp.StatusCode)
+	}
+
+	// Tenant admin (tenantId > 0) CANNOT access /api/ai/admin/providers
+	taReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/ai/admin/providers", nil)
+	taReq.Header.Set("Authorization", "Bearer "+tenantAdminTok)
+	taResp, _ := http.DefaultClient.Do(taReq)
+	taResp.Body.Close()
+	if taResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for tenant admin on global /api/ai/admin/*, got %d", taResp.StatusCode)
+	}
 }

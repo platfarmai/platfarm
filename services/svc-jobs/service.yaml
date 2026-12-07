@@ -12,9 +12,7 @@ mount:
 auth:
   required: true
   accept_service_tokens:
-    - svc-file
-    - svc-notify
-    - svc-users
+    - "*"
 
 limits:
   rate_per_minute: 120
@@ -27,6 +25,22 @@ admin_ui:
 exposes:
   scopes:
     - { name: enqueue, desc: 提交异步任务 }
+
+mcp_tools:
+  - name: jobs.enqueue
+    desc: 提交异步 Webhook 任务（可指定延迟执行时间，高危外部回调操作需人工审批）
+    route: POST /api/jobs
+    scope: enqueue
+    approval_required: true
+    input_schema:
+      type: object
+      required: [type, webhook]
+      properties:
+        type: { type: string }
+        payload: { type: string }
+        webhook: { type: string }
+        delaySeconds: { type: integer }
+        runAt: { type: string }
 
 runtime:
   port: 8080

@@ -47,7 +47,26 @@ func (Item) TableName() string {
 }
 
 func identity(c *gin.Context) (*pfauth.Claims, error) {
-	return pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
+	authz := strings.TrimSpace(c.GetHeader("Authorization"))
+	if authz == "" {
+		if ck, err := c.Cookie("pf_access"); err == nil && strings.TrimSpace(ck) != "" {
+			authz = "Bearer " + strings.TrimSpace(ck)
+		}
+	}
+	return pfauth.Identity(authz, c.GetHeader("X-PF-User-Token"))
+}
+
+func requireConsoleAdmin(c *gin.Context) (*pfauth.Claims, bool) {
+	claims, authErr := identity(c)
+	if authErr != nil || claims == nil {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return nil, false
+	}
+	if claims.Role != "admin" {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin role required"})
+		return nil, false
+	}
+	return claims, true
 }
 
 func newRouter(db *gorm.DB) *gin.Engine {
@@ -107,8 +126,11 @@ func newRouter(db *gorm.DB) *gin.Engine {
 		})
 	})
 
-	// Inertia + Vue 3 + pf-ui 管理后台路由
+	// Inertia + Vue 3 + pf-ui 管理后台路由（强制鉴权 + 管理员角色校验）
 	inertia.MountConsole(r, func(c *gin.Context) {
+		if _, ok := requireConsoleAdmin(c); !ok {
+			return
+		}
 		inertia.Render(c, "Console/Index", pfinertia.Props{
 			"items": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
 				return repo.All(ctx.Request.Context(), func(q *gorm.DB) *gorm.DB {
@@ -119,9 +141,8 @@ func newRouter(db *gorm.DB) *gin.Engine {
 	})
 
 	r.POST(consolePrefix+"/items", inertia.Middleware(), func(c *gin.Context) {
-		claims, authErr := identity(c)
-		if authErr != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": authErr.Error()})
+		claims, ok := requireConsoleAdmin(c)
+		if !ok {
 			return
 		}
 		var in struct {

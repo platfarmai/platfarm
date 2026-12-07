@@ -1,0 +1,57 @@
+# PlatFarm 自营全球分布式高速骨干网编排（可选 Overlay，单机部署无需启用）
+#
+# 两种互补引擎按需选择：
+#   模式 A（默认高速专线/跨区云主机，多 Gbps 线速、最低 CPU 开销）：内核态 WireGuard + BBR
+#     cp deploy/backbone/out/<node>/wg0.conf /etc/wireguard/wg0.conf && wg-quick up wg0
+#     （或容器化启动：docker compose -f deploy/backbone/compose.backbone.yml --profile wg up -d）
+#
+#   模式 B（跨境运营商严厉 UDP QoS / 丢包断流兜底）：EasyTier 多协议中继（自动在 UDP / QUIC / TCP / WebSocket 间切换）
+#     cp deploy/backbone/out/<node>/backbone.env deploy/backbone/.env
+#     docker compose -f deploy/backbone/compose.backbone.yml --profile multiprotocol up -d
+
+services:
+  backbone-wg:
+    image: lscr.io/linuxserver/wireguard:latest
+    profiles: ["wg"]
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      # 注：host 网络模式下若宿主机已启用 BBR 可注释；推荐在自营云主机开启 fq + bbr 大幅提升跨洋高延迟吞吐
+      - net.ipv4.ip_forward=1
+    volumes:
+      - ./wg0.conf:/config/wg_confs/wg0.conf:ro
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+  backbone-multiprotocol:
+    image: easytier/easytier:v2.2.4
+    profiles: ["multiprotocol"]
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    env_file:
+      - .env
+    command:
+      - --network-name
+      - ${PF_BACKBONE_NETWORK}
+      - --network-secret
+      - ${PF_BACKBONE_SECRET}
+      - --ipv4
+      - ${PF_BACKBONE_VIP}
+      - --mtu
+      - "${PF_BACKBONE_MTU:-1380}"
+      - --listeners
+      - tcp://0.0.0.0:${PF_BACKBONE_RELAY_PORT:-11012}
+      - --listeners
+      - ws://0.0.0.0:11013
+      - --peers
+      - ${PF_BACKBONE_PEERS}
+      - --disable-p2p        # 自营固定云主机建议关闭随机公网打洞扫描，严格走确定性自有中继/直连对端，零异常扫描告警！
+      - --enable-kcp-proxy   # 跨境弱网丢包补偿加速
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true

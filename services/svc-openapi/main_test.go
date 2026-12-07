@@ -39,7 +39,7 @@ func setupTestAuth(t *testing.T) *rsa.PrivateKey {
 	return priv
 }
 
-func signToken(t *testing.T, priv *rsa.PrivateKey, role string) string {
+func signTokenWithTenant(t *testing.T, priv *rsa.PrivateKey, role string, tenantID int) string {
 	t.Helper()
 	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
 		"iss":       "pf-auth",
@@ -47,6 +47,7 @@ func signToken(t *testing.T, priv *rsa.PrivateKey, role string) string {
 		"userId":    1,
 		"username":  "admin",
 		"role":      role,
+		"tenantId":  tenantID,
 		"exp":       time.Now().Add(time.Hour).Unix(),
 	})
 	s, err := tok.SignedString(priv)
@@ -54,6 +55,10 @@ func signToken(t *testing.T, priv *rsa.PrivateKey, role string) string {
 		t.Fatal(err)
 	}
 	return s
+}
+
+func signToken(t *testing.T, priv *rsa.PrivateKey, role string) string {
+	return signTokenWithTenant(t, priv, role, 0)
 }
 
 func TestOpenAPIConsoleInertiaAndREST(t *testing.T) {
@@ -130,5 +135,41 @@ func TestOpenAPIConsoleInertiaAndREST(t *testing.T) {
 	r.ServeHTTP(arec, areq)
 	if arec.Code != http.StatusOK || !strings.Contains(arec.Body.String(), "partner-a") {
 		t.Fatalf("REST GET /api/openapi/apps = %d %s", arec.Code, arec.Body.String())
+	}
+
+	// 4. Tenant admin (tenantId > 0) rejected with 403 Forbidden
+	tenantAdminTok := signTokenWithTenant(t, priv, "admin", 2)
+	treq := httptest.NewRequest(http.MethodGet, "/api/openapi/apps", nil)
+	treq.Header.Set("Authorization", "Bearer "+tenantAdminTok)
+	trec := httptest.NewRecorder()
+	r.ServeHTTP(trec, treq)
+	if trec.Code != http.StatusForbidden {
+		t.Fatalf("tenant admin GET /api/openapi/apps = %d, want 403", trec.Code)
+	}
+
+	// 5. Unauthenticated /api/openapi/console must NOT query Loki for usage
+	lokiHits := 0
+	mockLoki := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lokiHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockLoki.Close()
+	t.Setenv("LOKI_URL", mockLoki.URL)
+
+	ucreq := httptest.NewRequest(http.MethodGet, "/api/openapi/console", nil)
+	ucrec := httptest.NewRecorder()
+	r.ServeHTTP(ucrec, ucreq)
+	if lokiHits != 0 {
+		t.Fatalf("unauthenticated console leaked Loki usage query (%d hits)", lokiHits)
+	}
+
+	// 6. PF_SCOPE_CATALOG env var parsed dynamically in GET /api/openapi/scopes
+	t.Setenv("PF_SCOPE_CATALOG", `[{"service":"svc-data","name":"data.records.read","desc":"读取数据记录","routes":["GET /api/data/records"]}]`)
+	sreq := httptest.NewRequest(http.MethodGet, "/api/openapi/scopes", nil)
+	sreq.Header.Set("Authorization", "Bearer "+adminToken)
+	srec := httptest.NewRecorder()
+	r.ServeHTTP(srec, sreq)
+	if srec.Code != http.StatusOK || !strings.Contains(srec.Body.String(), `"data.records.read"`) || strings.Contains(srec.Body.String(), `"data.orders.read"`) {
+		t.Fatalf("GET /api/openapi/scopes with PF_SCOPE_CATALOG = %d %s", srec.Code, srec.Body.String())
 	}
 }

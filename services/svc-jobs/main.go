@@ -200,6 +200,7 @@ func buildRouter() *gin.Engine {
 		}
 		c.Set("claims", claims)
 	})
+	api.POST("", handleEnqueue)
 	api.POST("/enqueue", handleEnqueue)
 	api.GET("/list", handleList)
 	api.POST("/schedules", handleCreateSchedule)
@@ -258,13 +259,25 @@ func main() {
 
 func claimsOf(c *gin.Context) *Claims { return c.MustGet("claims").(*Claims) }
 
-// senderIdentity 提交权限：service token（网关外不可达 + 白名单）或 admin 用户。
+// senderIdentity 提交权限：携带 svc-jobs:enqueue scope 的 service/OBO 调用方或 admin 用户。
 func senderIdentity(claims *Claims) (string, bool) {
+	if claims == nil {
+		return "", false
+	}
 	if claims.TokenType == "service" {
-		return claims.Svc, true
+		if !claims.HasScope("svc-jobs:enqueue") {
+			return "", false
+		}
+		return "svc:" + claims.Svc, true
+	}
+	if claims.CallerSvc != "" && claims.HasScope("svc-jobs:enqueue") {
+		if claims.Username != "" {
+			return "user:" + claims.Username, true
+		}
+		return "svc:" + claims.CallerSvc, true
 	}
 	if claims.Role == "admin" {
-		return claims.Username, true
+		return "user:" + claims.Username, true
 	}
 	return "", false
 }
@@ -273,32 +286,60 @@ func handleEnqueue(c *gin.Context) {
 	claims := claimsOf(c)
 	sender, ok := senderIdentity(claims)
 	if !ok {
-		c.JSON(403, gin.H{"error": "service token or admin required"})
+		c.JSON(403, gin.H{"error": "svc-jobs:enqueue scope or admin required"})
 		return
 	}
 	var in struct {
-		Type        string `json:"type"`
-		Payload     string `json:"payload"`
-		Webhook     string `json:"webhook"`
-		RunAt       string `json:"runAt"`
-		MaxAttempts int    `json:"maxAttempts"`
+		Type         string `json:"type"`
+		Payload      string `json:"payload"`
+		Webhook      string `json:"webhook"`
+		RunAt        string `json:"runAt"`
+		DelaySeconds int    `json:"delaySeconds"`
+		MaxAttempts  int    `json:"maxAttempts"`
+		TenantID     *int   `json:"tenantId"`
 	}
-	if c.ShouldBindJSON(&in) != nil || in.Type == "" || in.Webhook == "" {
+	if c.ShouldBindJSON(&in) != nil || strings.TrimSpace(in.Type) == "" || strings.TrimSpace(in.Webhook) == "" {
 		c.JSON(400, gin.H{"error": "type and webhook required"})
 		return
 	}
+	in.Type = strings.TrimSpace(in.Type)
+	in.Webhook = strings.TrimSpace(in.Webhook)
 	if err := validateWebhook(in.Webhook); err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
+	if platformWebhook(in.Webhook) && !claims.IsSuperAdmin() && claims.TokenType != "service" {
+		c.JSON(403, gin.H{"error": "internal service webhooks require superadmin or service token"})
+		return
+	}
 	runAt := time.Now()
-	if in.RunAt != "" {
-		t, perr := time.Parse(time.RFC3339, in.RunAt)
+	if strings.TrimSpace(in.RunAt) != "" {
+		t, perr := time.Parse(time.RFC3339, strings.TrimSpace(in.RunAt))
 		if perr != nil {
 			c.JSON(400, gin.H{"error": "runAt must be RFC3339"})
 			return
 		}
 		runAt = t
+	} else if in.DelaySeconds > 0 {
+		runAt = time.Now().Add(time.Duration(in.DelaySeconds) * time.Second)
+	} else if in.DelaySeconds < 0 {
+		c.JSON(400, gin.H{"error": "delaySeconds must be non-negative"})
+		return
+	}
+	targetTenant := claims.TenantId
+	if in.TenantID != nil {
+		if *in.TenantID < 0 {
+			c.JSON(400, gin.H{"error": "invalid tenantId"})
+			return
+		}
+		if *in.TenantID != claims.TenantId {
+			if claims.IsSuperAdmin() || (claims.TokenType == "service" && claims.TenantId == 0) {
+				targetTenant = *in.TenantID
+			} else {
+				c.JSON(403, gin.H{"error": "cannot override tenantId"})
+				return
+			}
+		}
 	}
 	maxAttempts := in.MaxAttempts
 	if maxAttempts <= 0 {
@@ -313,7 +354,7 @@ func handleEnqueue(c *gin.Context) {
 		MaxAttempts: maxAttempts,
 		RunAt:       runAt,
 		CreatedBy:   sender,
-		TenantID:    claims.TenantId,
+		TenantID:    targetTenant,
 	}
 	if err := jobRepo.Create(c.Request.Context(), job); err != nil {
 		c.JSON(500, gin.H{"error": "insert failed"})
@@ -324,6 +365,10 @@ func handleEnqueue(c *gin.Context) {
 
 func handleGetJob(c *gin.Context) {
 	claims := claimsOf(c)
+	if claims.TokenType == "service" && !claims.HasScope("svc-jobs:enqueue") {
+		c.JSON(403, gin.H{"error": "svc-jobs:enqueue scope required"})
+		return
+	}
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		c.JSON(400, gin.H{"error": "bad id"})
@@ -338,6 +383,10 @@ func handleGetJob(c *gin.Context) {
 		c.JSON(500, gin.H{"error": "query failed"})
 		return
 	}
+	if !claims.IsSuperAdmin() && !(claims.TokenType == "service" && claims.TenantId == 0) && j.TenantID != claims.TenantId {
+		c.JSON(404, gin.H{"error": "job not found"})
+		return
+	}
 	if !canView(claims, j.CreatedBy) {
 		c.JSON(403, gin.H{"error": "forbidden"})
 		return
@@ -345,23 +394,23 @@ func handleGetJob(c *gin.Context) {
 	c.JSON(200, j.toDetailDTO())
 }
 
-// canView admin / service token 可看任意；否则仅创建者本人。
+// canView 同租户内的 admin / 授权 service token 可看；普通用户仅创建者本人（带 user: 前缀防碰撞）。
 func canView(claims *Claims, createdBy string) bool {
 	if claims.Role == "admin" || claims.TokenType == "service" {
 		return true
 	}
-	return claims.Username != "" && claims.Username == createdBy
+	return claims.Username != "" && createdBy == "user:"+claims.Username
 }
 
 func handleList(c *gin.Context) {
 	claims := claimsOf(c)
-	if claims.Role != "admin" && claims.TokenType != "service" {
-		c.JSON(403, gin.H{"error": "admin or service required"})
+	if claims.Role != "admin" && !(claims.TokenType == "service" && claims.HasScope("svc-jobs:enqueue")) {
+		c.JSON(403, gin.H{"error": "admin or svc-jobs:enqueue scope required"})
 		return
 	}
 	status := c.Query("status")
 	jobs, err := jobRepo.All(c.Request.Context(), func(q *gorm.DB) *gorm.DB {
-		if claims.TenantId != 0 {
+		if !claims.IsSuperAdmin() && !(claims.TokenType == "service" && claims.TenantId == 0) {
 			q = q.Where("tenant_id = ?", claims.TenantId)
 		}
 		if status != "" {
@@ -393,12 +442,17 @@ func handleCreateSchedule(c *gin.Context) {
 		Payload string `json:"payload"`
 		Webhook string `json:"webhook"`
 	}
-	if c.ShouldBindJSON(&in) != nil || in.Name == "" || in.Cron == "" || in.Type == "" || in.Webhook == "" {
+	if c.ShouldBindJSON(&in) != nil || strings.TrimSpace(in.Name) == "" || strings.TrimSpace(in.Cron) == "" || strings.TrimSpace(in.Type) == "" || strings.TrimSpace(in.Webhook) == "" {
 		c.JSON(400, gin.H{"error": "name, cron, type and webhook required"})
 		return
 	}
-	if !strings.HasPrefix(in.Webhook, "http://") && !strings.HasPrefix(in.Webhook, "https://") {
-		c.JSON(400, gin.H{"error": "webhook must start with http:// or https://"})
+	in.Webhook = strings.TrimSpace(in.Webhook)
+	if err := validateWebhook(in.Webhook); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	if platformWebhook(in.Webhook) && !claims.IsSuperAdmin() {
+		c.JSON(403, gin.H{"error": "internal service webhooks require platform superadmin"})
 		return
 	}
 	if _, perr := cron.ParseStandard(in.Cron); perr != nil {
@@ -406,9 +460,9 @@ func handleCreateSchedule(c *gin.Context) {
 		return
 	}
 	s := &Schedule{
-		Name:     in.Name,
-		Cron:     in.Cron,
-		Type:     in.Type,
+		Name:     strings.TrimSpace(in.Name),
+		Cron:     strings.TrimSpace(in.Cron),
+		Type:     strings.TrimSpace(in.Type),
 		Payload:  in.Payload,
 		Webhook:  in.Webhook,
 		Enabled:  true,
@@ -428,7 +482,7 @@ func handleListSchedules(c *gin.Context) {
 		return
 	}
 	scheds, err := schedRepo.All(c.Request.Context(), func(q *gorm.DB) *gorm.DB {
-		if claims.TenantId != 0 {
+		if !claims.IsSuperAdmin() {
 			q = q.Where("tenant_id = ?", claims.TenantId)
 		}
 		return q.Order("id DESC").Limit(100)
@@ -462,7 +516,11 @@ func handleUpdateSchedule(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "enabled required"})
 		return
 	}
-	res := ormDB.WithContext(c.Request.Context()).Model(&Schedule{}).Where("id = ?", id).Updates(map[string]any{"enabled": in.Enabled})
+	q := ormDB.WithContext(c.Request.Context()).Model(&Schedule{}).Where("id = ?", id)
+	if !claims.IsSuperAdmin() {
+		q = q.Where("tenant_id = ?", claims.TenantId)
+	}
+	res := q.Updates(map[string]any{"enabled": in.Enabled})
 	if res.Error != nil || res.RowsAffected == 0 {
 		c.JSON(404, gin.H{"error": "schedule not found"})
 		return
@@ -481,7 +539,11 @@ func handleDeleteSchedule(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "bad id"})
 		return
 	}
-	res := ormDB.WithContext(c.Request.Context()).Where("id = ?", id).Delete(&Schedule{})
+	q := ormDB.WithContext(c.Request.Context()).Where("id = ?", id)
+	if !claims.IsSuperAdmin() {
+		q = q.Where("tenant_id = ?", claims.TenantId)
+	}
+	res := q.Delete(&Schedule{})
 	if res.Error != nil || res.RowsAffected == 0 {
 		c.JSON(404, gin.H{"error": "schedule not found"})
 		return

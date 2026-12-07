@@ -40,27 +40,21 @@ func initJobsInertia() *pfinertia.Engine {
 		"title":   "任务调度",
 	})
 	eng.ShareFunc(func(c *gin.Context) map[string]any {
-		username := "admin"
-		role := "admin"
-		tenantID := 0
 		if claims, ok := optionalConsoleClaims(c); ok && claims != nil {
-			if claims.Username != "" {
-				username = claims.Username
-			} else if claims.Svc != "" {
+			username := claims.Username
+			if username == "" {
 				username = claims.Svc
 			}
-			if claims.Role != "" {
-				role = claims.Role
+			return map[string]any{
+				"auth": map[string]any{
+					"authenticated": true,
+					"username":      username,
+					"role":          claims.Role,
+					"tenantId":      claims.TenantId,
+				},
 			}
-			tenantID = claims.TenantId
 		}
-		return map[string]any{
-			"auth": map[string]any{
-				"username": username,
-				"role":     role,
-				"tenantId": tenantID,
-			},
-		}
+		return map[string]any{"auth": map[string]any{"authenticated": false}}
 	})
 	return eng
 }
@@ -87,7 +81,7 @@ func identityWithHeaders(authz, userTok string) (*Claims, error) {
 	return pfauthIdentity(authz, userTok)
 }
 
-func guardConsoleAccess(c *gin.Context) (tenantID int, ok bool) {
+func guardConsoleAccess(c *gin.Context) (tenantID int, isSuper bool, ok bool) {
 	authz := strings.TrimSpace(c.GetHeader("Authorization"))
 	if authz == "" {
 		if ck, err := c.Cookie("pf_access"); err == nil && strings.TrimSpace(ck) != "" {
@@ -95,19 +89,16 @@ func guardConsoleAccess(c *gin.Context) (tenantID int, ok bool) {
 		}
 	}
 	userTok := strings.TrimSpace(c.GetHeader("X-PF-User-Token"))
-	if authz == "" && userTok == "" {
-		return 0, true
-	}
 	claims, err := identityWithHeaders(authz, userTok)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
-		return 0, false
+	if err != nil || claims == nil {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return 0, false, false
 	}
-	if claims.Role != "admin" && claims.TokenType != "service" {
+	if claims.Role != "admin" {
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin required"})
-		return 0, false
+		return 0, false, false
 	}
-	return claims.TenantId, true
+	return claims.TenantId, claims.IsSuperAdmin(), true
 }
 
 func mountJobsConsole(r *gin.Engine) {
@@ -121,7 +112,7 @@ func mountJobsConsole(r *gin.Engine) {
 }
 
 func handleConsoleIndex(c *gin.Context) {
-	tenantID, ok := guardConsoleAccess(c)
+	tenantID, isSuper, ok := guardConsoleAccess(c)
 	if !ok {
 		return
 	}
@@ -133,7 +124,7 @@ func handleConsoleIndex(c *gin.Context) {
 	ctx := c.Request.Context()
 
 	jobs, err := jobRepo.All(ctx, func(q *gorm.DB) *gorm.DB {
-		if tenantID != 0 {
+		if !isSuper {
 			q = q.Where("tenant_id = ?", tenantID)
 		}
 		if statusFilter != "" {
@@ -152,7 +143,7 @@ func handleConsoleIndex(c *gin.Context) {
 	}
 
 	scheds, _ := schedRepo.All(ctx, func(q *gorm.DB) *gorm.DB {
-		if tenantID != 0 {
+		if !isSuper {
 			q = q.Where("tenant_id = ?", tenantID)
 		}
 		return q.Order("id DESC").Limit(50)
@@ -164,7 +155,7 @@ func handleConsoleIndex(c *gin.Context) {
 
 	countByStatus := func(st string) int64 {
 		cnt, _ := jobRepo.Count(ctx, func(q *gorm.DB) *gorm.DB {
-			if tenantID != 0 {
+			if !isSuper {
 				q = q.Where("tenant_id = ?", tenantID)
 			}
 			if st != "" {
@@ -193,7 +184,7 @@ func handleConsoleIndex(c *gin.Context) {
 }
 
 func handleConsoleRetry(c *gin.Context) {
-	tenantID, ok := guardConsoleAccess(c)
+	tenantID, isSuper, ok := guardConsoleAccess(c)
 	if !ok {
 		return
 	}
@@ -207,7 +198,7 @@ func handleConsoleRetry(c *gin.Context) {
 	}
 
 	q := ormDB.WithContext(c.Request.Context()).Model(&Job{}).Where("id = ?", in.ID)
-	if tenantID != 0 {
+	if !isSuper {
 		q = q.Where("tenant_id = ?", tenantID)
 	}
 	res := q.Updates(map[string]any{
@@ -230,7 +221,7 @@ func handleConsoleRetry(c *gin.Context) {
 }
 
 func handleConsoleCancel(c *gin.Context) {
-	tenantID, ok := guardConsoleAccess(c)
+	tenantID, isSuper, ok := guardConsoleAccess(c)
 	if !ok {
 		return
 	}
@@ -244,7 +235,7 @@ func handleConsoleCancel(c *gin.Context) {
 	}
 
 	q := ormDB.WithContext(c.Request.Context()).Model(&Job{}).Where("id = ? AND status = ?", in.ID, "pending")
-	if tenantID != 0 {
+	if !isSuper {
 		q = q.Where("tenant_id = ?", tenantID)
 	}
 	res := q.Updates(map[string]any{

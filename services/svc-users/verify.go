@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -52,7 +53,7 @@ func handleVerifySend(ac *authClient, resetRepo *pform.Repo[ResetCode]) gin.Hand
 		}
 		// 从 auth 取本人邮箱（email 不进 claims）
 		status, body, err := ac.callService(http.MethodGet,
-			"/internal/auth/users/lookup?username="+claims.Username, nil)
+			"/internal/auth/users/lookup?username="+url.QueryEscape(claims.Username), nil)
 		if err != nil || status != 200 {
 			c.JSON(502, gin.H{"error": "lookup failed"})
 			return
@@ -133,18 +134,27 @@ func handleVerifyConfirm(ac *authClient, resetRepo *pform.Repo[ResetCode]) gin.H
 			return
 		}
 		if subtle.ConstantTimeCompare([]byte(rc.CodeHash), []byte(hashCode(in.Code))) != 1 {
-			_ = resetRepo.Updates(ctx, rc.ID, map[string]any{"attempts": rc.Attempts + 1})
+			_ = resetRepo.Query(ctx).
+				Where("id = ? AND used = ? AND attempts < ?", rc.ID, false, maxResetAttempts).
+				UpdateColumn("attempts", gorm.Expr("attempts + 1")).Error
+			c.JSON(401, gin.H{"error": "invalid or expired code"})
+			return
+		}
+		claimRes := resetRepo.Query(ctx).
+			Where("id = ? AND used = ? AND attempts < ?", rc.ID, false, maxResetAttempts).
+			Updates(map[string]any{"used": true})
+		if claimRes.Error != nil || claimRes.RowsAffected == 0 {
 			c.JSON(401, gin.H{"error": "invalid or expired code"})
 			return
 		}
 		status, body, err := ac.callService(http.MethodPost,
 			fmt.Sprintf("/internal/auth/users/%d/set-email-verified", rc.UserID), nil)
 		if err != nil || status != 200 {
+			_ = resetRepo.Updates(ctx, rc.ID, map[string]any{"used": false})
 			log.Printf("set-email-verified failed: status=%d err=%v body=%s", status, err, body)
 			c.JSON(502, gin.H{"error": "verification update failed"})
 			return
 		}
-		_ = resetRepo.Updates(ctx, rc.ID, map[string]any{"used": true})
 		c.JSON(200, gin.H{"ok": true, "note": "email verified"})
 	}
 }

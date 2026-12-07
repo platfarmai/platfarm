@@ -4,14 +4,31 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/mail"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
 )
+
+var usernameRE = regexp.MustCompile(`^[a-zA-Z0-9_.-]{3,32}$`)
+
+func validateUsername(raw string, rejectSystemPrefixes bool) error {
+	if rejectSystemPrefixes {
+		lower := strings.ToLower(raw)
+		if strings.HasPrefix(lower, "svc-") || strings.HasPrefix(lower, "system:") {
+			return errors.New("username uses reserved system prefix")
+		}
+	}
+	if !usernameRE.MatchString(raw) {
+		return errors.New("username must match ^[a-zA-Z0-9_.-]{3,32}$")
+	}
+	return nil
+}
 
 func selfRegisterEnabled() bool {
 	return strings.EqualFold(os.Getenv("PF_SELF_REGISTER"), "on")
@@ -24,33 +41,40 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct{ Username, Password, Email string }
-	if json.NewDecoder(r.Body).Decode(&in) != nil ||
-		len(in.Username) < 3 || len(in.Password) < 8 {
+	if json.NewDecoder(r.Body).Decode(&in) != nil {
+		writeErr(w, 400, "invalid request body")
+		return
+	}
+	if err := validateUsername(in.Username, true); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if len(in.Password) < 8 {
 		writeErr(w, 400, "username (≥3) and password (≥8) required")
 		return
 	}
-		email := ""
-		if in.Email != "" {
-			addr, err := mail.ParseAddress(in.Email)
-			if err != nil {
-				writeErr(w, 400, "invalid email")
-				return
-			}
-			email = strings.ToLower(addr.Address)
-		}
-		if !s.allowRegister(clientIP(r)) {
-			writeErr(w, 429, "too many registrations from this address, try later")
-			return
-		}
-		hash, err := bcrypt.GenerateFromPassword([]byte(in.Password), bcrypt.DefaultCost)
+	email := ""
+	if in.Email != "" {
+		addr, err := mail.ParseAddress(in.Email)
 		if err != nil {
-			writeErr(w, 500, "hash failed")
+			writeErr(w, 400, "invalid email")
 			return
 		}
-		var id int
-		err = s.db.QueryRow(r.Context(),
-			`INSERT INTO users (username, password_hash, role, email) VALUES ($1,$2,'user',$3) RETURNING id`,
-			in.Username, string(hash), email).Scan(&id)
+		email = strings.ToLower(addr.Address)
+	}
+	if !s.allowRegister(clientIP(r)) {
+		writeErr(w, 429, "too many registrations from this address, try later")
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(in.Password), bcrypt.DefaultCost)
+	if err != nil {
+		writeErr(w, 500, "hash failed")
+		return
+	}
+	var id int
+	err = s.db.QueryRow(r.Context(),
+		`INSERT INTO users (username, password_hash, role, email) VALUES ($1,$2,'user',$3) RETURNING id`,
+		in.Username, string(hash), email).Scan(&id)
 	if err != nil {
 		writeErr(w, 409, "username or email already taken")
 		return
@@ -136,10 +160,20 @@ func (s *server) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 // ── TOTP 二次验证 ────────────────────────────────────────────
 
 // handleTOTPSetup POST /auth/totp/setup —— 生成待启用密钥（enable 前不生效）。
+// 若当前已启用 2FA，必须先通过有效 TOTP 动态码关闭，禁止静默覆盖重置。
 func (s *server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 	c, err := s.bearer(r)
 	if err != nil {
 		writeErr(w, 401, err.Error())
+		return
+	}
+	u, err := s.loadUser(r.Context(), "id", c.UserId)
+	if err != nil {
+		writeErr(w, 404, "user not found")
+		return
+	}
+	if u.TotpEnabled {
+		writeErr(w, http.StatusConflict, "2FA is already enabled; disable it with a valid TOTP code first")
 		return
 	}
 	secret := newTOTPSecret()
@@ -166,8 +200,12 @@ func (s *server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "run /auth/totp/setup first")
 		return
 	}
+	if u.TotpEnabled {
+		writeErr(w, http.StatusConflict, "2FA is already enabled; disable it with a valid TOTP code first")
+		return
+	}
 	var in struct{ Code string }
-	if json.NewDecoder(r.Body).Decode(&in) != nil || !verifyTOTP(u.TotpSecret, in.Code) {
+	if json.NewDecoder(r.Body).Decode(&in) != nil || !s.verifyAndConsumeTOTP(c.UserId, u.TotpSecret, in.Code) {
 		writeErr(w, 401, "invalid totp code")
 		return
 	}
@@ -192,7 +230,7 @@ func (s *server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct{ Code string }
-	if json.NewDecoder(r.Body).Decode(&in) != nil || !verifyTOTP(u.TotpSecret, in.Code) {
+	if json.NewDecoder(r.Body).Decode(&in) != nil || !s.verifyAndConsumeTOTP(c.UserId, u.TotpSecret, in.Code) {
 		writeErr(w, 401, "invalid totp code")
 		return
 	}
@@ -204,12 +242,82 @@ func (s *server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
+// handleTOTPVerify POST /auth/totp/verify —— 支持已登录会话二次核验或带口令的 TOTP 登录兑换。
+func (s *server) handleTOTPVerify(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Code     string `json:"code"`
+		Totp     string `json:"totp"`
+	}
+	if json.NewDecoder(r.Body).Decode(&in) != nil {
+		writeErr(w, 400, "invalid request body")
+		return
+	}
+	code := strings.TrimSpace(in.Code)
+	if code == "" {
+		code = strings.TrimSpace(in.Totp)
+	}
+	if c, err := s.bearer(r); err == nil {
+		u, uerr := s.loadUser(r.Context(), "id", c.UserId)
+		if uerr != nil || u.Status != 1 {
+			writeErr(w, 401, "user unavailable")
+			return
+		}
+		if u.TenantID > 0 && !s.isTenantActive(r.Context(), u.TenantID) {
+			writeErr(w, 403, "tenant is disabled")
+			return
+		}
+		if !u.TotpEnabled {
+			writeErr(w, 400, "totp not enabled")
+			return
+		}
+		if !s.verifyAndConsumeTOTP(u.ID, u.TotpSecret, code) {
+			writeErr(w, 401, "invalid totp code")
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+		return
+	}
+	if in.Username == "" || code == "" {
+		writeErr(w, 400, "username, password and code required")
+		return
+	}
+	u, err := s.loadUser(r.Context(), "username", in.Username)
+	if err != nil || u.Status != 1 ||
+		bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(in.Password)) != nil {
+		writeErr(w, 401, "invalid credentials")
+		return
+	}
+	if u.TenantID > 0 && !s.isTenantActive(r.Context(), u.TenantID) {
+		writeErr(w, 403, "tenant is disabled")
+		return
+	}
+	if !u.TotpEnabled || !s.verifyAndConsumeTOTP(u.ID, u.TotpSecret, code) {
+		writeErr(w, 401, "invalid totp code")
+		return
+	}
+	s.issuePair(w, u)
+}
+
 // handleTOTPReset POST /internal/auth/users/{id}/reset-totp —— admin 解锁（丢失验证器）。
+// 租户管理员（TenantId > 0）仅可解锁本租户用户，跨租户返回 403。
 func (s *server) handleTOTPReset(w http.ResponseWriter, r *http.Request) {
-	if !s.adminActor(w, r) {
+	actor := s.actorClaims(w, r)
+	if actor == nil {
 		return
 	}
 	id, _ := strconv.Atoi(r.PathValue("id"))
+	var targetTenantID int
+	if err := s.db.QueryRow(r.Context(),
+		`SELECT tenant_id FROM users WHERE id=$1`, id).Scan(&targetTenantID); err != nil {
+		writeErr(w, 404, "user not found")
+		return
+	}
+	if actor.TenantId > 0 && targetTenantID != actor.TenantId {
+		writeErr(w, 403, "forbidden: cannot reset totp outside your tenant")
+		return
+	}
 	ct, err := s.db.Exec(r.Context(),
 		`UPDATE users SET totp_enabled=false, totp_secret='' WHERE id=$1`, id)
 	if err != nil || ct.RowsAffected() == 0 {

@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/platfarmai/sdk/go/pfnet"
 )
 
-var notifyClient = &http.Client{Timeout: 5 * time.Second}
+var notifyClient = pfnet.NewSafeExternalClient(5 * time.Second)
 
 type notifyPayload struct {
 	Dataset  string `json:"dataset"`
@@ -32,6 +34,10 @@ func notifyDataset(d *Dataset, accepted int) {
 }
 
 func deliverNotify(url, secret string, payload notifyPayload) {
+	if err := pfnet.ValidateExternalURL(url); err != nil {
+		log.Printf("notify %s blocked url: %v", payload.Dataset, err)
+		return
+	}
 	body := mustJSON(payload)
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {

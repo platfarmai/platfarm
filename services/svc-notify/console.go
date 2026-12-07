@@ -40,27 +40,21 @@ func initNotifyInertia() *pfinertia.Engine {
 		"title":   "消息通知",
 	})
 	eng.ShareFunc(func(c *gin.Context) map[string]any {
-		username := "admin"
-		role := "admin"
-		tenantID := 0
 		if claims, ok := optionalNotifyConsoleClaims(c); ok && claims != nil {
-			if claims.Username != "" {
-				username = claims.Username
-			} else if claims.Svc != "" {
+			username := claims.Username
+			if username == "" {
 				username = claims.Svc
 			}
-			if claims.Role != "" {
-				role = claims.Role
+			return map[string]any{
+				"auth": map[string]any{
+					"authenticated": true,
+					"username":      username,
+					"role":          claims.Role,
+					"tenantId":      claims.TenantId,
+				},
 			}
-			tenantID = claims.TenantId
 		}
-		return map[string]any{
-			"auth": map[string]any{
-				"username": username,
-				"role":     role,
-				"tenantId": tenantID,
-			},
-		}
+		return map[string]any{"auth": map[string]any{"authenticated": false}}
 	})
 	return eng
 }
@@ -83,7 +77,7 @@ func optionalNotifyConsoleClaims(c *gin.Context) (*Claims, bool) {
 	return claims, true
 }
 
-func guardNotifyConsoleAccess(c *gin.Context) (tenantID int, ok bool) {
+func guardNotifyConsoleAccess(c *gin.Context) (tenantID int, isSuper bool, ok bool) {
 	authz := strings.TrimSpace(c.GetHeader("Authorization"))
 	if authz == "" {
 		if ck, err := c.Cookie("pf_access"); err == nil && strings.TrimSpace(ck) != "" {
@@ -91,19 +85,16 @@ func guardNotifyConsoleAccess(c *gin.Context) (tenantID int, ok bool) {
 		}
 	}
 	userTok := strings.TrimSpace(c.GetHeader("X-PF-User-Token"))
-	if authz == "" && userTok == "" {
-		return 0, true
-	}
 	claims, err := pfauthIdentity(authz, userTok)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
-		return 0, false
+	if err != nil || claims == nil {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return 0, false, false
 	}
-	if claims.Role != "admin" && claims.TokenType != "service" {
+	if claims.Role != "admin" {
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin required"})
-		return 0, false
+		return 0, false, false
 	}
-	return claims.TenantId, true
+	return claims.TenantId, claims.IsSuperAdmin(), true
 }
 
 func mountNotifyConsole(r *gin.Engine) {
@@ -115,7 +106,7 @@ func mountNotifyConsole(r *gin.Engine) {
 }
 
 func handleConsoleIndex(c *gin.Context) {
-	tenantID, ok := guardNotifyConsoleAccess(c)
+	tenantID, isSuper, ok := guardNotifyConsoleAccess(c)
 	if !ok {
 		return
 	}
@@ -128,7 +119,7 @@ func handleConsoleIndex(c *gin.Context) {
 
 	rows, err := notifRepo.All(ctx, func(q *gorm.DB) *gorm.DB {
 		q = q.Where("channel IN ?", []string{"email", "webhook"})
-		if tenantID != 0 {
+		if !isSuper {
 			q = q.Where("tenant_id = ?", tenantID)
 		}
 		if statusFilter != "" {
@@ -149,7 +140,7 @@ func handleConsoleIndex(c *gin.Context) {
 	countOutbox := func(st string) int64 {
 		cnt, _ := notifRepo.Count(ctx, func(q *gorm.DB) *gorm.DB {
 			q = q.Where("channel IN ?", []string{"email", "webhook"})
-			if tenantID != 0 {
+			if !isSuper {
 				q = q.Where("tenant_id = ?", tenantID)
 			}
 			if st != "" {
@@ -179,7 +170,7 @@ func handleConsoleRetry(c *gin.Context) {
 		notifyInertia = initNotifyInertia()
 	}
 	c.Header("Vary", pfinertia.HeaderInertia)
-	tenantID, ok := guardNotifyConsoleAccess(c)
+	tenantID, isSuper, ok := guardNotifyConsoleAccess(c)
 	if !ok {
 		return
 	}
@@ -194,7 +185,7 @@ func handleConsoleRetry(c *gin.Context) {
 
 	q := ormDB.WithContext(c.Request.Context()).Model(&Notification{}).
 		Where("id = ? AND channel IN ?", in.ID, []string{"email", "webhook"})
-	if tenantID != 0 {
+	if !isSuper {
 		q = q.Where("tenant_id = ?", tenantID)
 	}
 	res := q.Updates(map[string]any{

@@ -32,6 +32,9 @@ services:
       - name: platform-console
         paths: ["/platform/console"]
         strip_path: true
+        plugins:
+          - name: rate-limiting
+            config: { minute: 60, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: ip }
       - name: platform-ui
         paths: ["/platform/ui"]
         strip_path: false
@@ -41,30 +44,59 @@ services:
     retries: 2
     routes:
       - name: svc-ai-public-0
-        paths: ["/api/ai/console"]
+        paths: ['~^/api/ai/console(/.*)?$']
+        methods: ["GET", "HEAD"]
         strip_path: false
+        plugins:
+          - name: rate-limiting
+            config: { minute: 300, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: ip }
       - name: svc-ai-protected
         paths: ["/api/ai"]
         strip_path: false
         plugins:
           - name: jwt
-            config: { key_claim_name: iss, claims_to_verify: ["exp"] }
+            config: { key_claim_name: iss, claims_to_verify: ["exp"], run_on_preflight: false }
           - name: pre-function
             config:
               access:
                 - |
                     do
-                      local auth = kong.request.get_header("authorization")
-                      if not auth then
+                      local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+                      local low_path = string.lower(raw_path)
+                      if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                        return kong.response.exit(400, { error = "invalid path" })
+                      end
+                      kong.service.request.clear_header("X-PF-App-Key")
+                      local h = kong.request.get_header("authorization")
+                      if not h then
                         local ck = kong.request.get_header("cookie")
                         if ck then
                           local t = string.match(ck, "pf_access=([^;%s]+)")
                           if t then
+                            local m = kong.request.get_method()
+                            if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                              local sfs = kong.request.get_header("sec-fetch-site")
+                              if sfs and string.lower(sfs) == "cross-site" then
+                                return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                              end
+                              local origin = kong.request.get_header("origin")
+                              if origin and origin ~= "" then
+                                local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                                local req_host = string.lower(kong.request.get_header("host") or "")
+                                local xfh = kong.request.get_header("x-forwarded-host") or ""
+                                local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                                if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                                  return kong.response.exit(403, { error = "origin mismatch" })
+                                end
+                              end
+                            end
                             kong.service.request.set_header("authorization", "Bearer " .. t)
-                            auth = kong.request.get_header("authorization")
                           end
                         end
                       end
+                    end
+                    do
+                      local auth = kong.request.get_header("authorization")
                       if auth then
                         local token = string.gsub(auth, "^Bearer%s+", "")
                         local seg = {}
@@ -90,41 +122,54 @@ services:
                       end
                     end
                     do
-                      local authz = kong.request.get_header("authorization")
-                      if authz then
-                        local token = string.gsub(authz, "^Bearer%s+", "")
+                      local function decode_jwt_claims(raw_hdr)
+                        if not raw_hdr or raw_hdr == "" then return nil end
+                        local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
                         local seg = {}
-                        for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
-                        if #seg >= 2 then
-                          local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
-                          local pad = #b64 % 4
-                          if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
-                          local raw = ngx.decode_base64(b64)
-                          local ok, claims = raw and pcall(function() return require("cjson").decode(raw) end)
-                          if ok and claims and claims.tokenType == "access" then
-                            local redis = require("resty.redis")
-                            local red = redis:new()
-                            red:set_timeouts(200, 200, 200)
-                            if red:connect("redis", 6379) then
-                              if red:auth(nil, nil) then
-                                red:select(0)
-                                if claims.tokenId and red:exists("pf:revoke:" .. claims.tokenId) == 1 then
+                        for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return nil end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return nil end
+                        local ok, c = pcall(function() return require("cjson").decode(raw) end)
+                        if ok and type(c) == "table" then return c end
+                        return nil
+                      end
+                      local targets = {}
+                      local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+                      if claims then
+                        if claims.tokenType == "access" then
+                          targets[#targets+1] = claims
+                        elseif claims.tokenType == "service" then
+                          local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+                          if uclaims then
+                            targets[#targets+1] = uclaims
+                          end
+                        end
+                      end
+                      if #targets > 0 then
+                        local redis = require("resty.redis")
+                        local red = redis:new()
+                        red:set_timeouts(200, 200, 200)
+                        if red:connect("redis", 6379) then
+                            red:select(0)
+                            for _, tc in ipairs(targets) do
+                              local tid = tc.tokenId or tc.jti
+                              if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+                                red:set_keepalive(10000, 50)
+                                return kong.response.exit(401, { error = "token revoked" })
+                              end
+                              if tc.userId and tc.iat then
+                                local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+                                if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
                                   red:set_keepalive(10000, 50)
                                   return kong.response.exit(401, { error = "token revoked" })
                                 end
-                                if claims.userId and claims.iat then
-                                  local cut = red:get("pf:userkill:" .. tostring(claims.userId))
-                                  if cut and cut ~= ngx.null and tonumber(cut) and claims.iat < tonumber(cut) then
-                                    red:set_keepalive(10000, 50)
-                                    return kong.response.exit(401, { error = "token revoked" })
-                                  end
-                                end
-                                red:set_keepalive(10000, 50)
-                              else
-                                red:close()
                               end
                             end
-                          end
+                            red:set_keepalive(10000, 50)
                         end
                       end
                     end
@@ -140,23 +185,48 @@ services:
         strip_path: false
         plugins:
           - name: jwt
-            config: { key_claim_name: iss, claims_to_verify: ["exp"] }
+            config: { key_claim_name: iss, claims_to_verify: ["exp"], run_on_preflight: false }
           - name: pre-function
             config:
               access:
                 - |
                     do
-                      local auth = kong.request.get_header("authorization")
-                      if not auth then
+                      local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+                      local low_path = string.lower(raw_path)
+                      if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                        return kong.response.exit(400, { error = "invalid path" })
+                      end
+                      kong.service.request.clear_header("X-PF-App-Key")
+                      local h = kong.request.get_header("authorization")
+                      if not h then
                         local ck = kong.request.get_header("cookie")
                         if ck then
                           local t = string.match(ck, "pf_access=([^;%s]+)")
                           if t then
+                            local m = kong.request.get_method()
+                            if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                              local sfs = kong.request.get_header("sec-fetch-site")
+                              if sfs and string.lower(sfs) == "cross-site" then
+                                return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                              end
+                              local origin = kong.request.get_header("origin")
+                              if origin and origin ~= "" then
+                                local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                                local req_host = string.lower(kong.request.get_header("host") or "")
+                                local xfh = kong.request.get_header("x-forwarded-host") or ""
+                                local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                                if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                                  return kong.response.exit(403, { error = "origin mismatch" })
+                                end
+                              end
+                            end
                             kong.service.request.set_header("authorization", "Bearer " .. t)
-                            auth = kong.request.get_header("authorization")
                           end
                         end
                       end
+                    end
+                    do
+                      local auth = kong.request.get_header("authorization")
                       if auth then
                         local token = string.gsub(auth, "^Bearer%s+", "")
                         local seg = {}
@@ -182,41 +252,54 @@ services:
                       end
                     end
                     do
-                      local authz = kong.request.get_header("authorization")
-                      if authz then
-                        local token = string.gsub(authz, "^Bearer%s+", "")
+                      local function decode_jwt_claims(raw_hdr)
+                        if not raw_hdr or raw_hdr == "" then return nil end
+                        local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
                         local seg = {}
-                        for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
-                        if #seg >= 2 then
-                          local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
-                          local pad = #b64 % 4
-                          if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
-                          local raw = ngx.decode_base64(b64)
-                          local ok, claims = raw and pcall(function() return require("cjson").decode(raw) end)
-                          if ok and claims and claims.tokenType == "access" then
-                            local redis = require("resty.redis")
-                            local red = redis:new()
-                            red:set_timeouts(200, 200, 200)
-                            if red:connect("redis", 6379) then
-                              if red:auth(nil, nil) then
-                                red:select(0)
-                                if claims.tokenId and red:exists("pf:revoke:" .. claims.tokenId) == 1 then
+                        for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return nil end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return nil end
+                        local ok, c = pcall(function() return require("cjson").decode(raw) end)
+                        if ok and type(c) == "table" then return c end
+                        return nil
+                      end
+                      local targets = {}
+                      local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+                      if claims then
+                        if claims.tokenType == "access" then
+                          targets[#targets+1] = claims
+                        elseif claims.tokenType == "service" then
+                          local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+                          if uclaims then
+                            targets[#targets+1] = uclaims
+                          end
+                        end
+                      end
+                      if #targets > 0 then
+                        local redis = require("resty.redis")
+                        local red = redis:new()
+                        red:set_timeouts(200, 200, 200)
+                        if red:connect("redis", 6379) then
+                            red:select(0)
+                            for _, tc in ipairs(targets) do
+                              local tid = tc.tokenId or tc.jti
+                              if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+                                red:set_keepalive(10000, 50)
+                                return kong.response.exit(401, { error = "token revoked" })
+                              end
+                              if tc.userId and tc.iat then
+                                local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+                                if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
                                   red:set_keepalive(10000, 50)
                                   return kong.response.exit(401, { error = "token revoked" })
                                 end
-                                if claims.userId and claims.iat then
-                                  local cut = red:get("pf:userkill:" .. tostring(claims.userId))
-                                  if cut and cut ~= ngx.null and tonumber(cut) and claims.iat < tonumber(cut) then
-                                    red:set_keepalive(10000, 50)
-                                    return kong.response.exit(401, { error = "token revoked" })
-                                  end
-                                end
-                                red:set_keepalive(10000, 50)
-                              else
-                                red:close()
                               end
                             end
-                          end
+                            red:set_keepalive(10000, 50)
                         end
                       end
                     end
@@ -232,23 +315,48 @@ services:
         strip_path: false
         plugins:
           - name: jwt
-            config: { key_claim_name: iss, claims_to_verify: ["exp"] }
+            config: { key_claim_name: iss, claims_to_verify: ["exp"], run_on_preflight: false }
           - name: pre-function
             config:
               access:
                 - |
                     do
-                      local auth = kong.request.get_header("authorization")
-                      if not auth then
+                      local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+                      local low_path = string.lower(raw_path)
+                      if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                        return kong.response.exit(400, { error = "invalid path" })
+                      end
+                      kong.service.request.clear_header("X-PF-App-Key")
+                      local h = kong.request.get_header("authorization")
+                      if not h then
                         local ck = kong.request.get_header("cookie")
                         if ck then
                           local t = string.match(ck, "pf_access=([^;%s]+)")
                           if t then
+                            local m = kong.request.get_method()
+                            if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                              local sfs = kong.request.get_header("sec-fetch-site")
+                              if sfs and string.lower(sfs) == "cross-site" then
+                                return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                              end
+                              local origin = kong.request.get_header("origin")
+                              if origin and origin ~= "" then
+                                local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                                local req_host = string.lower(kong.request.get_header("host") or "")
+                                local xfh = kong.request.get_header("x-forwarded-host") or ""
+                                local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                                if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                                  return kong.response.exit(403, { error = "origin mismatch" })
+                                end
+                              end
+                            end
                             kong.service.request.set_header("authorization", "Bearer " .. t)
-                            auth = kong.request.get_header("authorization")
                           end
                         end
                       end
+                    end
+                    do
+                      local auth = kong.request.get_header("authorization")
                       if auth then
                         local token = string.gsub(auth, "^Bearer%s+", "")
                         local seg = {}
@@ -274,41 +382,54 @@ services:
                       end
                     end
                     do
-                      local authz = kong.request.get_header("authorization")
-                      if authz then
-                        local token = string.gsub(authz, "^Bearer%s+", "")
+                      local function decode_jwt_claims(raw_hdr)
+                        if not raw_hdr or raw_hdr == "" then return nil end
+                        local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
                         local seg = {}
-                        for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
-                        if #seg >= 2 then
-                          local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
-                          local pad = #b64 % 4
-                          if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
-                          local raw = ngx.decode_base64(b64)
-                          local ok, claims = raw and pcall(function() return require("cjson").decode(raw) end)
-                          if ok and claims and claims.tokenType == "access" then
-                            local redis = require("resty.redis")
-                            local red = redis:new()
-                            red:set_timeouts(200, 200, 200)
-                            if red:connect("redis", 6379) then
-                              if red:auth(nil, nil) then
-                                red:select(0)
-                                if claims.tokenId and red:exists("pf:revoke:" .. claims.tokenId) == 1 then
+                        for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return nil end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return nil end
+                        local ok, c = pcall(function() return require("cjson").decode(raw) end)
+                        if ok and type(c) == "table" then return c end
+                        return nil
+                      end
+                      local targets = {}
+                      local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+                      if claims then
+                        if claims.tokenType == "access" then
+                          targets[#targets+1] = claims
+                        elseif claims.tokenType == "service" then
+                          local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+                          if uclaims then
+                            targets[#targets+1] = uclaims
+                          end
+                        end
+                      end
+                      if #targets > 0 then
+                        local redis = require("resty.redis")
+                        local red = redis:new()
+                        red:set_timeouts(200, 200, 200)
+                        if red:connect("redis", 6379) then
+                            red:select(0)
+                            for _, tc in ipairs(targets) do
+                              local tid = tc.tokenId or tc.jti
+                              if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+                                red:set_keepalive(10000, 50)
+                                return kong.response.exit(401, { error = "token revoked" })
+                              end
+                              if tc.userId and tc.iat then
+                                local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+                                if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
                                   red:set_keepalive(10000, 50)
                                   return kong.response.exit(401, { error = "token revoked" })
                                 end
-                                if claims.userId and claims.iat then
-                                  local cut = red:get("pf:userkill:" .. tostring(claims.userId))
-                                  if cut and cut ~= ngx.null and tonumber(cut) and claims.iat < tonumber(cut) then
-                                    red:set_keepalive(10000, 50)
-                                    return kong.response.exit(401, { error = "token revoked" })
-                                  end
-                                end
-                                red:set_keepalive(10000, 50)
-                              else
-                                red:close()
                               end
                             end
-                          end
+                            red:set_keepalive(10000, 50)
                         end
                       end
                     end
@@ -324,23 +445,48 @@ services:
         strip_path: false
         plugins:
           - name: jwt
-            config: { key_claim_name: iss, claims_to_verify: ["exp"] }
+            config: { key_claim_name: iss, claims_to_verify: ["exp"], run_on_preflight: false }
           - name: pre-function
             config:
               access:
                 - |
                     do
-                      local auth = kong.request.get_header("authorization")
-                      if not auth then
+                      local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+                      local low_path = string.lower(raw_path)
+                      if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                        return kong.response.exit(400, { error = "invalid path" })
+                      end
+                      kong.service.request.clear_header("X-PF-App-Key")
+                      local h = kong.request.get_header("authorization")
+                      if not h then
                         local ck = kong.request.get_header("cookie")
                         if ck then
                           local t = string.match(ck, "pf_access=([^;%s]+)")
                           if t then
+                            local m = kong.request.get_method()
+                            if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                              local sfs = kong.request.get_header("sec-fetch-site")
+                              if sfs and string.lower(sfs) == "cross-site" then
+                                return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                              end
+                              local origin = kong.request.get_header("origin")
+                              if origin and origin ~= "" then
+                                local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                                local req_host = string.lower(kong.request.get_header("host") or "")
+                                local xfh = kong.request.get_header("x-forwarded-host") or ""
+                                local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                                if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                                  return kong.response.exit(403, { error = "origin mismatch" })
+                                end
+                              end
+                            end
                             kong.service.request.set_header("authorization", "Bearer " .. t)
-                            auth = kong.request.get_header("authorization")
                           end
                         end
                       end
+                    end
+                    do
+                      local auth = kong.request.get_header("authorization")
                       if auth then
                         local token = string.gsub(auth, "^Bearer%s+", "")
                         local seg = {}
@@ -366,41 +512,54 @@ services:
                       end
                     end
                     do
-                      local authz = kong.request.get_header("authorization")
-                      if authz then
-                        local token = string.gsub(authz, "^Bearer%s+", "")
+                      local function decode_jwt_claims(raw_hdr)
+                        if not raw_hdr or raw_hdr == "" then return nil end
+                        local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
                         local seg = {}
-                        for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
-                        if #seg >= 2 then
-                          local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
-                          local pad = #b64 % 4
-                          if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
-                          local raw = ngx.decode_base64(b64)
-                          local ok, claims = raw and pcall(function() return require("cjson").decode(raw) end)
-                          if ok and claims and claims.tokenType == "access" then
-                            local redis = require("resty.redis")
-                            local red = redis:new()
-                            red:set_timeouts(200, 200, 200)
-                            if red:connect("redis", 6379) then
-                              if red:auth(nil, nil) then
-                                red:select(0)
-                                if claims.tokenId and red:exists("pf:revoke:" .. claims.tokenId) == 1 then
+                        for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return nil end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return nil end
+                        local ok, c = pcall(function() return require("cjson").decode(raw) end)
+                        if ok and type(c) == "table" then return c end
+                        return nil
+                      end
+                      local targets = {}
+                      local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+                      if claims then
+                        if claims.tokenType == "access" then
+                          targets[#targets+1] = claims
+                        elseif claims.tokenType == "service" then
+                          local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+                          if uclaims then
+                            targets[#targets+1] = uclaims
+                          end
+                        end
+                      end
+                      if #targets > 0 then
+                        local redis = require("resty.redis")
+                        local red = redis:new()
+                        red:set_timeouts(200, 200, 200)
+                        if red:connect("redis", 6379) then
+                            red:select(0)
+                            for _, tc in ipairs(targets) do
+                              local tid = tc.tokenId or tc.jti
+                              if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+                                red:set_keepalive(10000, 50)
+                                return kong.response.exit(401, { error = "token revoked" })
+                              end
+                              if tc.userId and tc.iat then
+                                local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+                                if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
                                   red:set_keepalive(10000, 50)
                                   return kong.response.exit(401, { error = "token revoked" })
                                 end
-                                if claims.userId and claims.iat then
-                                  local cut = red:get("pf:userkill:" .. tostring(claims.userId))
-                                  if cut and cut ~= ngx.null and tonumber(cut) and claims.iat < tonumber(cut) then
-                                    red:set_keepalive(10000, 50)
-                                    return kong.response.exit(401, { error = "token revoked" })
-                                  end
-                                end
-                                red:set_keepalive(10000, 50)
-                              else
-                                red:close()
                               end
                             end
-                          end
+                            red:set_keepalive(10000, 50)
                         end
                       end
                     end
@@ -412,64 +571,96 @@ services:
     retries: 2
     routes:
       - name: svc-data-public-0
-        paths: ["/api/data/public"]
+        paths: ['~^/api/data/public(/.*)?$']
+        methods: ["GET", "HEAD"]
         strip_path: false
+        plugins:
+          - name: rate-limiting
+            config: { minute: 240, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: ip }
       - name: svc-data-public-1
-        paths: ["/api/data/ingest"]
+        paths: ['~^/api/data/ingest(/.*)?$']
+        methods: ["POST"]
         strip_path: false
+        plugins:
+          - name: rate-limiting
+            config: { minute: 240, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: ip }
       - name: svc-data-open-0
         paths: ["/api/data/records"]
         methods: ["GET"]
         strip_path: false
         plugins:
           - name: jwt
-            config: { key_claim_name: iss, claims_to_verify: ["exp"] }
-          - name: pre-function
-            config:
-              access:
-                - |
-                    local auth = kong.request.get_header("authorization")
-                    if not auth then return kong.response.exit(401, { error = "app token required" }) end
-                    local token = string.gsub(auth, "^Bearer%s+", "")
-                    local seg = {}
-                    for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
-                    if #seg < 2 then return kong.response.exit(401, { error = "invalid token" }) end
-                    local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
-                    local pad = #b64 % 4
-                    if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
-                    local raw = ngx.decode_base64(b64)
-                    if not raw then return kong.response.exit(401, { error = "invalid token" }) end
-                    local ok_json, claims = pcall(function() return require("cjson").decode(raw) end)
-                    if not ok_json or not claims then return kong.response.exit(401, { error = "invalid token" }) end
-                    if claims.tokenType ~= "app" then return kong.response.exit(403, { error = "open API requires an app token" }) end
-                    local ok = false
-                    for _, s in ipairs(claims.scopes or {}) do if s == "data.records.read" then ok = true break end end
-                    if not ok then return kong.response.exit(403, { error = "missing scope data.records.read" }) end
-                    kong.service.request.set_header("X-PF-App-Key", claims.appKey or "")
-          - name: rate-limiting
-            config: { minute: 60, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: header, header_name: X-PF-App-Key }
-      - name: svc-data-protected
-        paths: ["/api/data"]
-        strip_path: false
-        plugins:
-          - name: jwt
-            config: { key_claim_name: iss, claims_to_verify: ["exp"] }
+            config: { key_claim_name: iss, claims_to_verify: ["exp"], run_on_preflight: false }
           - name: pre-function
             config:
               access:
                 - |
                     do
-                      local auth = kong.request.get_header("authorization")
-                      if not auth then
+                      local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+                      local low_path = string.lower(raw_path)
+                      if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                        return kong.response.exit(400, { error = "invalid path" })
+                      end
+                      kong.service.request.clear_header("X-PF-App-Key")
+                      local h = kong.request.get_header("authorization")
+                      if not h then
                         local ck = kong.request.get_header("cookie")
                         if ck then
                           local t = string.match(ck, "pf_access=([^;%s]+)")
                           if t then
+                            local m = kong.request.get_method()
+                            if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                              local sfs = kong.request.get_header("sec-fetch-site")
+                              if sfs and string.lower(sfs) == "cross-site" then
+                                return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                              end
+                              local origin = kong.request.get_header("origin")
+                              if origin and origin ~= "" then
+                                local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                                local req_host = string.lower(kong.request.get_header("host") or "")
+                                local xfh = kong.request.get_header("x-forwarded-host") or ""
+                                local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                                if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                                  return kong.response.exit(403, { error = "origin mismatch" })
+                                end
+                              end
+                            end
                             kong.service.request.set_header("authorization", "Bearer " .. t)
-                            auth = kong.request.get_header("authorization")
                           end
                         end
                       end
+                    end
+                    do
+                      if kong.request.get_method() ~= "OPTIONS" then
+                        local auth = kong.request.get_header("authorization")
+                        if not auth then return kong.response.exit(401, { error = "token required" }) end
+                        local token = string.gsub(auth, "^Bearer%s+", "")
+                        local seg = {}
+                        for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return kong.response.exit(401, { error = "invalid token" }) end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return kong.response.exit(401, { error = "invalid token" }) end
+                        local ok_json, claims = pcall(function() return require("cjson").decode(raw) end)
+                        if not ok_json or not claims then return kong.response.exit(401, { error = "invalid token" }) end
+                        if claims.tokenType == "app" then
+                          local ok = false
+                          for _, s in ipairs(claims.scopes or {}) do
+                            if s == "data.records.read" or s == "svc-data:data.records.read" then ok = true break end
+                          end
+                          if not ok then return kong.response.exit(403, { error = "missing scope data.records.read" }) end
+                          local ak = claims.appKey or ""
+                          kong.service.request.set_header("X-PF-App-Key", ak)
+                          kong.ctx.shared.pf_app_key = ak
+                        elseif claims.tokenType ~= "access" and claims.tokenType ~= "service" then
+                          return kong.response.exit(403, { error = "unsupported token type" })
+                        end
+                      end
+                    end
+                    do
+                      local auth = kong.request.get_header("authorization")
                       if auth then
                         local token = string.gsub(auth, "^Bearer%s+", "")
                         local seg = {}
@@ -495,9 +686,108 @@ services:
                       end
                     end
                     do
-                      local authz = kong.request.get_header("authorization")
-                      if authz then
-                        local token = string.gsub(authz, "^Bearer%s+", "")
+                      local function decode_jwt_claims(raw_hdr)
+                        if not raw_hdr or raw_hdr == "" then return nil end
+                        local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
+                        local seg = {}
+                        for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return nil end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return nil end
+                        local ok, c = pcall(function() return require("cjson").decode(raw) end)
+                        if ok and type(c) == "table" then return c end
+                        return nil
+                      end
+                      local targets = {}
+                      local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+                      if claims then
+                        if claims.tokenType == "access" then
+                          targets[#targets+1] = claims
+                        elseif claims.tokenType == "service" then
+                          local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+                          if uclaims then
+                            targets[#targets+1] = uclaims
+                          end
+                        end
+                      end
+                      if #targets > 0 then
+                        local redis = require("resty.redis")
+                        local red = redis:new()
+                        red:set_timeouts(200, 200, 200)
+                        if red:connect("redis", 6379) then
+                            red:select(0)
+                            for _, tc in ipairs(targets) do
+                              local tid = tc.tokenId or tc.jti
+                              if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+                                red:set_keepalive(10000, 50)
+                                return kong.response.exit(401, { error = "token revoked" })
+                              end
+                              if tc.userId and tc.iat then
+                                local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+                                if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
+                                  red:set_keepalive(10000, 50)
+                                  return kong.response.exit(401, { error = "token revoked" })
+                                end
+                              end
+                            end
+                            red:set_keepalive(10000, 50)
+                        end
+                      end
+                    end
+          - name: rate-limiting
+            config: { minute: 60, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: header, header_name: X-PF-App-Key }
+      - name: svc-data-protected
+        paths: ["/api/data"]
+        strip_path: false
+        plugins:
+          - name: jwt
+            config: { key_claim_name: iss, claims_to_verify: ["exp"], run_on_preflight: false }
+          - name: pre-function
+            config:
+              access:
+                - |
+                    do
+                      local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+                      local low_path = string.lower(raw_path)
+                      if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                        return kong.response.exit(400, { error = "invalid path" })
+                      end
+                      kong.service.request.clear_header("X-PF-App-Key")
+                      local h = kong.request.get_header("authorization")
+                      if not h then
+                        local ck = kong.request.get_header("cookie")
+                        if ck then
+                          local t = string.match(ck, "pf_access=([^;%s]+)")
+                          if t then
+                            local m = kong.request.get_method()
+                            if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                              local sfs = kong.request.get_header("sec-fetch-site")
+                              if sfs and string.lower(sfs) == "cross-site" then
+                                return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                              end
+                              local origin = kong.request.get_header("origin")
+                              if origin and origin ~= "" then
+                                local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                                local req_host = string.lower(kong.request.get_header("host") or "")
+                                local xfh = kong.request.get_header("x-forwarded-host") or ""
+                                local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                                if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                                  return kong.response.exit(403, { error = "origin mismatch" })
+                                end
+                              end
+                            end
+                            kong.service.request.set_header("authorization", "Bearer " .. t)
+                          end
+                        end
+                      end
+                    end
+                    do
+                      local auth = kong.request.get_header("authorization")
+                      if auth then
+                        local token = string.gsub(auth, "^Bearer%s+", "")
                         local seg = {}
                         for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
                         if #seg >= 2 then
@@ -505,31 +795,70 @@ services:
                           local pad = #b64 % 4
                           if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
                           local raw = ngx.decode_base64(b64)
-                          local ok, claims = raw and pcall(function() return require("cjson").decode(raw) end)
-                          if ok and claims and claims.tokenType == "access" then
-                            local redis = require("resty.redis")
-                            local red = redis:new()
-                            red:set_timeouts(200, 200, 200)
-                            if red:connect("redis", 6379) then
-                              if red:auth(nil, nil) then
-                                red:select(0)
-                                if claims.tokenId and red:exists("pf:revoke:" .. claims.tokenId) == 1 then
-                                  red:set_keepalive(10000, 50)
-                                  return kong.response.exit(401, { error = "token revoked" })
-                                end
-                                if claims.userId and claims.iat then
-                                  local cut = red:get("pf:userkill:" .. tostring(claims.userId))
-                                  if cut and cut ~= ngx.null and tonumber(cut) and claims.iat < tonumber(cut) then
-                                    red:set_keepalive(10000, 50)
-                                    return kong.response.exit(401, { error = "token revoked" })
-                                  end
-                                end
-                                red:set_keepalive(10000, 50)
-                              else
-                                red:close()
+                          if raw then
+                            local ok_json, claims = pcall(function() return require("cjson").decode(raw) end)
+                            if ok_json and claims and claims.tokenType == "service" then
+                              local allowed = false
+                              for _, s in ipairs(claims.scopes or {}) do
+                                if s == "svc-data" or string.sub(s, 1, string.len("svc-data:")) == "svc-data:" then allowed = true break end
+                              end
+                              if not allowed then
+                                return kong.response.exit(403, { error = "service token lacks a svc-data scope (declare it in permissions.calls)" })
                               end
                             end
                           end
+                        end
+                      end
+                    end
+                    do
+                      local function decode_jwt_claims(raw_hdr)
+                        if not raw_hdr or raw_hdr == "" then return nil end
+                        local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
+                        local seg = {}
+                        for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return nil end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return nil end
+                        local ok, c = pcall(function() return require("cjson").decode(raw) end)
+                        if ok and type(c) == "table" then return c end
+                        return nil
+                      end
+                      local targets = {}
+                      local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+                      if claims then
+                        if claims.tokenType == "access" then
+                          targets[#targets+1] = claims
+                        elseif claims.tokenType == "service" then
+                          local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+                          if uclaims then
+                            targets[#targets+1] = uclaims
+                          end
+                        end
+                      end
+                      if #targets > 0 then
+                        local redis = require("resty.redis")
+                        local red = redis:new()
+                        red:set_timeouts(200, 200, 200)
+                        if red:connect("redis", 6379) then
+                            red:select(0)
+                            for _, tc in ipairs(targets) do
+                              local tid = tc.tokenId or tc.jti
+                              if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+                                red:set_keepalive(10000, 50)
+                                return kong.response.exit(401, { error = "token revoked" })
+                              end
+                              if tc.userId and tc.iat then
+                                local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+                                if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
+                                  red:set_keepalive(10000, 50)
+                                  return kong.response.exit(401, { error = "token revoked" })
+                                end
+                              end
+                            end
+                            red:set_keepalive(10000, 50)
                         end
                       end
                     end
@@ -541,61 +870,89 @@ services:
     retries: 2
     routes:
       - name: svc-demo-public-0
-        paths: ["/api/demo/public"]
+        paths: ['~^/api/demo/public(/.*)?$']
+        methods: ["GET", "HEAD"]
         strip_path: false
+        plugins:
+          - name: rate-limiting
+            config: { minute: 30, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: ip }
       - name: svc-demo-open-0
         paths: ["/api/demo/data"]
         methods: ["GET"]
         strip_path: false
         plugins:
           - name: jwt
-            config: { key_claim_name: iss, claims_to_verify: ["exp"] }
-          - name: pre-function
-            config:
-              access:
-                - |
-                    local auth = kong.request.get_header("authorization")
-                    if not auth then return kong.response.exit(401, { error = "app token required" }) end
-                    local token = string.gsub(auth, "^Bearer%s+", "")
-                    local seg = {}
-                    for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
-                    if #seg < 2 then return kong.response.exit(401, { error = "invalid token" }) end
-                    local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
-                    local pad = #b64 % 4
-                    if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
-                    local raw = ngx.decode_base64(b64)
-                    if not raw then return kong.response.exit(401, { error = "invalid token" }) end
-                    local ok_json, claims = pcall(function() return require("cjson").decode(raw) end)
-                    if not ok_json or not claims then return kong.response.exit(401, { error = "invalid token" }) end
-                    if claims.tokenType ~= "app" then return kong.response.exit(403, { error = "open API requires an app token" }) end
-                    local ok = false
-                    for _, s in ipairs(claims.scopes or {}) do if s == "data.orders.read" then ok = true break end end
-                    if not ok then return kong.response.exit(403, { error = "missing scope data.orders.read" }) end
-                    kong.service.request.set_header("X-PF-App-Key", claims.appKey or "")
-          - name: rate-limiting
-            config: { minute: 60, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: header, header_name: X-PF-App-Key }
-      - name: svc-demo-protected
-        paths: ["/api/demo"]
-        strip_path: false
-        plugins:
-          - name: jwt
-            config: { key_claim_name: iss, claims_to_verify: ["exp"] }
+            config: { key_claim_name: iss, claims_to_verify: ["exp"], run_on_preflight: false }
           - name: pre-function
             config:
               access:
                 - |
                     do
-                      local auth = kong.request.get_header("authorization")
-                      if not auth then
+                      local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+                      local low_path = string.lower(raw_path)
+                      if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                        return kong.response.exit(400, { error = "invalid path" })
+                      end
+                      kong.service.request.clear_header("X-PF-App-Key")
+                      local h = kong.request.get_header("authorization")
+                      if not h then
                         local ck = kong.request.get_header("cookie")
                         if ck then
                           local t = string.match(ck, "pf_access=([^;%s]+)")
                           if t then
+                            local m = kong.request.get_method()
+                            if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                              local sfs = kong.request.get_header("sec-fetch-site")
+                              if sfs and string.lower(sfs) == "cross-site" then
+                                return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                              end
+                              local origin = kong.request.get_header("origin")
+                              if origin and origin ~= "" then
+                                local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                                local req_host = string.lower(kong.request.get_header("host") or "")
+                                local xfh = kong.request.get_header("x-forwarded-host") or ""
+                                local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                                if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                                  return kong.response.exit(403, { error = "origin mismatch" })
+                                end
+                              end
+                            end
                             kong.service.request.set_header("authorization", "Bearer " .. t)
-                            auth = kong.request.get_header("authorization")
                           end
                         end
                       end
+                    end
+                    do
+                      if kong.request.get_method() ~= "OPTIONS" then
+                        local auth = kong.request.get_header("authorization")
+                        if not auth then return kong.response.exit(401, { error = "token required" }) end
+                        local token = string.gsub(auth, "^Bearer%s+", "")
+                        local seg = {}
+                        for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return kong.response.exit(401, { error = "invalid token" }) end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return kong.response.exit(401, { error = "invalid token" }) end
+                        local ok_json, claims = pcall(function() return require("cjson").decode(raw) end)
+                        if not ok_json or not claims then return kong.response.exit(401, { error = "invalid token" }) end
+                        if claims.tokenType == "app" then
+                          local ok = false
+                          for _, s in ipairs(claims.scopes or {}) do
+                            if s == "data.orders.read" or s == "svc-demo:data.orders.read" then ok = true break end
+                          end
+                          if not ok then return kong.response.exit(403, { error = "missing scope data.orders.read" }) end
+                          local ak = claims.appKey or ""
+                          kong.service.request.set_header("X-PF-App-Key", ak)
+                          kong.ctx.shared.pf_app_key = ak
+                        elseif claims.tokenType ~= "access" and claims.tokenType ~= "service" then
+                          return kong.response.exit(403, { error = "unsupported token type" })
+                        end
+                      end
+                    end
+                    do
+                      local auth = kong.request.get_header("authorization")
                       if auth then
                         local token = string.gsub(auth, "^Bearer%s+", "")
                         local seg = {}
@@ -621,9 +978,108 @@ services:
                       end
                     end
                     do
-                      local authz = kong.request.get_header("authorization")
-                      if authz then
-                        local token = string.gsub(authz, "^Bearer%s+", "")
+                      local function decode_jwt_claims(raw_hdr)
+                        if not raw_hdr or raw_hdr == "" then return nil end
+                        local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
+                        local seg = {}
+                        for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return nil end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return nil end
+                        local ok, c = pcall(function() return require("cjson").decode(raw) end)
+                        if ok and type(c) == "table" then return c end
+                        return nil
+                      end
+                      local targets = {}
+                      local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+                      if claims then
+                        if claims.tokenType == "access" then
+                          targets[#targets+1] = claims
+                        elseif claims.tokenType == "service" then
+                          local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+                          if uclaims then
+                            targets[#targets+1] = uclaims
+                          end
+                        end
+                      end
+                      if #targets > 0 then
+                        local redis = require("resty.redis")
+                        local red = redis:new()
+                        red:set_timeouts(200, 200, 200)
+                        if red:connect("redis", 6379) then
+                            red:select(0)
+                            for _, tc in ipairs(targets) do
+                              local tid = tc.tokenId or tc.jti
+                              if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+                                red:set_keepalive(10000, 50)
+                                return kong.response.exit(401, { error = "token revoked" })
+                              end
+                              if tc.userId and tc.iat then
+                                local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+                                if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
+                                  red:set_keepalive(10000, 50)
+                                  return kong.response.exit(401, { error = "token revoked" })
+                                end
+                              end
+                            end
+                            red:set_keepalive(10000, 50)
+                        end
+                      end
+                    end
+          - name: rate-limiting
+            config: { minute: 60, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: header, header_name: X-PF-App-Key }
+      - name: svc-demo-protected
+        paths: ["/api/demo"]
+        strip_path: false
+        plugins:
+          - name: jwt
+            config: { key_claim_name: iss, claims_to_verify: ["exp"], run_on_preflight: false }
+          - name: pre-function
+            config:
+              access:
+                - |
+                    do
+                      local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+                      local low_path = string.lower(raw_path)
+                      if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                        return kong.response.exit(400, { error = "invalid path" })
+                      end
+                      kong.service.request.clear_header("X-PF-App-Key")
+                      local h = kong.request.get_header("authorization")
+                      if not h then
+                        local ck = kong.request.get_header("cookie")
+                        if ck then
+                          local t = string.match(ck, "pf_access=([^;%s]+)")
+                          if t then
+                            local m = kong.request.get_method()
+                            if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                              local sfs = kong.request.get_header("sec-fetch-site")
+                              if sfs and string.lower(sfs) == "cross-site" then
+                                return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                              end
+                              local origin = kong.request.get_header("origin")
+                              if origin and origin ~= "" then
+                                local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                                local req_host = string.lower(kong.request.get_header("host") or "")
+                                local xfh = kong.request.get_header("x-forwarded-host") or ""
+                                local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                                if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                                  return kong.response.exit(403, { error = "origin mismatch" })
+                                end
+                              end
+                            end
+                            kong.service.request.set_header("authorization", "Bearer " .. t)
+                          end
+                        end
+                      end
+                    end
+                    do
+                      local auth = kong.request.get_header("authorization")
+                      if auth then
+                        local token = string.gsub(auth, "^Bearer%s+", "")
                         local seg = {}
                         for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
                         if #seg >= 2 then
@@ -631,31 +1087,70 @@ services:
                           local pad = #b64 % 4
                           if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
                           local raw = ngx.decode_base64(b64)
-                          local ok, claims = raw and pcall(function() return require("cjson").decode(raw) end)
-                          if ok and claims and claims.tokenType == "access" then
-                            local redis = require("resty.redis")
-                            local red = redis:new()
-                            red:set_timeouts(200, 200, 200)
-                            if red:connect("redis", 6379) then
-                              if red:auth(nil, nil) then
-                                red:select(0)
-                                if claims.tokenId and red:exists("pf:revoke:" .. claims.tokenId) == 1 then
-                                  red:set_keepalive(10000, 50)
-                                  return kong.response.exit(401, { error = "token revoked" })
-                                end
-                                if claims.userId and claims.iat then
-                                  local cut = red:get("pf:userkill:" .. tostring(claims.userId))
-                                  if cut and cut ~= ngx.null and tonumber(cut) and claims.iat < tonumber(cut) then
-                                    red:set_keepalive(10000, 50)
-                                    return kong.response.exit(401, { error = "token revoked" })
-                                  end
-                                end
-                                red:set_keepalive(10000, 50)
-                              else
-                                red:close()
+                          if raw then
+                            local ok_json, claims = pcall(function() return require("cjson").decode(raw) end)
+                            if ok_json and claims and claims.tokenType == "service" then
+                              local allowed = false
+                              for _, s in ipairs(claims.scopes or {}) do
+                                if s == "svc-demo" or string.sub(s, 1, string.len("svc-demo:")) == "svc-demo:" then allowed = true break end
+                              end
+                              if not allowed then
+                                return kong.response.exit(403, { error = "service token lacks a svc-demo scope (declare it in permissions.calls)" })
                               end
                             end
                           end
+                        end
+                      end
+                    end
+                    do
+                      local function decode_jwt_claims(raw_hdr)
+                        if not raw_hdr or raw_hdr == "" then return nil end
+                        local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
+                        local seg = {}
+                        for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return nil end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return nil end
+                        local ok, c = pcall(function() return require("cjson").decode(raw) end)
+                        if ok and type(c) == "table" then return c end
+                        return nil
+                      end
+                      local targets = {}
+                      local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+                      if claims then
+                        if claims.tokenType == "access" then
+                          targets[#targets+1] = claims
+                        elseif claims.tokenType == "service" then
+                          local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+                          if uclaims then
+                            targets[#targets+1] = uclaims
+                          end
+                        end
+                      end
+                      if #targets > 0 then
+                        local redis = require("resty.redis")
+                        local red = redis:new()
+                        red:set_timeouts(200, 200, 200)
+                        if red:connect("redis", 6379) then
+                            red:select(0)
+                            for _, tc in ipairs(targets) do
+                              local tid = tc.tokenId or tc.jti
+                              if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+                                red:set_keepalive(10000, 50)
+                                return kong.response.exit(401, { error = "token revoked" })
+                              end
+                              if tc.userId and tc.iat then
+                                local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+                                if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
+                                  red:set_keepalive(10000, 50)
+                                  return kong.response.exit(401, { error = "token revoked" })
+                                end
+                              end
+                            end
+                            red:set_keepalive(10000, 50)
                         end
                       end
                     end
@@ -671,23 +1166,48 @@ services:
         strip_path: false
         plugins:
           - name: jwt
-            config: { key_claim_name: iss, claims_to_verify: ["exp"] }
+            config: { key_claim_name: iss, claims_to_verify: ["exp"], run_on_preflight: false }
           - name: pre-function
             config:
               access:
                 - |
                     do
-                      local auth = kong.request.get_header("authorization")
-                      if not auth then
+                      local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+                      local low_path = string.lower(raw_path)
+                      if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                        return kong.response.exit(400, { error = "invalid path" })
+                      end
+                      kong.service.request.clear_header("X-PF-App-Key")
+                      local h = kong.request.get_header("authorization")
+                      if not h then
                         local ck = kong.request.get_header("cookie")
                         if ck then
                           local t = string.match(ck, "pf_access=([^;%s]+)")
                           if t then
+                            local m = kong.request.get_method()
+                            if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                              local sfs = kong.request.get_header("sec-fetch-site")
+                              if sfs and string.lower(sfs) == "cross-site" then
+                                return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                              end
+                              local origin = kong.request.get_header("origin")
+                              if origin and origin ~= "" then
+                                local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                                local req_host = string.lower(kong.request.get_header("host") or "")
+                                local xfh = kong.request.get_header("x-forwarded-host") or ""
+                                local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                                if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                                  return kong.response.exit(403, { error = "origin mismatch" })
+                                end
+                              end
+                            end
                             kong.service.request.set_header("authorization", "Bearer " .. t)
-                            auth = kong.request.get_header("authorization")
                           end
                         end
                       end
+                    end
+                    do
+                      local auth = kong.request.get_header("authorization")
                       if auth then
                         local token = string.gsub(auth, "^Bearer%s+", "")
                         local seg = {}
@@ -713,41 +1233,54 @@ services:
                       end
                     end
                     do
-                      local authz = kong.request.get_header("authorization")
-                      if authz then
-                        local token = string.gsub(authz, "^Bearer%s+", "")
+                      local function decode_jwt_claims(raw_hdr)
+                        if not raw_hdr or raw_hdr == "" then return nil end
+                        local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
                         local seg = {}
-                        for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
-                        if #seg >= 2 then
-                          local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
-                          local pad = #b64 % 4
-                          if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
-                          local raw = ngx.decode_base64(b64)
-                          local ok, claims = raw and pcall(function() return require("cjson").decode(raw) end)
-                          if ok and claims and claims.tokenType == "access" then
-                            local redis = require("resty.redis")
-                            local red = redis:new()
-                            red:set_timeouts(200, 200, 200)
-                            if red:connect("redis", 6379) then
-                              if red:auth(nil, nil) then
-                                red:select(0)
-                                if claims.tokenId and red:exists("pf:revoke:" .. claims.tokenId) == 1 then
+                        for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return nil end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return nil end
+                        local ok, c = pcall(function() return require("cjson").decode(raw) end)
+                        if ok and type(c) == "table" then return c end
+                        return nil
+                      end
+                      local targets = {}
+                      local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+                      if claims then
+                        if claims.tokenType == "access" then
+                          targets[#targets+1] = claims
+                        elseif claims.tokenType == "service" then
+                          local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+                          if uclaims then
+                            targets[#targets+1] = uclaims
+                          end
+                        end
+                      end
+                      if #targets > 0 then
+                        local redis = require("resty.redis")
+                        local red = redis:new()
+                        red:set_timeouts(200, 200, 200)
+                        if red:connect("redis", 6379) then
+                            red:select(0)
+                            for _, tc in ipairs(targets) do
+                              local tid = tc.tokenId or tc.jti
+                              if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+                                red:set_keepalive(10000, 50)
+                                return kong.response.exit(401, { error = "token revoked" })
+                              end
+                              if tc.userId and tc.iat then
+                                local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+                                if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
                                   red:set_keepalive(10000, 50)
                                   return kong.response.exit(401, { error = "token revoked" })
                                 end
-                                if claims.userId and claims.iat then
-                                  local cut = red:get("pf:userkill:" .. tostring(claims.userId))
-                                  if cut and cut ~= ngx.null and tonumber(cut) and claims.iat < tonumber(cut) then
-                                    red:set_keepalive(10000, 50)
-                                    return kong.response.exit(401, { error = "token revoked" })
-                                  end
-                                end
-                                red:set_keepalive(10000, 50)
-                              else
-                                red:close()
                               end
                             end
-                          end
+                            red:set_keepalive(10000, 50)
                         end
                       end
                     end
@@ -763,23 +1296,48 @@ services:
         strip_path: false
         plugins:
           - name: jwt
-            config: { key_claim_name: iss, claims_to_verify: ["exp"] }
+            config: { key_claim_name: iss, claims_to_verify: ["exp"], run_on_preflight: false }
           - name: pre-function
             config:
               access:
                 - |
                     do
-                      local auth = kong.request.get_header("authorization")
-                      if not auth then
+                      local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+                      local low_path = string.lower(raw_path)
+                      if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                        return kong.response.exit(400, { error = "invalid path" })
+                      end
+                      kong.service.request.clear_header("X-PF-App-Key")
+                      local h = kong.request.get_header("authorization")
+                      if not h then
                         local ck = kong.request.get_header("cookie")
                         if ck then
                           local t = string.match(ck, "pf_access=([^;%s]+)")
                           if t then
+                            local m = kong.request.get_method()
+                            if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                              local sfs = kong.request.get_header("sec-fetch-site")
+                              if sfs and string.lower(sfs) == "cross-site" then
+                                return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                              end
+                              local origin = kong.request.get_header("origin")
+                              if origin and origin ~= "" then
+                                local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                                local req_host = string.lower(kong.request.get_header("host") or "")
+                                local xfh = kong.request.get_header("x-forwarded-host") or ""
+                                local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                                if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                                  return kong.response.exit(403, { error = "origin mismatch" })
+                                end
+                              end
+                            end
                             kong.service.request.set_header("authorization", "Bearer " .. t)
-                            auth = kong.request.get_header("authorization")
                           end
                         end
                       end
+                    end
+                    do
+                      local auth = kong.request.get_header("authorization")
                       if auth then
                         local token = string.gsub(auth, "^Bearer%s+", "")
                         local seg = {}
@@ -805,41 +1363,54 @@ services:
                       end
                     end
                     do
-                      local authz = kong.request.get_header("authorization")
-                      if authz then
-                        local token = string.gsub(authz, "^Bearer%s+", "")
+                      local function decode_jwt_claims(raw_hdr)
+                        if not raw_hdr or raw_hdr == "" then return nil end
+                        local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
                         local seg = {}
-                        for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
-                        if #seg >= 2 then
-                          local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
-                          local pad = #b64 % 4
-                          if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
-                          local raw = ngx.decode_base64(b64)
-                          local ok, claims = raw and pcall(function() return require("cjson").decode(raw) end)
-                          if ok and claims and claims.tokenType == "access" then
-                            local redis = require("resty.redis")
-                            local red = redis:new()
-                            red:set_timeouts(200, 200, 200)
-                            if red:connect("redis", 6379) then
-                              if red:auth(nil, nil) then
-                                red:select(0)
-                                if claims.tokenId and red:exists("pf:revoke:" .. claims.tokenId) == 1 then
+                        for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return nil end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return nil end
+                        local ok, c = pcall(function() return require("cjson").decode(raw) end)
+                        if ok and type(c) == "table" then return c end
+                        return nil
+                      end
+                      local targets = {}
+                      local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+                      if claims then
+                        if claims.tokenType == "access" then
+                          targets[#targets+1] = claims
+                        elseif claims.tokenType == "service" then
+                          local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+                          if uclaims then
+                            targets[#targets+1] = uclaims
+                          end
+                        end
+                      end
+                      if #targets > 0 then
+                        local redis = require("resty.redis")
+                        local red = redis:new()
+                        red:set_timeouts(200, 200, 200)
+                        if red:connect("redis", 6379) then
+                            red:select(0)
+                            for _, tc in ipairs(targets) do
+                              local tid = tc.tokenId or tc.jti
+                              if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+                                red:set_keepalive(10000, 50)
+                                return kong.response.exit(401, { error = "token revoked" })
+                              end
+                              if tc.userId and tc.iat then
+                                local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+                                if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
                                   red:set_keepalive(10000, 50)
                                   return kong.response.exit(401, { error = "token revoked" })
                                 end
-                                if claims.userId and claims.iat then
-                                  local cut = red:get("pf:userkill:" .. tostring(claims.userId))
-                                  if cut and cut ~= ngx.null and tonumber(cut) and claims.iat < tonumber(cut) then
-                                    red:set_keepalive(10000, 50)
-                                    return kong.response.exit(401, { error = "token revoked" })
-                                  end
-                                end
-                                red:set_keepalive(10000, 50)
-                              else
-                                red:close()
                               end
                             end
-                          end
+                            red:set_keepalive(10000, 50)
                         end
                       end
                     end
@@ -855,23 +1426,48 @@ services:
         strip_path: false
         plugins:
           - name: jwt
-            config: { key_claim_name: iss, claims_to_verify: ["exp"] }
+            config: { key_claim_name: iss, claims_to_verify: ["exp"], run_on_preflight: false }
           - name: pre-function
             config:
               access:
                 - |
                     do
-                      local auth = kong.request.get_header("authorization")
-                      if not auth then
+                      local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+                      local low_path = string.lower(raw_path)
+                      if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                        return kong.response.exit(400, { error = "invalid path" })
+                      end
+                      kong.service.request.clear_header("X-PF-App-Key")
+                      local h = kong.request.get_header("authorization")
+                      if not h then
                         local ck = kong.request.get_header("cookie")
                         if ck then
                           local t = string.match(ck, "pf_access=([^;%s]+)")
                           if t then
+                            local m = kong.request.get_method()
+                            if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                              local sfs = kong.request.get_header("sec-fetch-site")
+                              if sfs and string.lower(sfs) == "cross-site" then
+                                return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                              end
+                              local origin = kong.request.get_header("origin")
+                              if origin and origin ~= "" then
+                                local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                                local req_host = string.lower(kong.request.get_header("host") or "")
+                                local xfh = kong.request.get_header("x-forwarded-host") or ""
+                                local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                                if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                                  return kong.response.exit(403, { error = "origin mismatch" })
+                                end
+                              end
+                            end
                             kong.service.request.set_header("authorization", "Bearer " .. t)
-                            auth = kong.request.get_header("authorization")
                           end
                         end
                       end
+                    end
+                    do
+                      local auth = kong.request.get_header("authorization")
                       if auth then
                         local token = string.gsub(auth, "^Bearer%s+", "")
                         local seg = {}
@@ -897,41 +1493,54 @@ services:
                       end
                     end
                     do
-                      local authz = kong.request.get_header("authorization")
-                      if authz then
-                        local token = string.gsub(authz, "^Bearer%s+", "")
+                      local function decode_jwt_claims(raw_hdr)
+                        if not raw_hdr or raw_hdr == "" then return nil end
+                        local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
                         local seg = {}
-                        for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
-                        if #seg >= 2 then
-                          local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
-                          local pad = #b64 % 4
-                          if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
-                          local raw = ngx.decode_base64(b64)
-                          local ok, claims = raw and pcall(function() return require("cjson").decode(raw) end)
-                          if ok and claims and claims.tokenType == "access" then
-                            local redis = require("resty.redis")
-                            local red = redis:new()
-                            red:set_timeouts(200, 200, 200)
-                            if red:connect("redis", 6379) then
-                              if red:auth(nil, nil) then
-                                red:select(0)
-                                if claims.tokenId and red:exists("pf:revoke:" .. claims.tokenId) == 1 then
+                        for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return nil end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return nil end
+                        local ok, c = pcall(function() return require("cjson").decode(raw) end)
+                        if ok and type(c) == "table" then return c end
+                        return nil
+                      end
+                      local targets = {}
+                      local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+                      if claims then
+                        if claims.tokenType == "access" then
+                          targets[#targets+1] = claims
+                        elseif claims.tokenType == "service" then
+                          local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+                          if uclaims then
+                            targets[#targets+1] = uclaims
+                          end
+                        end
+                      end
+                      if #targets > 0 then
+                        local redis = require("resty.redis")
+                        local red = redis:new()
+                        red:set_timeouts(200, 200, 200)
+                        if red:connect("redis", 6379) then
+                            red:select(0)
+                            for _, tc in ipairs(targets) do
+                              local tid = tc.tokenId or tc.jti
+                              if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+                                red:set_keepalive(10000, 50)
+                                return kong.response.exit(401, { error = "token revoked" })
+                              end
+                              if tc.userId and tc.iat then
+                                local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+                                if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
                                   red:set_keepalive(10000, 50)
                                   return kong.response.exit(401, { error = "token revoked" })
                                 end
-                                if claims.userId and claims.iat then
-                                  local cut = red:get("pf:userkill:" .. tostring(claims.userId))
-                                  if cut and cut ~= ngx.null and tonumber(cut) and claims.iat < tonumber(cut) then
-                                    red:set_keepalive(10000, 50)
-                                    return kong.response.exit(401, { error = "token revoked" })
-                                  end
-                                end
-                                red:set_keepalive(10000, 50)
-                              else
-                                red:close()
                               end
                             end
-                          end
+                            red:set_keepalive(10000, 50)
                         end
                       end
                     end
@@ -947,23 +1556,48 @@ services:
         strip_path: false
         plugins:
           - name: jwt
-            config: { key_claim_name: iss, claims_to_verify: ["exp"] }
+            config: { key_claim_name: iss, claims_to_verify: ["exp"], run_on_preflight: false }
           - name: pre-function
             config:
               access:
                 - |
                     do
-                      local auth = kong.request.get_header("authorization")
-                      if not auth then
+                      local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+                      local low_path = string.lower(raw_path)
+                      if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                        return kong.response.exit(400, { error = "invalid path" })
+                      end
+                      kong.service.request.clear_header("X-PF-App-Key")
+                      local h = kong.request.get_header("authorization")
+                      if not h then
                         local ck = kong.request.get_header("cookie")
                         if ck then
                           local t = string.match(ck, "pf_access=([^;%s]+)")
                           if t then
+                            local m = kong.request.get_method()
+                            if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                              local sfs = kong.request.get_header("sec-fetch-site")
+                              if sfs and string.lower(sfs) == "cross-site" then
+                                return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                              end
+                              local origin = kong.request.get_header("origin")
+                              if origin and origin ~= "" then
+                                local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                                local req_host = string.lower(kong.request.get_header("host") or "")
+                                local xfh = kong.request.get_header("x-forwarded-host") or ""
+                                local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                                if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                                  return kong.response.exit(403, { error = "origin mismatch" })
+                                end
+                              end
+                            end
                             kong.service.request.set_header("authorization", "Bearer " .. t)
-                            auth = kong.request.get_header("authorization")
                           end
                         end
                       end
+                    end
+                    do
+                      local auth = kong.request.get_header("authorization")
                       if auth then
                         local token = string.gsub(auth, "^Bearer%s+", "")
                         local seg = {}
@@ -989,41 +1623,54 @@ services:
                       end
                     end
                     do
-                      local authz = kong.request.get_header("authorization")
-                      if authz then
-                        local token = string.gsub(authz, "^Bearer%s+", "")
+                      local function decode_jwt_claims(raw_hdr)
+                        if not raw_hdr or raw_hdr == "" then return nil end
+                        local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
                         local seg = {}
-                        for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
-                        if #seg >= 2 then
-                          local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
-                          local pad = #b64 % 4
-                          if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
-                          local raw = ngx.decode_base64(b64)
-                          local ok, claims = raw and pcall(function() return require("cjson").decode(raw) end)
-                          if ok and claims and claims.tokenType == "access" then
-                            local redis = require("resty.redis")
-                            local red = redis:new()
-                            red:set_timeouts(200, 200, 200)
-                            if red:connect("redis", 6379) then
-                              if red:auth(nil, nil) then
-                                red:select(0)
-                                if claims.tokenId and red:exists("pf:revoke:" .. claims.tokenId) == 1 then
+                        for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return nil end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return nil end
+                        local ok, c = pcall(function() return require("cjson").decode(raw) end)
+                        if ok and type(c) == "table" then return c end
+                        return nil
+                      end
+                      local targets = {}
+                      local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+                      if claims then
+                        if claims.tokenType == "access" then
+                          targets[#targets+1] = claims
+                        elseif claims.tokenType == "service" then
+                          local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+                          if uclaims then
+                            targets[#targets+1] = uclaims
+                          end
+                        end
+                      end
+                      if #targets > 0 then
+                        local redis = require("resty.redis")
+                        local red = redis:new()
+                        red:set_timeouts(200, 200, 200)
+                        if red:connect("redis", 6379) then
+                            red:select(0)
+                            for _, tc in ipairs(targets) do
+                              local tid = tc.tokenId or tc.jti
+                              if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+                                red:set_keepalive(10000, 50)
+                                return kong.response.exit(401, { error = "token revoked" })
+                              end
+                              if tc.userId and tc.iat then
+                                local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+                                if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
                                   red:set_keepalive(10000, 50)
                                   return kong.response.exit(401, { error = "token revoked" })
                                 end
-                                if claims.userId and claims.iat then
-                                  local cut = red:get("pf:userkill:" .. tostring(claims.userId))
-                                  if cut and cut ~= ngx.null and tonumber(cut) and claims.iat < tonumber(cut) then
-                                    red:set_keepalive(10000, 50)
-                                    return kong.response.exit(401, { error = "token revoked" })
-                                  end
-                                end
-                                red:set_keepalive(10000, 50)
-                              else
-                                red:close()
                               end
                             end
-                          end
+                            red:set_keepalive(10000, 50)
                         end
                       end
                     end
@@ -1050,23 +1697,48 @@ services:
         strip_path: false
         plugins:
           - name: jwt
-            config: { key_claim_name: iss, claims_to_verify: ["exp"] }
+            config: { key_claim_name: iss, claims_to_verify: ["exp"], run_on_preflight: false }
           - name: pre-function
             config:
               access:
                 - |
                     do
-                      local auth = kong.request.get_header("authorization")
-                      if not auth then
+                      local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+                      local low_path = string.lower(raw_path)
+                      if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                        return kong.response.exit(400, { error = "invalid path" })
+                      end
+                      kong.service.request.clear_header("X-PF-App-Key")
+                      local h = kong.request.get_header("authorization")
+                      if not h then
                         local ck = kong.request.get_header("cookie")
                         if ck then
                           local t = string.match(ck, "pf_access=([^;%s]+)")
                           if t then
+                            local m = kong.request.get_method()
+                            if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                              local sfs = kong.request.get_header("sec-fetch-site")
+                              if sfs and string.lower(sfs) == "cross-site" then
+                                return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                              end
+                              local origin = kong.request.get_header("origin")
+                              if origin and origin ~= "" then
+                                local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                                local req_host = string.lower(kong.request.get_header("host") or "")
+                                local xfh = kong.request.get_header("x-forwarded-host") or ""
+                                local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                                if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                                  return kong.response.exit(403, { error = "origin mismatch" })
+                                end
+                              end
+                            end
                             kong.service.request.set_header("authorization", "Bearer " .. t)
-                            auth = kong.request.get_header("authorization")
                           end
                         end
                       end
+                    end
+                    do
+                      local auth = kong.request.get_header("authorization")
                       if auth then
                         local token = string.gsub(auth, "^Bearer%s+", "")
                         local seg = {}
@@ -1092,41 +1764,54 @@ services:
                       end
                     end
                     do
-                      local authz = kong.request.get_header("authorization")
-                      if authz then
-                        local token = string.gsub(authz, "^Bearer%s+", "")
+                      local function decode_jwt_claims(raw_hdr)
+                        if not raw_hdr or raw_hdr == "" then return nil end
+                        local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
                         local seg = {}
-                        for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
-                        if #seg >= 2 then
-                          local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
-                          local pad = #b64 % 4
-                          if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
-                          local raw = ngx.decode_base64(b64)
-                          local ok, claims = raw and pcall(function() return require("cjson").decode(raw) end)
-                          if ok and claims and claims.tokenType == "access" then
-                            local redis = require("resty.redis")
-                            local red = redis:new()
-                            red:set_timeouts(200, 200, 200)
-                            if red:connect("redis", 6379) then
-                              if red:auth(nil, nil) then
-                                red:select(0)
-                                if claims.tokenId and red:exists("pf:revoke:" .. claims.tokenId) == 1 then
+                        for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return nil end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return nil end
+                        local ok, c = pcall(function() return require("cjson").decode(raw) end)
+                        if ok and type(c) == "table" then return c end
+                        return nil
+                      end
+                      local targets = {}
+                      local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+                      if claims then
+                        if claims.tokenType == "access" then
+                          targets[#targets+1] = claims
+                        elseif claims.tokenType == "service" then
+                          local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+                          if uclaims then
+                            targets[#targets+1] = uclaims
+                          end
+                        end
+                      end
+                      if #targets > 0 then
+                        local redis = require("resty.redis")
+                        local red = redis:new()
+                        red:set_timeouts(200, 200, 200)
+                        if red:connect("redis", 6379) then
+                            red:select(0)
+                            for _, tc in ipairs(targets) do
+                              local tid = tc.tokenId or tc.jti
+                              if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+                                red:set_keepalive(10000, 50)
+                                return kong.response.exit(401, { error = "token revoked" })
+                              end
+                              if tc.userId and tc.iat then
+                                local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+                                if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
                                   red:set_keepalive(10000, 50)
                                   return kong.response.exit(401, { error = "token revoked" })
                                 end
-                                if claims.userId and claims.iat then
-                                  local cut = red:get("pf:userkill:" .. tostring(claims.userId))
-                                  if cut and cut ~= ngx.null and tonumber(cut) and claims.iat < tonumber(cut) then
-                                    red:set_keepalive(10000, 50)
-                                    return kong.response.exit(401, { error = "token revoked" })
-                                  end
-                                end
-                                red:set_keepalive(10000, 50)
-                              else
-                                red:close()
                               end
                             end
-                          end
+                            red:set_keepalive(10000, 50)
                         end
                       end
                     end
@@ -1138,36 +1823,73 @@ services:
     retries: 2
     routes:
       - name: svc-users-public-0
-        paths: ["/api/users/forgot"]
+        paths: ['~^/api/users/forgot(/.*)?$']
+        methods: ["POST"]
         strip_path: false
+        plugins:
+          - name: rate-limiting
+            config: { minute: 120, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: ip }
       - name: svc-users-public-1
-        paths: ["/api/users/reset"]
+        paths: ['~^/api/users/reset(/.*)?$']
+        methods: ["POST"]
         strip_path: false
+        plugins:
+          - name: rate-limiting
+            config: { minute: 120, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: ip }
       - name: svc-users-public-2
-        paths: ["/api/users/account"]
+        paths: ['~^/api/users/account(/.*)?$']
+        methods: ["GET", "HEAD"]
         strip_path: false
+        plugins:
+          - name: rate-limiting
+            config: { minute: 120, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: ip }
       - name: svc-users-protected
         paths: ["/api/users"]
         strip_path: false
         plugins:
           - name: jwt
-            config: { key_claim_name: iss, claims_to_verify: ["exp"] }
+            config: { key_claim_name: iss, claims_to_verify: ["exp"], run_on_preflight: false }
           - name: pre-function
             config:
               access:
                 - |
                     do
-                      local auth = kong.request.get_header("authorization")
-                      if not auth then
+                      local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+                      local low_path = string.lower(raw_path)
+                      if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                        return kong.response.exit(400, { error = "invalid path" })
+                      end
+                      kong.service.request.clear_header("X-PF-App-Key")
+                      local h = kong.request.get_header("authorization")
+                      if not h then
                         local ck = kong.request.get_header("cookie")
                         if ck then
                           local t = string.match(ck, "pf_access=([^;%s]+)")
                           if t then
+                            local m = kong.request.get_method()
+                            if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                              local sfs = kong.request.get_header("sec-fetch-site")
+                              if sfs and string.lower(sfs) == "cross-site" then
+                                return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                              end
+                              local origin = kong.request.get_header("origin")
+                              if origin and origin ~= "" then
+                                local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                                local req_host = string.lower(kong.request.get_header("host") or "")
+                                local xfh = kong.request.get_header("x-forwarded-host") or ""
+                                local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                                if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                                  return kong.response.exit(403, { error = "origin mismatch" })
+                                end
+                              end
+                            end
                             kong.service.request.set_header("authorization", "Bearer " .. t)
-                            auth = kong.request.get_header("authorization")
                           end
                         end
                       end
+                    end
+                    do
+                      local auth = kong.request.get_header("authorization")
                       if auth then
                         local token = string.gsub(auth, "^Bearer%s+", "")
                         local seg = {}
@@ -1193,71 +1915,111 @@ services:
                       end
                     end
                     do
-                      local authz = kong.request.get_header("authorization")
-                      if authz then
-                        local token = string.gsub(authz, "^Bearer%s+", "")
+                      local function decode_jwt_claims(raw_hdr)
+                        if not raw_hdr or raw_hdr == "" then return nil end
+                        local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
                         local seg = {}
-                        for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
-                        if #seg >= 2 then
-                          local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
-                          local pad = #b64 % 4
-                          if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
-                          local raw = ngx.decode_base64(b64)
-                          local ok, claims = raw and pcall(function() return require("cjson").decode(raw) end)
-                          if ok and claims and claims.tokenType == "access" then
-                            local redis = require("resty.redis")
-                            local red = redis:new()
-                            red:set_timeouts(200, 200, 200)
-                            if red:connect("redis", 6379) then
-                              if red:auth(nil, nil) then
-                                red:select(0)
-                                if claims.tokenId and red:exists("pf:revoke:" .. claims.tokenId) == 1 then
+                        for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+                        if #seg < 2 then return nil end
+                        local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+                        local pad = #b64 % 4
+                        if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+                        local raw = ngx.decode_base64(b64)
+                        if not raw then return nil end
+                        local ok, c = pcall(function() return require("cjson").decode(raw) end)
+                        if ok and type(c) == "table" then return c end
+                        return nil
+                      end
+                      local targets = {}
+                      local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+                      if claims then
+                        if claims.tokenType == "access" then
+                          targets[#targets+1] = claims
+                        elseif claims.tokenType == "service" then
+                          local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+                          if uclaims then
+                            targets[#targets+1] = uclaims
+                          end
+                        end
+                      end
+                      if #targets > 0 then
+                        local redis = require("resty.redis")
+                        local red = redis:new()
+                        red:set_timeouts(200, 200, 200)
+                        if red:connect("redis", 6379) then
+                            red:select(0)
+                            for _, tc in ipairs(targets) do
+                              local tid = tc.tokenId or tc.jti
+                              if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+                                red:set_keepalive(10000, 50)
+                                return kong.response.exit(401, { error = "token revoked" })
+                              end
+                              if tc.userId and tc.iat then
+                                local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+                                if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
                                   red:set_keepalive(10000, 50)
                                   return kong.response.exit(401, { error = "token revoked" })
                                 end
-                                if claims.userId and claims.iat then
-                                  local cut = red:get("pf:userkill:" .. tostring(claims.userId))
-                                  if cut and cut ~= ngx.null and tonumber(cut) and claims.iat < tonumber(cut) then
-                                    red:set_keepalive(10000, 50)
-                                    return kong.response.exit(401, { error = "token revoked" })
-                                  end
-                                end
-                                red:set_keepalive(10000, 50)
-                              else
-                                red:close()
                               end
                             end
-                          end
+                            red:set_keepalive(10000, 50)
                         end
                       end
                     end
           - name: rate-limiting
             config: { minute: 120, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: ip }
 
-# 全局 pre-function：cookie pf_access → Authorization: Bearer（SSO，specs/006）
+# 全局 pre-function：防路径穿越 + 清洗伪造 X-PF-App-Key + 安全 Cookie→Bearer（SSO，specs/006）
 plugins:
   - name: pre-function
     config:
       access:
         - |
-          local h = kong.request.get_header("authorization")
-          if not h then
-            local ck = kong.request.get_header("cookie")
-            if ck then
-              local t = string.match(ck, "pf_access=([^;%s]+)")
-              if t then kong.service.request.set_header("authorization", "Bearer " .. t) end
+            do
+              local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+              local low_path = string.lower(raw_path)
+              if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+                return kong.response.exit(400, { error = "invalid path" })
+              end
+              kong.service.request.clear_header("X-PF-App-Key")
+              local h = kong.request.get_header("authorization")
+              if not h then
+                local ck = kong.request.get_header("cookie")
+                if ck then
+                  local t = string.match(ck, "pf_access=([^;%s]+)")
+                  if t then
+                    local m = kong.request.get_method()
+                    if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+                      local sfs = kong.request.get_header("sec-fetch-site")
+                      if sfs and string.lower(sfs) == "cross-site" then
+                        return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+                      end
+                      local origin = kong.request.get_header("origin")
+                      if origin and origin ~= "" then
+                        local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+                        local req_host = string.lower(kong.request.get_header("host") or "")
+                        local xfh = kong.request.get_header("x-forwarded-host") or ""
+                        local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+                        if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+                          return kong.response.exit(403, { error = "origin mismatch" })
+                        end
+                      end
+                    end
+                    kong.service.request.set_header("authorization", "Bearer " .. t)
+                  end
+                end
+              end
             end
-          end
-  # 计量（specs/013）：结构化 JSON 访问日志到 stdout，含 app key / request id / route / status
-  # 由 promtail 采集进 Loki。log serializer 自带 request.headers，promtail 侧提取 X-PF-App-Key。
+  # 计量（specs/013）：结构化 JSON 访问日志到 stdout，含受信任 app key / request id / route / status
+  # 仅记录网关验签授权后写入 kong.ctx.shared.pf_app_key 的真实凭据，彻底阻断客户端伪造请求头消耗配额。
   - name: file-log
     config:
       path: /dev/stdout
       custom_fields_by_lua:
-        pf_app_key: "return kong.request.get_header('x-pf-app-key') or ''"
+        pf_app_key: "return kong.ctx.shared.pf_app_key or ''"
         pf_request_id: "return kong.request.get_header('x-request-id') or kong.ctx.shared.request_id or ''"
 
-# jwt 插件按 iss=pf-auth 匹配此 consumer，RS256 公钥验签（私钥仅 auth 持有）
+# jwt 插件按 iss=pf-auth（轮换窗口期按 kid）匹配此 consumer，RS256 公钥验签（私钥仅 auth 持有）
 consumers:
   - username: pf-auth-issuer
     jwt_secrets:

@@ -58,9 +58,30 @@ func TestTenantRepoFailClosedIsolation(t *testing.T) {
 		t.Fatalf("expected ErrNotFound on cross-tenant Delete, got %v", err)
 	}
 
-	// 4. Tenant 101 record remains completely intact
+	// 4. Tenant 101 record remains completely intact even if Updates tries case-variant TENANT_ID override
+	if err := repo.Updates(ctxT1, row1.ID, map[string]any{"title": "Tenant-101 Updated", "TENANT_ID": 999, "tenantid": 999}); err != nil {
+		t.Fatalf("tenant 101 update failed: %v", err)
+	}
 	got, err := repo.Find(ctxT1, row1.ID)
-	if err != nil || got.Title != "Tenant-101 Secret Doc" {
-		t.Fatalf("expected intact record for tenant 101, got %+v err=%v", got, err)
+	if err != nil || got.Title != "Tenant-101 Updated" || got.TenantID != 101 {
+		t.Fatalf("expected intact tenant_id=101 for tenant 101, got %+v err=%v", got, err)
+	}
+
+	// 5. Uint TenantID struct field binding & mismatch guard
+	type uintTenantModel struct {
+		ID       uint   `gorm:"primaryKey;autoIncrement"`
+		TenantID uint64 `gorm:"column:tenant_id;not null"`
+		Name     string `gorm:"column:name;not null"`
+	}
+	if err := db.AutoMigrate(&uintTenantModel{}); err != nil {
+		t.Fatal(err)
+	}
+	uRepo := NewTenantRepo[uintTenantModel](db)
+	uRow := &uintTenantModel{Name: "uint-ok"}
+	if err := uRepo.Create(ctxT1, uRow); err != nil || uRow.TenantID != 101 {
+		t.Fatalf("expected uint64 TenantID=101, got %+v err=%v", uRow, err)
+	}
+	if err := uRepo.Create(ctxT1, &uintTenantModel{TenantID: 202, Name: "bad"}); !errors.Is(err, ErrTenantMismatch) {
+		t.Fatalf("expected ErrTenantMismatch for uint64 TenantID, got %v", err)
 	}
 }

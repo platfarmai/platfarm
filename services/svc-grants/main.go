@@ -217,9 +217,10 @@ func mountConsole(r *gin.Engine, inertia *pfinertia.Engine, grantRepo *pform.Rep
 			return
 		}
 		var in struct {
-			Service string `json:"service"`
-			Role    string `json:"role"`
-			UserID  int    `json:"userId"`
+			Service  string `json:"service"`
+			Role     string `json:"role"`
+			UserID   int    `json:"userId"`
+			TenantID *int   `json:"tenantId"`
 		}
 		if err := c.ShouldBindJSON(&in); err != nil {
 			if pfinertia.IsInertia(c) {
@@ -251,7 +252,11 @@ func mountConsole(r *gin.Engine, inertia *pfinertia.Engine, grantRepo *pform.Rep
 			c.JSON(400, gin.H{"error": "validation failed", "errors": errs})
 			return
 		}
-		if err := upsertGrant(c.Request.Context(), grantRepo, in.Service, in.Role, in.UserID, claims.Username, claims.TenantId); err != nil {
+		targetTenant := claims.TenantId
+		if in.TenantID != nil && *in.TenantID >= 0 && claims.IsSuperAdmin() {
+			targetTenant = *in.TenantID
+		}
+		if err := upsertGrant(c.Request.Context(), grantRepo, in.Service, in.Role, in.UserID, claims.Username, targetTenant); err != nil {
 			if pfinertia.IsInertia(c) {
 				inertia.SetFlash(c, "error", "授予角色失败")
 				inertia.Redirect(c, consoleBackURL(c))
@@ -289,7 +294,7 @@ func formatGrantTime(t time.Time) string {
 func upsertGrant(ctx context.Context, grantRepo *pform.Repo[Grant], service, role string, userID int, grantedBy string, tenantID int) error {
 	return grantRepo.Query(ctx).
 		Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "service_id"}, {Name: "role"}, {Name: "user_id"}},
+			Columns:   []clause.Column{{Name: "tenant_id"}, {Name: "service_id"}, {Name: "role"}, {Name: "user_id"}},
 			DoNothing: true,
 		}).
 		Create(&Grant{
@@ -334,26 +339,51 @@ func handleMine(grantRepo *pform.Repo[Grant]) gin.HandlerFunc {
 }
 
 // handleUsers 查询某服务某角色的成员：admin 用户可查任意服务；
-// service token 只能查询自身（claims.Svc == service）。role 为可选过滤。
+// service token 只能查询自身（claims.Svc == service）。支持可选 ?tenantId= 过滤并在返回项携带 tenantId。
 func handleUsers(grantRepo *pform.Repo[Grant]) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := claimsOf(c)
-		service := c.Query("service")
+		service := strings.TrimSpace(c.Query("service"))
 		if service == "" {
 			c.JSON(400, gin.H{"error": "service query param required"})
 			return
 		}
-		role := c.Query("role")
+		role := strings.TrimSpace(c.Query("role"))
 		allowed := claims.Role == "admin" ||
 			(claims.TokenType == "service" && claims.Svc == service)
 		if !allowed {
 			c.JSON(403, gin.H{"error": "admin user or matching service token required"})
 			return
 		}
+		var filterTenant *int
+		rawTID := strings.TrimSpace(c.Query("tenantId"))
+		canCrossTenant := claims.IsSuperAdmin() || (claims.TokenType == "service" && claims.TenantId == 0)
+		if !canCrossTenant {
+			tid := claims.TenantId
+			filterTenant = &tid
+			if rawTID != "" {
+				parsed, perr := strconv.Atoi(rawTID)
+				if perr != nil || parsed < 0 {
+					c.JSON(400, gin.H{"error": "invalid tenantId"})
+					return
+				}
+				if parsed != claims.TenantId {
+					c.JSON(403, gin.H{"error": "cannot query another tenant"})
+					return
+				}
+			}
+		} else if rawTID != "" {
+			parsed, perr := strconv.Atoi(rawTID)
+			if perr != nil || parsed < 0 {
+				c.JSON(400, gin.H{"error": "invalid tenantId"})
+				return
+			}
+			filterTenant = &parsed
+		}
 		rows, err := grantRepo.All(c.Request.Context(), func(q *gorm.DB) *gorm.DB {
 			q = q.Where("service_id = ?", service)
-			if claims.TenantId != 0 {
-				q = q.Where("tenant_id = ?", claims.TenantId)
+			if filterTenant != nil {
+				q = q.Where("tenant_id = ?", *filterTenant)
 			}
 			if role != "" {
 				q = q.Where("role = ?", role)
@@ -367,6 +397,7 @@ func handleUsers(grantRepo *pform.Repo[Grant]) gin.HandlerFunc {
 		type member struct {
 			UserId    int    `json:"userId"`
 			Role      string `json:"role"`
+			TenantId  int    `json:"tenantId"`
 			GrantedBy string `json:"grantedBy"`
 			CreatedAt string `json:"createdAt"`
 		}
@@ -375,6 +406,7 @@ func handleUsers(grantRepo *pform.Repo[Grant]) gin.HandlerFunc {
 			items = append(items, member{
 				UserId:    r.UserID,
 				Role:      r.Role,
+				TenantId:  r.TenantID,
 				GrantedBy: r.GrantedBy,
 				CreatedAt: formatGrantTime(r.CreatedAt),
 			})
@@ -395,7 +427,22 @@ func handleGrant(grantRepo *pform.Repo[Grant], inertia *pfinertia.Engine) gin.Ha
 		if !ok {
 			return
 		}
-		if err := upsertGrant(c.Request.Context(), grantRepo, service, role, userId, claims.Username, claims.TenantId); err != nil {
+		targetTenant := claims.TenantId
+		if rawTID := strings.TrimSpace(c.Query("tenantId")); rawTID != "" {
+			parsed, perr := strconv.Atoi(rawTID)
+			if perr != nil || parsed < 0 {
+				c.JSON(400, gin.H{"error": "invalid tenantId"})
+				return
+			}
+			if parsed != claims.TenantId {
+				if !claims.IsSuperAdmin() {
+					c.JSON(403, gin.H{"error": "cannot grant for another tenant"})
+					return
+				}
+				targetTenant = parsed
+			}
+		}
+		if err := upsertGrant(c.Request.Context(), grantRepo, service, role, userId, claims.Username, targetTenant); err != nil {
 			if pfinertia.IsInertia(c) {
 				inertia.SetFlash(c, "error", "授予角色失败")
 				inertia.Redirect(c, consoleBackURL(c))
@@ -427,8 +474,15 @@ func handleRevoke(ormDB *gorm.DB, inertia *pfinertia.Engine) gin.HandlerFunc {
 		}
 		q := ormDB.WithContext(c.Request.Context()).
 			Where("service_id = ? AND role = ? AND user_id = ?", service, role, userId)
-		if claims.TenantId != 0 {
+		if !claims.IsSuperAdmin() {
 			q = q.Where("tenant_id = ?", claims.TenantId)
+		} else if rawTID := strings.TrimSpace(c.Query("tenantId")); rawTID != "" {
+			parsed, perr := strconv.Atoi(rawTID)
+			if perr != nil || parsed < 0 {
+				c.JSON(400, gin.H{"error": "invalid tenantId"})
+				return
+			}
+			q = q.Where("tenant_id = ?", parsed)
 		}
 		res := q.Delete(&Grant{})
 		if res.Error != nil {

@@ -88,15 +88,24 @@ impl Verifier {
         match claims.token_type.as_str() {
             "access" => Ok(claims),
             "service" => {
-                if !self.accept.contains(&claims.svc) {
+                if !self.accept.contains(&claims.svc) && !self.accept.contains("*") {
                     return Err("service caller not allowed".into());
                 }
-                if let Some(user_token) = user_token {
-                    let user = self.verify(user_token)?;
-                    if user.token_type != "access" {
-                        return Err("X-PF-User-Token must be an access token".into());
+                match user_token {
+                    Some(ut) if !ut.trim().is_empty() => {
+                        let trimmed = ut.trim();
+                        let raw_ut = trimmed
+                            .strip_prefix("Bearer ")
+                            .or_else(|| trimmed.strip_prefix("bearer "))
+                            .map(str::trim)
+                            .unwrap_or(trimmed);
+                        let user = self.verify(raw_ut)?;
+                        if user.token_type != "access" {
+                            return Err("X-PF-User-Token must be an access token".into());
+                        }
+                        return Ok(user);
                     }
-                    return Ok(user);
+                    _ => {}
                 }
                 Ok(claims)
             }

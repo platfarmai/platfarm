@@ -27,6 +27,12 @@ exposes:
     - { name: write, desc: 追加写入合规操作审计日志 }
     - { name: read, desc: 查询本服务或租户合规审计日志 }
 
+mcp_tools:
+  - name: audit.list_events
+    desc: 查询合规审计事件列表
+    route: GET /api/audit/events
+    scope: read
+
 runtime:
   port: 8080
   health: /healthz

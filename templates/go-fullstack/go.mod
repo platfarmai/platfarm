@@ -12,6 +12,11 @@ require (
 
 replace (
 	github.com/platfarmai/sdk/go/pfauth => ./sdk/pfauth
+	github.com/platfarmai/sdk/go/pfclient => ./sdk/pfclient
+	github.com/platfarmai/sdk/go/pfcrypto => ./sdk/pfcrypto
 	github.com/platfarmai/sdk/go/pfinertia => ./sdk/pfinertia
 	github.com/platfarmai/sdk/go/pform => ./sdk/pform
+	github.com/platfarmai/sdk/go/pfnet => ./sdk/pfnet
+	platfarm/sdk/go/metrics => ./sdk/metrics
+	platfarm/sdk/go/otelx => ./sdk/otelx
 )

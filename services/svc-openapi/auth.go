@@ -14,11 +14,16 @@ func mustLoadPub() {
 }
 
 func extractAdmin(c *gin.Context) (string, *pfauth.Claims, error) {
+	raw := ""
 	h := c.GetHeader("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
+	if strings.HasPrefix(h, "Bearer ") {
+		raw = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	} else if ck, err := c.Cookie("pf_access"); err == nil && strings.TrimSpace(ck) != "" {
+		raw = strings.TrimSpace(ck)
+	}
+	if raw == "" {
 		return "", nil, errors.New("missing bearer token")
 	}
-	raw := strings.TrimPrefix(h, "Bearer ")
 	claims, err := pfauth.Verify(raw)
 	if err != nil {
 		return "", nil, err
@@ -26,7 +31,7 @@ func extractAdmin(c *gin.Context) (string, *pfauth.Claims, error) {
 	if claims.TokenType != "access" {
 		return "", nil, errors.New("access token required")
 	}
-	if claims.Role != "admin" {
+	if !claims.IsSuperAdmin() {
 		return "", nil, errAdminRequired
 	}
 	return raw, claims, nil

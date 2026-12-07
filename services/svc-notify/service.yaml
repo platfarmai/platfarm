@@ -12,8 +12,7 @@ mount:
 auth:
   required: true
   accept_service_tokens:
-    - svc-users
-    - svc-jobs # 定时/异步通知：cron → svc-jobs → webhook 回调本服务（specs/026）
+    - "*"
 
 limits:
   rate_per_minute: 120
@@ -26,6 +25,21 @@ admin_ui:
 exposes:
   scopes:
     - { name: send, desc: 发送通知（email/webhook/站内信） }
+
+mcp_tools:
+  - name: notify.send
+    desc: 发送邮件、外部 Webhook 或站内信通知（外部消息触达操作，强制人工审批）
+    route: POST /api/notify/send
+    scope: send
+    approval_required: true
+    input_schema:
+      type: object
+      required: [channel, to]
+      properties:
+        channel: { type: string }
+        to: { type: string }
+        subject: { type: string }
+        body: { type: string }
 
 runtime:
   port: 8080

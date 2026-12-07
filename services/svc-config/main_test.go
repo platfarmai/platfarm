@@ -258,3 +258,93 @@ func TestConfigUpstreamNacosAndApolloBridges(t *testing.T) {
 		t.Fatalf("expected item synced from Apollo upstream, got: %s", aListW.Body.String())
 	}
 }
+
+func TestConfigVaultIsolationAndTenantOverrides(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	priv := setupTestAuth(t)
+
+	tenantAdminTok := signTestToken(t, priv, pfauth.Claims{
+		TokenType: "access", UserId: 10, Username: "t7-admin", Role: "admin", TenantId: 7,
+	})
+	normalUserZeroTok := signTestToken(t, priv, pfauth.Claims{
+		TokenType: "access", UserId: 20, Username: "u0", Role: "user", TenantId: 0,
+	})
+	normalUserSevenTok := signTestToken(t, priv, pfauth.Claims{
+		TokenType: "access", UserId: 21, Username: "u7", Role: "user", TenantId: 7,
+	})
+	svcTok := signTestToken(t, priv, pfauth.Claims{
+		TokenType: "service", Svc: "svc-connect", TenantId: 0, Scopes: []string{"svc-config:read", "svc-config:write"},
+	})
+
+	ormDB, err := pform.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := runMigrations(ormDB); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	r, _ := newRouter(ormDB, &postgresUpstream{})
+
+	// Service token writes encrypted secret for tenant 7 via ?tenantId=7
+	putBody, _ := json.Marshal(map[string]any{"value": "vault-sec-777", "valType": "secret", "encrypted": true})
+	putReq := httptest.NewRequest(http.MethodPut, "/api/config/items/connect/bot_secret?tenantId=7", bytes.NewReader(putBody))
+	putReq.Header.Set("Authorization", "Bearer "+svcTok)
+	putReq.Header.Set("Content-Type", "application/json")
+	putW := httptest.NewRecorder()
+	r.ServeHTTP(putW, putReq)
+	if putW.Code != http.StatusOK {
+		t.Fatalf("service PUT with ?tenantId=7 failed: %d %s", putW.Code, putW.Body.String())
+	}
+
+	// Service token reads via Nacos using ?namespace=connect&tenant=7 (group omitted -> DEFAULT_GROUP fallback to namespace)
+	sGet := httptest.NewRequest(http.MethodGet, "/api/config/compat/nacos/v1/cs/configs?dataId=bot_secret&namespace=connect&tenant=7", nil)
+	sGet.Header.Set("Authorization", "Bearer "+svcTok)
+	sGetW := httptest.NewRecorder()
+	r.ServeHTTP(sGetW, sGet)
+	if sGetW.Code != http.StatusOK || sGetW.Body.String() != "vault-sec-777" {
+		t.Fatalf("expected service Nacos GET with namespace+tenant to reveal secret, got %d %s", sGetW.Code, sGetW.Body.String())
+	}
+
+	// Normal user in tenant 0 MUST NOT read tenant 7 via ?tenant=7
+	u0Get := httptest.NewRequest(http.MethodGet, "/api/config/compat/nacos/v1/cs/configs?dataId=bot_secret&namespace=connect&tenant=7", nil)
+	u0Get.Header.Set("Authorization", "Bearer "+normalUserZeroTok)
+	u0GetW := httptest.NewRecorder()
+	r.ServeHTTP(u0GetW, u0Get)
+	if u0GetW.Code == http.StatusOK && strings.Contains(u0GetW.Body.String(), "vault-sec-777") {
+		t.Fatalf("cross-tenant leak via ?tenant=7 for non-admin user!")
+	}
+
+	// Normal user in tenant 7 MUST NOT reveal encrypted secrets on Nacos (403) or Apollo (masked)
+	u7Nacos := httptest.NewRequest(http.MethodGet, "/api/config/compat/nacos/v1/cs/configs?dataId=bot_secret&namespace=connect", nil)
+	u7Nacos.Header.Set("Authorization", "Bearer "+normalUserSevenTok)
+	u7NacosW := httptest.NewRecorder()
+	r.ServeHTTP(u7NacosW, u7Nacos)
+	if u7NacosW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for regular user reading encrypted Nacos item, got %d %s", u7NacosW.Code, u7NacosW.Body.String())
+	}
+
+	u7Apollo := httptest.NewRequest(http.MethodGet, "/api/config/compat/apollo/configs/app/default/connect", nil)
+	u7Apollo.Header.Set("Authorization", "Bearer "+normalUserSevenTok)
+	u7ApolloW := httptest.NewRecorder()
+	r.ServeHTTP(u7ApolloW, u7Apollo)
+	if u7ApolloW.Code != http.StatusOK || strings.Contains(u7ApolloW.Body.String(), "vault-sec-777") {
+		t.Fatalf("secret leaked via Apollo to regular user: %d %s", u7ApolloW.Code, u7ApolloW.Body.String())
+	}
+
+	// Tenant 7 admin CAN read their own tenant's secret via Nacos, but CANNOT override ?tenantId=2
+	admNacos := httptest.NewRequest(http.MethodGet, "/api/config/compat/nacos/v1/cs/configs?dataId=bot_secret&namespace=connect", nil)
+	admNacos.Header.Set("Authorization", "Bearer "+tenantAdminTok)
+	admNacosW := httptest.NewRecorder()
+	r.ServeHTTP(admNacosW, admNacos)
+	if admNacosW.Code != http.StatusOK || admNacosW.Body.String() != "vault-sec-777" {
+		t.Fatalf("expected tenant admin to read own secret, got %d %s", admNacosW.Code, admNacosW.Body.String())
+	}
+
+	crossList := httptest.NewRequest(http.MethodGet, "/api/config/items?namespace=connect&tenantId=2", nil)
+	crossList.Header.Set("Authorization", "Bearer "+tenantAdminTok)
+	crossListW := httptest.NewRecorder()
+	r.ServeHTTP(crossListW, crossList)
+	if crossListW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when tenant admin overrides ?tenantId=2, got %d", crossListW.Code)
+	}
+}

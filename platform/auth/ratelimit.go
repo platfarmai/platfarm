@@ -63,13 +63,15 @@ func (s *server) allowRegister(ip string) bool {
 	return s.regLimit.allow(ip)
 }
 
-// clientIP 提取真实客户端 IP：auth 仅处于 core-net 内网、由 Kong 网关反代访问，
-// 优先读取网关注入的 X-Forwarded-For 首跳或 X-Real-IP，避免把网关容器 IP 当成全局单点限流。
+// clientIP 提取真实客户端 IP：auth 仅处于 core-net 内网、由 Kong 网关反代访问。
+// 当 X-Forwarded-For 含多跳（a, b, c）时取最后一个非空 IP（由 Kong 根据 TCP 连接追加），防止客户端伪造首跳绕过限流。
 func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		if ip := strings.TrimSpace(first); ip != "" {
-			return ip
+	if vals := r.Header.Values("X-Forwarded-For"); len(vals) > 0 {
+		parts := strings.Split(strings.Join(vals, ","), ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			if ip := strings.TrimSpace(parts[i]); ip != "" {
+				return ip
+			}
 		}
 	}
 	if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {

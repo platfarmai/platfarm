@@ -60,7 +60,9 @@ func TestAuditAppendOnlyTenantIsolationAndConsole(t *testing.T) {
 
 	adminT1 := signTestToken(t, priv, pfauth.Claims{TokenType: "access", UserId: 1, Username: "admin1", Role: "admin", TenantId: 1})
 	adminT2 := signTestToken(t, priv, pfauth.Claims{TokenType: "access", UserId: 2, Username: "admin2", Role: "admin", TenantId: 2})
+	userT1 := signTestToken(t, priv, pfauth.Claims{TokenType: "access", UserId: 3, Username: "alice", Role: "user", TenantId: 1})
 	svcTok := signTestToken(t, priv, pfauth.Claims{TokenType: "service", Svc: "svc-cms", TenantId: 1, Scopes: []string{"svc-audit:write"}})
+	unscopedSvcTok := signTestToken(t, priv, pfauth.Claims{TokenType: "service", Svc: "svc-other", TenantId: 1})
 
 	ormDB, err := pform.Open(":memory:")
 	if err != nil {
@@ -72,7 +74,7 @@ func TestAuditAppendOnlyTenantIsolationAndConsole(t *testing.T) {
 
 	r, _ := newRouter(ormDB)
 
-	// 1. Internal console ingest
+	// 1a. Internal console ingest rejected (403) when AUDIT_INTERNAL_TOKEN is unset
 	intBody, _ := json.Marshal(map[string]any{
 		"tenantId": 1,
 		"service":  "console",
@@ -80,12 +82,35 @@ func TestAuditAppendOnlyTenantIsolationAndConsole(t *testing.T) {
 		"action":   "plugin.enable",
 		"target":   "svc-cms",
 	})
+	unsetReq := httptest.NewRequest(http.MethodPost, "/internal/audit/events", bytes.NewReader(intBody))
+	unsetReq.Header.Set("Content-Type", "application/json")
+	unsetW := httptest.NewRecorder()
+	r.ServeHTTP(unsetW, unsetReq)
+	if unsetW.Code != http.StatusForbidden {
+		t.Fatalf("internal ingest with unset AUDIT_INTERNAL_TOKEN must return 403, got %d", unsetW.Code)
+	}
+
+	// 1b. Internal console ingest succeeds with configured AUDIT_INTERNAL_TOKEN
+	t.Setenv("AUDIT_INTERNAL_TOKEN", "audit-secret-token")
 	intReq := httptest.NewRequest(http.MethodPost, "/internal/audit/events", bytes.NewReader(intBody))
 	intReq.Header.Set("Content-Type", "application/json")
+	intReq.Header.Set("X-PF-Internal-Token", "audit-secret-token")
 	intW := httptest.NewRecorder()
 	r.ServeHTTP(intW, intReq)
 	if intW.Code != http.StatusCreated {
 		t.Fatalf("internal ingest failed: %d %s", intW.Code, intW.Body.String())
+	}
+
+	// 1c. Unprivileged role=="user" and unscoped service token blocked from log poisoning (403)
+	for _, badTok := range []string{userT1, unscopedSvcTok} {
+		uReq := httptest.NewRequest(http.MethodPost, "/api/audit/events", bytes.NewReader([]byte(`{"action":"fake.event"}`)))
+		uReq.Header.Set("Authorization", "Bearer "+badTok)
+		uReq.Header.Set("Content-Type", "application/json")
+		uW := httptest.NewRecorder()
+		r.ServeHTTP(uW, uReq)
+		if uW.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for unauthorized audit writer, got %d %s", uW.Code, uW.Body.String())
+		}
 	}
 
 	// 2. Service token ingest (attempts to spoof service="other" -> forced to "svc-cms")

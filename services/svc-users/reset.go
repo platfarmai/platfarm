@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"strings"
 	"time"
 
@@ -107,7 +108,7 @@ func handleForgot(ac *authClient, resetRepo *pform.Repo[ResetCode]) gin.HandlerF
 		}
 
 		// auth 内网查号（仅白名单 service token 可调）
-		status, body, err := ac.callService(http.MethodGet, "/internal/auth/users/lookup?email="+email, nil)
+		status, body, err := ac.callService(http.MethodGet, "/internal/auth/users/lookup?email="+url.QueryEscape(email), nil)
 		if err != nil || status != 200 {
 			c.JSON(200, ok) // 不存在同样恒定应答
 			return
@@ -168,7 +169,17 @@ func handleReset(ac *authClient, resetRepo *pform.Repo[ResetCode]) gin.HandlerFu
 			return
 		}
 		if subtle.ConstantTimeCompare([]byte(rc.CodeHash), []byte(hashCode(in.Code))) != 1 {
-			_ = resetRepo.Updates(ctx, rc.ID, map[string]any{"attempts": rc.Attempts + 1})
+			_ = resetRepo.Query(ctx).
+				Where("id = ? AND used = ? AND attempts < ?", rc.ID, false, maxResetAttempts).
+				UpdateColumn("attempts", gorm.Expr("attempts + 1")).Error
+			c.JSON(401, gin.H{"error": "invalid or expired code"})
+			return
+		}
+
+		claimRes := resetRepo.Query(ctx).
+			Where("id = ? AND used = ? AND attempts < ?", rc.ID, false, maxResetAttempts).
+			Updates(map[string]any{"used": true})
+		if claimRes.Error != nil || claimRes.RowsAffected == 0 {
 			c.JSON(401, gin.H{"error": "invalid or expired code"})
 			return
 		}
@@ -177,11 +188,11 @@ func handleReset(ac *authClient, resetRepo *pform.Repo[ResetCode]) gin.HandlerFu
 		status, body, err := ac.callService(http.MethodPost,
 			fmt.Sprintf("/internal/auth/users/%d/set-password", rc.UserID), payload)
 		if err != nil || status != 200 {
+			_ = resetRepo.Updates(ctx, rc.ID, map[string]any{"used": false})
 			log.Printf("set-password failed: status=%d err=%v body=%s", status, err, body)
 			c.JSON(502, gin.H{"error": "password update failed"})
 			return
 		}
-		_ = resetRepo.Updates(ctx, rc.ID, map[string]any{"used": true})
 		c.JSON(200, gin.H{"ok": true, "note": "password updated, please login"})
 	}
 }

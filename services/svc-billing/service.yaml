@@ -29,6 +29,25 @@ exposes:
     - { name: topup, desc: 为租户钱包发放套餐订阅或卡密充值额度 }
     - { name: hold, desc: 预占冻结、结算核销与解冻退回租户额度（支持按量计量与托管担保） }
 
+mcp_tools:
+  - name: billing.get_wallet
+    desc: 查询当前租户额度钱包余额、冻结金额与最近账本流水
+    route: GET /api/billing/wallet
+    scope: read
+  - name: billing.topup_wallet
+    desc: 为指定租户钱包发放充值额度（资金高危操作，强制人工审批）
+    route: POST /api/billing/topup
+    scope: topup
+    approval_required: true
+    input_schema:
+      type: object
+      required: [amount, idempotencyKey]
+      properties:
+        tenantId: { type: integer }
+        amount: { type: integer }
+        subject: { type: string }
+        idempotencyKey: { type: string }
+
 runtime:
   port: 8080
   health: /healthz

@@ -7,17 +7,23 @@ const PF_ISSUER = 'pf-auth';
 
 function pf_b64url_decode(string $s): string|false
 {
-    return base64_decode(strtr($s, '-_', '+/'));
+    $b64 = strtr($s, '-_', '+/');
+    $rem = strlen($b64) % 4;
+    if ($rem > 0) {
+        $b64 .= str_repeat('=', 4 - $rem);
+    }
+    return base64_decode($b64, true);
 }
 
 function pf_pub_for(string $token): mixed
 {
     $parts = explode('.', $token);
-    $header = json_decode(pf_b64url_decode($parts[0] ?? ''), true);
-    $kid = is_array($header) ? ($header['kid'] ?? '') : '';
+    $rawHeader = pf_b64url_decode($parts[0] ?? '');
+    $header = $rawHeader !== false ? json_decode($rawHeader, true) : null;
+    $kid = is_array($header) && is_string($header['kid'] ?? null) ? $header['kid'] : '';
     $dir = getenv('JWT_EXTRA_PUB_DIR') ?: '';
-    if ($kid !== '' && $dir !== '') {
-        $extra = $dir . DIRECTORY_SEPARATOR . $kid . '.pub';
+    if ($kid !== '' && $dir !== '' && preg_match('/^[a-zA-Z0-9_-]{1,64}$/', $kid) === 1) {
+        $extra = rtrim($dir, '/\\') . DIRECTORY_SEPARATOR . $kid . '.pub';
         if (is_file($extra)) {
             return openssl_pkey_get_public(file_get_contents($extra));
         }
@@ -33,11 +39,16 @@ function pf_verify(string $token): array
         throw new RuntimeException('malformed token');
     }
     [$h, $p, $sig] = $parts;
+    $rawSig = pf_b64url_decode($sig);
+    $rawPayload = pf_b64url_decode($p);
+    if ($rawSig === false || $rawPayload === false) {
+        throw new RuntimeException('malformed base64url segment');
+    }
     $pub = pf_pub_for($token);
-    if ($pub === false || openssl_verify("$h.$p", pf_b64url_decode($sig), $pub, OPENSSL_ALGO_SHA256) !== 1) {
+    if ($pub === false || openssl_verify("$h.$p", $rawSig, $pub, OPENSSL_ALGO_SHA256) !== 1) {
         throw new RuntimeException('invalid signature');
     }
-    $claims = json_decode(pf_b64url_decode($p), true);
+    $claims = json_decode($rawPayload, true);
     if (!is_array($claims) || ($claims['iss'] ?? '') !== PF_ISSUER) {
         throw new RuntimeException('invalid issuer');
     }
@@ -53,17 +64,20 @@ function pf_identity(array $headers): array
     if (!str_starts_with($auth, 'Bearer ')) {
         throw new RuntimeException('missing bearer token');
     }
-    $claims = pf_verify(substr($auth, 7));
+    $claims = pf_verify(trim(substr($auth, 7)));
     $type = $claims['tokenType'] ?? '';
     if ($type === 'access') {
         return $claims;
     }
     if ($type === 'service') {
-        $accept = array_filter(array_map('trim', explode(',', getenv('PF_ACCEPT_SERVICE_TOKENS') ?: '')));
-        if (!in_array($claims['svc'] ?? '', $accept, true)) {
+        $accept = array_filter(array_map('trim', explode(',', getenv('PF_ACCEPT_SERVICE_TOKENS') ?: '')), static fn(string $v): bool => $v !== '');
+        if (!in_array($claims['svc'] ?? '', $accept, true) && !in_array('*', $accept, true)) {
             throw new RuntimeException('service caller not allowed');
         }
-        $userTok = $headers['X-PF-User-Token'] ?? $headers['x-pf-user-token'] ?? '';
+        $userTok = trim($headers['X-PF-User-Token'] ?? $headers['x-pf-user-token'] ?? '');
+        if (stripos($userTok, 'Bearer ') === 0) {
+            $userTok = trim(substr($userTok, 7));
+        }
         if ($userTok !== '') {
             $user = pf_verify($userTok);
             if (($user['tokenType'] ?? '') !== 'access') {

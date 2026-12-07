@@ -668,7 +668,8 @@ func mountWeb3Routes(r *gin.Engine, db *gorm.DB) {
 		once := newState()
 		st.putCode(once, tokens)
 		if accessTok, ok := tokens["accessToken"].(string); ok && accessTok != "" {
-			c.SetCookie("pf_access", accessTok, 7200, "/", "", false, true)
+			secureCookie := strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https") || c.Request.TLS != nil
+			c.SetCookie("pf_access", accessTok, 7200, "/", "", secureCookie, true)
 		}
 		c.JSON(200, gin.H{
 			"mode":         "platform",

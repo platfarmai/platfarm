@@ -207,7 +207,9 @@ docker compose --profile bundled-db --profile bundled-s3 --profile proxy --profi
 - 🎫 **`svc-sub`（SaaS 套餐订阅与卡密兑换）**：内置多档套餐权益、周期续订顺延、批量生成促销兑换码（`PF-XXXX-XXXX`），通过 `sdk/go/pfclient` 自动串联 `svc-pay` 收钱与 `svc-billing` 发点。
 - 🧠 **`svc-rag`（企业知识库与混合检索）**：零额外向量库运维，基于智能文档切片 + 双模 Embedding + **BM25 × Vector RRF 混合召回**构建多租户知识库。
 - 🧭 **`svc-scout`（外部情报侦察与正文提纯）**：融合 RSS/Atom/Sitemap、八爪鱼式列表→详情流水线、双层自适应渲染（极速 HTTP Readability × 可选浏览器沙箱）与 `robots.txt` 合规护栏，一键输出 Clean Markdown 直通 `svc-rag` 与 `svc-mesh`。
-- ⚡ **`svc-realtime`（WebSocket / SSE 实时推送）**：零依赖浏览器 SSE（支持 `Last-Event-ID` 断线回放）+ RFC 6455 WebSocket 长连接网关，支持 Redis Pub/Sub 跨机广播。
+- ⚡ **`svc-realtime`（多协议实时网关）**：统一承载 SSE（`Last-Event-ID` 回放）、全双工 WebSocket、原生 TCP、gRPC 与 QUIC，支持房间在线态与 Redis 跨机广播。
+- 🌐 **`svc-edge`（零 VPN 异地边缘算力连接器）**：单一标准 HTTPS/WSS 443 出站多路复用连接安全纳管校内/家宽/异地 GPU 与边缘服务（免虚拟网卡、零打洞告警、零内网横向暴露；配合自营多云 `pctl backbone` 内核 WireGuard/跨境中继高速骨干）。
+- 🛍️ **`svc-catalog`（微元阶梯锁价与库存预占）** · 🔌 **`svc-connect`（微信/企微/飞书/Discord 统一连接器）** · 💬 **`svc-relay`（全渠道消息中转与网页客服挂件）** · 🎧 **`svc-desk`（智能客服与 SLA 履约工单台）** · 🌍 **`svc-domains`（白标自定义域名与自动 TLS）**。
 - 📥 **`svc-io`（异步批量导入导出中心）**：后台租约队列异步处理原生 `.xlsx` / 防乱码 `CSV` / `JSONL`，深度联动 `svc-file` 直传归档结果与失败行明细报告，并通过 `svc-realtime` 实时推送进度。
 - 🔐 **`svc-crypto`（全密文通信与防重放隧道）**：零改业务代码为前端/App 提供 ECDH P-256 / PSK 全密文网关隧道、在线 WebCrypto 联调沙箱与平滑密钥轮换。
 - ⛓️ **`svc-chain`（多链 RPC 容灾与区块索引底座）**：100% 非托管多链只读 RPC 熔断容灾池、纯 Go ABI `ownerOf`/`balanceOf`/ENS 解析与防分叉回滚（Reorg-Safe）合约事件监听。

@@ -13,12 +13,7 @@ mount:
 auth:
   required: true
   accept_service_tokens:
-    - svc-demo
-    - svc-file
-    - svc-notify
-    - svc-users
-    - svc-openapi
-    - svc-oauth
+    - "*"
 
 limits:
   rate_per_minute: 120

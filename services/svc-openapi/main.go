@@ -11,6 +11,8 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -40,10 +42,10 @@ func buildRouter(ac *authClient) *gin.Engine {
 	api.GET("/apps", proxyList(ac))
 	api.POST("/apps", proxyBody(ac, http.MethodPost, func(c *gin.Context) string { return "/internal/auth/apps" }))
 	api.PATCH("/apps/:key", proxyBody(ac, http.MethodPatch, func(c *gin.Context) string {
-		return "/internal/auth/apps/" + c.Param("key")
+		return "/internal/auth/apps/" + url.PathEscape(c.Param("key"))
 	}))
 	api.POST("/apps/:key/rotate", proxyBody(ac, http.MethodPost, func(c *gin.Context) string {
-		return "/internal/auth/apps/" + c.Param("key") + "/rotate"
+		return "/internal/auth/apps/" + url.PathEscape(c.Param("key")) + "/rotate"
 	}))
 	api.GET("/usage", handleUsage) // 用量视图（specs/013）
 
@@ -84,10 +86,26 @@ func writeProxy(c *gin.Context, status int, out []byte, err error) {
 	c.Data(status, "application/json", out)
 }
 
-// scopeCatalog: M2 static list; M3 auto-derives from manifest sync.
-func scopeCatalog() []map[string]string {
-	return []map[string]string{
-		{"name": "data.orders.read", "desc": "读取订单数据"},
+type scopeCatalogItem struct {
+	Service string   `json:"service,omitempty"`
+	Name    string   `json:"name"`
+	Desc    string   `json:"desc"`
+	Routes  []string `json:"routes,omitempty"`
+}
+
+// scopeCatalog parses PF_SCOPE_CATALOG injected by pctl sync, falling back to default list only when unset/empty.
+func scopeCatalog() []scopeCatalogItem {
+	if raw := strings.TrimSpace(os.Getenv("PF_SCOPE_CATALOG")); raw != "" {
+		var parsed []scopeCatalogItem
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+			if parsed == nil {
+				return []scopeCatalogItem{}
+			}
+			return parsed
+		}
+	}
+	return []scopeCatalogItem{
+		{Name: "data.orders.read", Desc: "读取订单数据"},
 	}
 }
 
@@ -139,6 +157,9 @@ func mountConsole(r *gin.Engine, ac *authClient) {
 				return apps, nil
 			}),
 			"usage": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
+				if authErr != nil {
+					return gin.H{"enabled": false, "usage": []any{}}, nil
+				}
 				_, payload := queryUsage(window)
 				return payload, nil
 			}),

@@ -1,0 +1,34 @@
+# PlatFarm 自营全球多云 / 跨境高速内网骨干拓扑模板 (pctl backbone)
+# 使用步骤：
+#   1. pctl backbone init     （复制本模板为 deploy/backbone/topology.yaml，已被 .gitignore 保护）
+#   2. 修改各区域自营云主机的公网 IP 与搭载服务
+#   3. pctl backbone render   （自动签发 X25519 + PSK 密钥，输出各节点 wg0.conf、多协议抗 QoS 配置与 Kong *_UPSTREAMS）
+
+network_name: pf-global-backbone
+subnet: 10.200.0.0/24
+listen_port: 51820
+mtu: 1380                # 跨云 VPC / VXLAN / 跨境专线安全 MTU，彻底避免大报文分片丢包黑洞
+transport: hybrid        # wireguard (纯内核线速 UDP) | hybrid (内核 WireGuard + EasyTier TCP/WSS/QUIC 抗跨境 UDP QoS 回退)
+wss_relay_port: 11012
+
+nodes:
+  - name: cn-shenzhen
+    region: aliyun-shenzhen
+    vip: 10.200.0.1
+    endpoint: 203.0.113.10:51820
+    via: hk-relay        # 晚高峰跨境直连丢包高时，指定经香港 CN2/IEPL 中继跳板转发至欧美节点
+    services: [auth, svc-catalog, svc-io]
+
+  - name: hk-relay
+    region: hk-cn2-bgp
+    vip: 10.200.0.2
+    endpoint: 198.51.100.20:51820
+    relay: true          # 跨境高速中继节点（仅转发 10.200.0.0/24 内部骨干流量，绝不变成开放公网代理）
+    services: [gateway, svc-realtime]
+
+  - name: us-west
+    region: aws-us-west
+    vip: 10.200.0.3
+    endpoint: 192.0.2.30:51820
+    via: hk-relay
+    services: [svc-pay, svc-ai, svc-dex]

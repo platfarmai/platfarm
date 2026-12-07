@@ -64,3 +64,9 @@ deploy/proxy/providers/
 deploy/proxy/*.mmdb
 deploy/proxy/*.metadb
 deploy/proxy/*.db
+
+# 自营全球骨干网真实节点拓扑与生成的节点私钥配置（仅保留 topology.example.yaml）
+deploy/backbone/topology.yaml
+deploy/backbone/.env
+deploy/backbone/wg0.conf
+deploy/backbone/out/

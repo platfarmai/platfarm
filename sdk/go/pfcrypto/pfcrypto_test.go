@@ -7,15 +7,33 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 )
+
+func marshalPKIX(priv *rsa.PrivateKey) ([]byte, error) {
+	der, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), nil
+}
+
+func writeFileOrFatal(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestECDHDeriveAndMiddlewareRoundTripWithReplayGuard(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -92,6 +110,46 @@ func TestECDHDeriveAndMiddlewareRoundTripWithReplayGuard(t *testing.T) {
 	r.ServeHTTP(wReplay, reqReplay)
 	if wReplay.Code != http.StatusConflict {
 		t.Fatalf("expected 409 Conflict on replay, got %d", wReplay.Code)
+	}
+
+	// Forged/unauthenticated envelope MUST fail with 401 BEFORE poisoning the nonce table!
+	freshNonce := "nonce-never-poisoned"
+	forgedEnv := *env
+	forgedEnv.Nonce = freshNonce
+	forgedEnv.CT = base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	forgedWire, _ := json.Marshal(forgedEnv)
+	wBad := httptest.NewRecorder()
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/demo/echo", bytes.NewReader(forgedWire))
+	reqBad.Header.Set(HeaderEncrypted, "1")
+	r.ServeHTTP(wBad, reqBad)
+	if wBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on forged ciphertext, got %d", wBad.Code)
+	}
+
+	// Now a valid envelope using that exact freshNonce MUST still succeed (was NOT recorded by the forged attempt)
+	validAfterForge, _ := EncryptAESGCM(keyHash[:], "ch-1", []byte(`{"msg":"authentic"}`))
+	validAfterForge.TS = time.Now().Unix()
+	validAfterForge.Nonce = freshNonce
+	validWire, _ := json.Marshal(validAfterForge)
+	wGood := httptest.NewRecorder()
+	reqGood := httptest.NewRequest(http.MethodPost, "/api/demo/echo", bytes.NewReader(validWire))
+	reqGood.Header.Set(HeaderEncrypted, "1")
+	r.ServeHTTP(wGood, reqGood)
+	if wGood.Code != http.StatusOK {
+		t.Fatalf("forged envelope poisoned nonce! expected 200 for authentic envelope, got %d body=%s", wGood.Code, wGood.Body.String())
+	}
+
+	// Oversized nonce (> 128 bytes) MUST be rejected with 400
+	hugeNonceEnv, _ := EncryptAESGCM(keyHash[:], "ch-1", []byte(`{"msg":"huge"}`))
+	hugeNonceEnv.TS = time.Now().Unix()
+	hugeNonceEnv.Nonce = string(bytes.Repeat([]byte("n"), 129))
+	hugeWire, _ := json.Marshal(hugeNonceEnv)
+	wHuge := httptest.NewRecorder()
+	reqHuge := httptest.NewRequest(http.MethodPost, "/api/demo/echo", bytes.NewReader(hugeWire))
+	reqHuge.Header.Set(HeaderEncrypted, "1")
+	r.ServeHTTP(wHuge, reqHuge)
+	if wHuge.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on >128B nonce, got %d", wHuge.Code)
 	}
 }
 
@@ -210,5 +268,68 @@ func TestInternalEastWestTrafficBypassesForcedEncryption(t *testing.T) {
 	if wIntSvc.Code != 200 || wIntSvc.Header().Get(HeaderEncrypted) != "" {
 		t.Fatalf("expected 200 plaintext response for verified service token, got %d enc=%q",
 			wIntSvc.Code, wIntSvc.Header().Get(HeaderEncrypted))
+	}
+}
+
+func TestExtraPubDirRotationAndStreamingBypass(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	curRSA, _ := rsa.GenerateKey(rand.Reader, 2048)
+	oldRSA, _ := rsa.GenerateKey(rand.Reader, 2048)
+
+	extraDir := t.TempDir()
+	oldDER, err := marshalPKIX(oldRSA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileOrFatal(t, extraDir+"/old-kid-1.pub", oldDER)
+	t.Setenv("JWT_EXTRA_PUB_DIR", extraDir)
+
+	r := gin.New()
+	r.Use(Middleware(Config{
+		Secret:                    "stream-secret",
+		AlwaysEncryptResponse:     true,
+		RequireExternalEncryption: true,
+		ServiceTokenPublicKey:     &curRSA.PublicKey,
+	}))
+	r.GET("/api/events", func(c *gin.Context) {
+		if u, ok := c.Writer.(interface{ Unwrap() http.ResponseWriter }); ok && u.Unwrap() == nil {
+			t.Errorf("Unwrap returned nil")
+		}
+		c.Header("Content-Type", "text/event-stream")
+		c.Status(http.StatusOK)
+		_, _ = c.Writer.WriteString("data: hello\n\n")
+		c.Writer.Flush()
+	})
+	r.POST("/api/internal-check", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	// 1. SSE response Content-Type: text/event-stream MUST stay plaintext & unbuffered
+	reqSSE := httptest.NewRequest(http.MethodGet, "/api/events", nil)
+	reqSSE.Header.Set("X-Forwarded-For", "198.51.100.20")
+	wSSE := httptest.NewRecorder()
+	r.ServeHTTP(wSSE, reqSSE)
+	if wSSE.Code != http.StatusOK || wSSE.Header().Get(HeaderEncrypted) != "" || wSSE.Body.String() != "data: hello\n\n" {
+		t.Fatalf("expected unencrypted SSE stream, got code=%d enc=%q body=%q", wSSE.Code, wSSE.Header().Get(HeaderEncrypted), wSSE.Body.String())
+	}
+
+	// 2. Service token signed with rotated key in JWT_EXTRA_PUB_DIR (kid=old-kid-1) bypasses forced external encryption
+	hdrB, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": "old-kid-1"})
+	payB, _ := json.Marshal(map[string]any{
+		"iss": "pf-auth", "tokenType": "service", "svc": "svc-jobs", "exp": time.Now().Add(time.Hour).Unix(),
+	})
+	sigIn := base64.RawURLEncoding.EncodeToString(hdrB) + "." + base64.RawURLEncoding.EncodeToString(payB)
+	sum := sha256.Sum256([]byte(sigIn))
+	sig, _ := rsa.SignPKCS1v15(rand.Reader, oldRSA, crypto.SHA256, sum[:])
+	rotatedTok := sigIn + "." + base64.RawURLEncoding.EncodeToString(sig)
+
+	reqRot := httptest.NewRequest(http.MethodPost, "/api/internal-check", bytes.NewReader([]byte(`{}`)))
+	reqRot.Header.Set("X-Forwarded-For", "172.18.0.5")
+	reqRot.Header.Set("Authorization", "Bearer "+rotatedTok)
+	wRot := httptest.NewRecorder()
+	r.ServeHTTP(wRot, reqRot)
+	if wRot.Code != http.StatusOK || wRot.Header().Get(HeaderEncrypted) != "" {
+		t.Fatalf("expected rotated kid service token to verify as internal, got code=%d body=%s", wRot.Code, wRot.Body.String())
 	}
 }

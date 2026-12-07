@@ -61,14 +61,20 @@ func canHold(claims *Claims) bool {
 	if claims.Role == "admin" {
 		return true
 	}
-	if claims.TokenType == "service" {
-		for _, s := range claims.Scopes {
-			if s == "svc-billing" || s == "svc-billing:hold" {
-				return true
-			}
-		}
+	if claims.TokenType == "service" || claims.CallerSvc != "" {
+		return claims.HasScope("svc-billing:hold")
 	}
 	return false
+}
+
+func canReadHolds(claims *Claims) bool {
+	if claims == nil {
+		return false
+	}
+	if claims.TokenType == "service" {
+		return claims.HasScope("svc-billing:read") || claims.HasScope("svc-billing:hold")
+	}
+	return true
 }
 
 func canAccessHoldTenant(claims *Claims, holdTenantID int) bool {
@@ -78,7 +84,7 @@ func canAccessHoldTenant(claims *Claims, holdTenantID int) bool {
 	if claims.TenantId != 0 {
 		return claims.TenantId == holdTenantID
 	}
-	return claims.Role == "admin" || claims.TokenType == "service"
+	return claims.IsSuperAdmin() || claims.TokenType == "service"
 }
 
 type holdDTO struct {
@@ -320,6 +326,9 @@ func createHold(ctx context.Context, ormDB *gorm.DB, p createHoldParams, now tim
 	err := ormDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var existing WalletHold
 		if err := tx.Where("tenant_id = ? AND idempotency_key = ?", p.TenantID, p.IdempotencyKey).First(&existing).Error; err == nil {
+			if existing.Amount != p.Amount {
+				return &holdAPIError{Status: http.StatusConflict, Message: "idempotencyKey already used with different amount"}
+			}
 			var w Wallet
 			_ = tx.Where("tenant_id = ?", p.TenantID).First(&w).Error
 			out = holdTxResult{
@@ -947,8 +956,8 @@ func handleCreateHold(ormDB *gorm.DB) gin.HandlerFunc {
 		}
 
 		tid := resolveTargetTenant(claims, in.TenantID)
-		svcName := firstNonEmpty(claims.Svc, "portal")
-		actor := firstNonEmpty(claims.Username, claims.Svc)
+		svcName := firstNonEmpty(claims.EffectiveSvc(), "portal")
+		actor := firstNonEmpty(claims.Username, claims.EffectiveSvc())
 
 		res, err := createHold(c.Request.Context(), ormDB, createHoldParams{
 			TenantID:            tid,
@@ -1012,8 +1021,8 @@ func handleCaptureHold(ormDB *gorm.DB) gin.HandlerFunc {
 			return
 		}
 
-		svcName := firstNonEmpty(claims.Svc, "portal")
-		actor := firstNonEmpty(claims.Username, claims.Svc)
+		svcName := firstNonEmpty(claims.EffectiveSvc(), "portal")
+		actor := firstNonEmpty(claims.Username, claims.EffectiveSvc())
 
 		res, err := captureHold(c.Request.Context(), ormDB, captureHoldParams{
 			IDOrNo:           c.Param("id"),
@@ -1062,8 +1071,8 @@ func handleReleaseHold(ormDB *gorm.DB) gin.HandlerFunc {
 			return
 		}
 
-		svcName := firstNonEmpty(claims.Svc, "portal")
-		actor := firstNonEmpty(claims.Username, claims.Svc)
+		svcName := firstNonEmpty(claims.EffectiveSvc(), "portal")
+		actor := firstNonEmpty(claims.Username, claims.EffectiveSvc())
 
 		res, err := releaseHold(c.Request.Context(), ormDB, releaseHoldParams{
 			IDOrNo:  c.Param("id"),
@@ -1096,18 +1105,22 @@ func handleReleaseHold(ormDB *gorm.DB) gin.HandlerFunc {
 func handleListHolds(ormDB *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := claimsOf(c)
+		if !canReadHolds(claims) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "svc-billing:read or svc-billing:hold scope required"})
+			return
+		}
 		q := ormDB.WithContext(c.Request.Context()).Model(&WalletHold{})
 
 		if claims.TenantId != 0 {
 			q = q.Where("tenant_id = ?", claims.TenantId)
-		} else if rawTID := strings.TrimSpace(c.Query("tenantId")); rawTID != "" {
+		} else if rawTID := strings.TrimSpace(c.Query("tenantId")); rawTID != "" && (claims.IsSuperAdmin() || claims.TokenType == "service") {
 			tid, err := strconv.Atoi(rawTID)
 			if err != nil || tid < 0 {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tenantId"})
 				return
 			}
 			q = q.Where("tenant_id = ?", tid)
-		} else if claims.Role != "admin" && claims.TokenType != "service" {
+		} else if !claims.IsSuperAdmin() && claims.TokenType != "service" {
 			q = q.Where("tenant_id = ?", claims.TenantId)
 		}
 
@@ -1139,6 +1152,10 @@ func handleListHolds(ormDB *gorm.DB) gin.HandlerFunc {
 func handleGetHold(ormDB *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := claimsOf(c)
+		if !canReadHolds(claims) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "svc-billing:read or svc-billing:hold scope required"})
+			return
+		}
 		h, err := findHoldByIDOrNo(ormDB.WithContext(c.Request.Context()), c.Param("id"), false)
 		if err != nil {
 			var apiErr *holdAPIError

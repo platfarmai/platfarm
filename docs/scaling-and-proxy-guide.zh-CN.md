@@ -82,3 +82,20 @@ docker compose --profile proxy up -d
    安装完成后点击 **`🔑 Web 终端交互登录`**，在浏览器内嵌的 `xterm.js` 终端中直接完成授权；终端上方会自动提取 OAuth 授权链接与 8 位设备码供一键打开或粘贴回车。
 4. **容器升级零丢失保障**：
    所有安装的二进制与订阅凭证均存储在独立命名卷 `pf-ai-cli-data (/data/cli)`。后续执行 `docker compose pull && docker compose up -d --build` 升级守护进程镜像时，**无需重新安装任何 CLI，也无需重新扫码登录**。
+
+
+---
+
+## 4. 全球分布式与异构网络双层互联体系（`pctl backbone` × `svc-edge`）
+
+针对跨境电商、全球多云混合部署以及受限内网算力接入，PlatFarm 提供**双层互补网络架构**（单机部署无需开启，零额外开销）：
+
+1. **层级一：自营全球多云高速骨干网（[`deploy/backbone/`](../deploy/backbone/README.md) + `pctl backbone`）**
+   - **定位**：连接自营的多地域云服务器（如「阿里云深圳 ↔ 香港/新加坡 CN2 中继跳板 ↔ AWS 美西/法兰克福」），满足跨境电商高并发下单、库存锁价与实时总线对吞吐和低抖动的硬性要求。
+   - **高速机制**：通过 `./tools/pctl/pctl backbone init && ./tools/pctl/pctl backbone render` 纯 Go 一键签发 X25519 + PSK 密钥对，同时输出：
+     - **内核态线速 WireGuard 配置（`wg0.conf`）**：`MTU=1380` 防跨云分片黑洞、支持 `via: hk-relay` 跨境中继跳板加速（仅路由 `10.200.0.0/24` 内部 VIP，绝不劫持 `0.0.0.0/0` 公网出口），彻底消除跨洋 TCP-over-TCP 队头阻塞；
+     - **抗运营商 UDP QoS 多协议专线（`compose.backbone.yml --profile multiprotocol`）**：当跨境直连遭遇严厉 UDP 限速时，一键切换带 KCP 弱网丢包补偿的 `TCP / WebSocket` 确定性专线（默认 `--disable-p2p` 禁用随机打洞扫描，零云安全中心告警）；
+     - **自动生成 `upstreams.env`**：粘贴至网关 `.env` 执行 `pctl sync && pctl reload`，Kong 即刻通过加密骨干 VIP 跨洋负载均衡微服务。
+2. **层级二：非自营/受限环境零 VPN 应用层连接器（官方插件 `svc-edge`，`/api/edge`）**
+   - **定位**：接入校园网实验室 GPU、家庭宽带、合作门店等**无公网 IP、封锁 UDP、不便开启 `NET_ADMIN` 特权或严禁暴露局域网**的边缘节点。
+   - **安全机制**：采用 Kubernetes Konnectivity 架构，边缘端通过单一标准 `HTTPS/WSS 443` 长连接主动连回自有网关，**不建虚拟网卡、零打洞扫描、仅允许调用边缘显式绑定的本机单服务端口（如 `--expose ollama=http://127.0.0.1:11434`）**，杜绝局域网横向渗透风险。

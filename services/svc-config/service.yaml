@@ -29,6 +29,30 @@ exposes:
     - { name: read, desc: 读取命名空间动态配置与版本变更 }
     - { name: write, desc: 发布或删除动态配置与加密密钥 }
 
+mcp_tools:
+  - name: config.list_items
+    desc: 查询指定命名空间下的动态配置项列表（敏感密钥默认脱敏）
+    route: GET /api/config/items
+    scope: read
+    input_schema:
+      type: object
+      properties:
+        namespace: { type: string }
+  - name: config.upsert_item
+    desc: 创建或更新动态配置项与加密密钥（高危变更操作，强制人工审批）
+    route: PUT /api/config/items/:namespace/:key
+    scope: write
+    approval_required: true
+    input_schema:
+      type: object
+      required: [namespace, key, value]
+      properties:
+        namespace: { type: string }
+        key: { type: string }
+        value: { type: string }
+        valType: { type: string }
+        encrypted: { type: boolean }
+
 runtime:
   port: 8080
   health: /healthz

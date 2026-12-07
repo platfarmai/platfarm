@@ -30,44 +30,65 @@ var client = &http.Client{
 func main() {
 	var failures []string
 
-	status, cb, err := followAuthorize("/api/oauth/mock/authorize")
-	if err != nil {
-		fmt.Println("FAIL:", err)
-		os.Exit(1)
+	pStatus, _ := getNoFollow("/api/oauth/providers")
+	if pStatus != 200 {
+		failures = append(failures, fmt.Sprintf("GET /api/oauth/providers 应 200，得到 %d", pStatus))
 	}
-	if status != 200 || cb["exchangeCode"] == nil {
-		fmt.Printf("FAIL: mock authorize/callback 流程失败 (%d) %v\n", status, cb)
-		os.Exit(1)
+	aNoTok, _ := getNoFollow("/api/oauth/admin/providers")
+	if aNoTok != 401 {
+		failures = append(failures, fmt.Sprintf("无 token 调管理接口应 401，得到 %d", aNoTok))
+	}
+	colonStatus, _ := postJSON("/api/oauth/exchange", map[string]string{"code": "ext:forged"})
+	if colonStatus != 400 {
+		failures = append(failures, fmt.Sprintf("冒号前缀兑换码应 400，得到 %d", colonStatus))
 	}
 
-	code := fmt.Sprint(cb["exchangeCode"])
-	status, tokens := postJSON("/api/oauth/exchange", map[string]string{"code": code})
-	if status != 200 || tokens["accessToken"] == nil {
-		failures = append(failures, fmt.Sprintf("兑换码换 token 失败 (%d)", status))
-	} else {
-		req, _ := http.NewRequest(http.MethodGet, gateway()+"/auth/me", nil)
-		req.Header.Set("Authorization", "Bearer "+fmt.Sprint(tokens["accessToken"]))
-		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	mockEnv := strings.ToLower(strings.TrimSpace(os.Getenv("OAUTH_DEV_MOCK")))
+	if mockEnv == "true" || mockEnv == "1" {
+		status, cb, err := followAuthorize("/api/oauth/mock/authorize")
 		if err != nil {
-			failures = append(failures, "me: "+err.Error())
+			fmt.Println("FAIL:", err)
+			os.Exit(1)
+		}
+		if status != 200 || cb["exchangeCode"] == nil {
+			fmt.Printf("FAIL: mock authorize/callback 流程失败 (%d) %v\n", status, cb)
+			os.Exit(1)
+		}
+
+		code := fmt.Sprint(cb["exchangeCode"])
+		status, tokens := postJSON("/api/oauth/exchange", map[string]string{"code": code})
+		if status != 200 || tokens["accessToken"] == nil {
+			failures = append(failures, fmt.Sprintf("兑换码换 token 失败 (%d)", status))
 		} else {
-			defer resp.Body.Close()
-			var me map[string]any
-			_ = json.NewDecoder(resp.Body).Decode(&me)
-			u := fmt.Sprint(me["username"])
-			if !strings.HasPrefix(u, "mock_") {
-				failures = append(failures, "外部身份用户名异常: "+u)
+			req, _ := http.NewRequest(http.MethodGet, gateway()+"/auth/me", nil)
+			req.Header.Set("Authorization", "Bearer "+fmt.Sprint(tokens["accessToken"]))
+			resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+			if err != nil {
+				failures = append(failures, "me: "+err.Error())
+			} else {
+				defer resp.Body.Close()
+				var me map[string]any
+				_ = json.NewDecoder(resp.Body).Decode(&me)
+				u := fmt.Sprint(me["username"])
+				if !strings.HasPrefix(u, "mock_") {
+					failures = append(failures, "外部身份用户名异常: "+u)
+				}
+			}
+			status, _ = postJSON("/api/oauth/exchange", map[string]string{"code": code})
+			if status != 401 {
+				failures = append(failures, fmt.Sprintf("兑换码复用应 401，得到 %d", status))
 			}
 		}
-		status, _ = postJSON("/api/oauth/exchange", map[string]string{"code": code})
-		if status != 401 {
-			failures = append(failures, fmt.Sprintf("兑换码复用应 401，得到 %d", status))
-		}
-	}
 
-	status, _ = getNoFollow("/api/oauth/mock/callback?code=x&state=forged")
-	if status != 401 {
-		failures = append(failures, fmt.Sprintf("伪造 state 应 401，得到 %d", status))
+		status, _ = getNoFollow("/api/oauth/mock/callback?code=x&state=forged")
+		if status != 401 {
+			failures = append(failures, fmt.Sprintf("伪造 state 应 401，得到 %d", status))
+		}
+	} else {
+		mStatus, _ := getNoFollow("/api/oauth/mock/authorize")
+		if mStatus != 404 {
+			failures = append(failures, fmt.Sprintf("未开启 OAUTH_DEV_MOCK 时 mock 渠道应 404，得到 %d", mStatus))
+		}
 	}
 
 	if len(failures) > 0 {

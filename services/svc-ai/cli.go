@@ -23,6 +23,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/platfarmai/sdk/go/pfauth"
+	"github.com/platfarmai/sdk/go/pfnet"
 	"github.com/platfarmai/sdk/go/pform"
 	"gorm.io/gorm"
 )
@@ -64,8 +66,63 @@ func cliWorkerToken() string {
 	return v
 }
 
+type cliCallerIdentity struct {
+	Caller     string
+	RawKeyName string
+	TenantID   int
+	Claims     *pfauth.Claims
+}
+
+func (id cliCallerIdentity) IsSuperAdmin() bool {
+	return id.Claims != nil && id.Claims.IsSuperAdmin()
+}
+
+var safeCliToolCanonical = map[string]string{
+	"read":      "Read",
+	"glob":      "Glob",
+	"grep":      "Grep",
+	"ls":        "LS",
+	"websearch": "WebSearch",
+	"webfetch":  "WebFetch",
+}
+
+func sanitizeNonAdminAllowedTools(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "Read,Glob,Grep,LS", nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(trimmed, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		canon, ok := safeCliToolCanonical[strings.ToLower(p)]
+		if !ok {
+			return "", fmt.Errorf("tool %q is not in safe CLI allowlist (Read,Glob,Grep,LS,WebSearch,WebFetch)", p)
+		}
+		if !seen[canon] {
+			seen[canon] = true
+			out = append(out, canon)
+		}
+	}
+	if len(out) == 0 {
+		return "Read,Glob,Grep,LS", nil
+	}
+	return strings.Join(out, ","), nil
+}
+
 // resolveGatewayCaller 同时兼容 pfk-* 虚拟 Key 与平台 JWT（access / service token）。
 func resolveGatewayCaller(c *gin.Context, db *gorm.DB) (callerName string, tenantID int, ok bool) {
+	id, ok := resolveCliCaller(c, db)
+	if id.RawKeyName != "" {
+		return id.RawKeyName, id.TenantID, ok
+	}
+	return id.Caller, id.TenantID, ok
+}
+
+func resolveCliCaller(c *gin.Context, db *gorm.DB) (cliCallerIdentity, bool) {
 	ctx := c.Request.Context()
 	plainKey := strings.TrimSpace(c.GetHeader("x-api-key"))
 	authHdr := strings.TrimSpace(c.GetHeader("Authorization"))
@@ -77,22 +134,22 @@ func resolveGatewayCaller(c *gin.Context, db *gorm.DB) (callerName string, tenan
 		vk, err := keyRepo.FirstWhere(ctx, "key_hash = ? AND enabled = ?", hashKey(plainKey), true)
 		if err != nil {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid api key"})
-			return "", 0, false
+			return cliCallerIdentity{}, false
 		}
 		now := time.Now()
 		_ = keyRepo.Updates(ctx, vk.ID, map[string]any{"last_used_at": now})
-		return vk.Name, 0, true
+		return cliCallerIdentity{Caller: "key:" + vk.Name, RawKeyName: vk.Name, TenantID: 0}, true
 	}
 
 	claims, err := resolveIdentity(c)
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "missing valid pfk-* key or platform token"})
-		return "", 0, false
+		return cliCallerIdentity{}, false
 	}
 	if claims.TokenType == "service" {
-		return "svc:" + claims.Svc, claims.TenantId, true
+		return cliCallerIdentity{Caller: "svc:" + claims.Svc, TenantID: claims.TenantId, Claims: claims}, true
 	}
-	return "user:" + claims.Username, claims.TenantId, true
+	return cliCallerIdentity{Caller: "user:" + claims.Username, TenantID: claims.TenantId, Claims: claims}, true
 }
 
 func emitAuditAsync(actor, action, target, detail string) {
@@ -373,10 +430,16 @@ func handleListCliRunners(db *gorm.DB) gin.HandlerFunc {
 
 func handleSubmitCliTask(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		caller, tenantID, ok := resolveGatewayCaller(c, db)
+		who, ok := resolveCliCaller(c, db)
 		if !ok {
 			return
 		}
+		canExecCli := who.IsSuperAdmin() || (who.Claims != nil && who.Claims.TokenType == "service" && who.Claims.HasScope("svc-ai:cli"))
+		if !canExecCli {
+			c.JSON(http.StatusForbidden, gin.H{"error": "platform superadmin or svc-ai:cli service scope required"})
+			return
+		}
+		caller, tenantID := who.Caller, who.TenantID
 		var in struct {
 			Runner         string         `json:"runner"`
 			Model          string         `json:"model"`
@@ -403,6 +466,23 @@ func handleSubmitCliTask(db *gorm.DB) gin.HandlerFunc {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "unsupported runner (supported: claude, codex, agy, grok)"})
 			return
 		}
+		if !who.IsSuperAdmin() {
+			cleanTools, terr := sanitizeNonAdminAllowedTools(in.AllowedTools)
+			if terr != nil {
+				c.JSON(http.StatusForbidden, gin.H{"error": terr.Error()})
+				return
+			}
+			in.AllowedTools = cleanTools
+		} else {
+			in.AllowedTools = strings.TrimSpace(in.AllowedTools)
+		}
+		in.WebhookURL = strings.TrimSpace(in.WebhookURL)
+		if in.WebhookURL != "" {
+			if werr := pfnet.ValidateExternalURL(in.WebhookURL); werr != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid webhookUrl: " + werr.Error()})
+				return
+			}
+		}
 
 		idem := strings.TrimSpace(in.IdempotencyKey)
 		if idem == "" {
@@ -411,6 +491,10 @@ func handleSubmitCliTask(db *gorm.DB) gin.HandlerFunc {
 		if idem != "" {
 			var existing CliTask
 			if err := db.WithContext(c.Request.Context()).Where("idempotency_key = ?", idem).First(&existing).Error; err == nil {
+				if !who.IsSuperAdmin() && (existing.TenantID != tenantID || existing.Caller != caller) {
+					c.JSON(http.StatusConflict, gin.H{"error": "idempotencyKey conflict"})
+					return
+				}
 				c.JSON(http.StatusOK, gin.H{
 					"id":           existing.ID,
 					"status":       existing.Status,
@@ -542,7 +626,7 @@ func dispatchCliTask(db *gorm.DB, taskID string, inputMap map[string]any, allowe
 		Model:        firstNonEmptyStr(task.Model, task.Runner),
 	}, 0, 0, http.StatusOK, time.Duration(out.DurationMs)*time.Millisecond)
 
-	if task.WebhookURL != "" && (strings.HasPrefix(task.WebhookURL, "http://") || strings.HasPrefix(task.WebhookURL, "https://")) {
+	if task.WebhookURL != "" && pfnet.ValidateExternalURL(task.WebhookURL) == nil {
 		cbPayload, _ := json.Marshal(map[string]any{
 			"id":         task.ID,
 			"status":     "done",
@@ -551,7 +635,7 @@ func dispatchCliTask(db *gorm.DB, taskID string, inputMap map[string]any, allowe
 			"outputJson": out.OutputJSON,
 			"durationMs": out.DurationMs,
 		})
-		cbCli := &http.Client{Timeout: 10 * time.Second}
+		cbCli := pfnet.NewSafeExternalClient(10 * time.Second)
 		if cbResp, cerr := cbCli.Post(task.WebhookURL, "application/json", bytes.NewReader(cbPayload)); cerr == nil {
 			_ = cbResp.Body.Close()
 		}
@@ -575,7 +659,7 @@ func finishCliTaskError(ctx context.Context, db *gorm.DB, task *CliTask, msg str
 
 func handleListCliTasks(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		caller, _, ok := resolveGatewayCaller(c, db)
+		who, ok := resolveCliCaller(c, db)
 		if !ok {
 			return
 		}
@@ -585,8 +669,8 @@ func handleListCliTasks(db *gorm.DB) gin.HandlerFunc {
 		}
 		var rows []CliTask
 		q := db.WithContext(c.Request.Context()).Order("created_at DESC").Limit(limit)
-		if !strings.HasPrefix(caller, "user:admin") {
-			q = q.Where("caller = ?", caller)
+		if !who.IsSuperAdmin() {
+			q = q.Where("tenant_id = ? AND caller = ?", who.TenantID, who.Caller)
 		}
 		_ = q.Find(&rows).Error
 		c.JSON(http.StatusOK, gin.H{"items": rows})
@@ -595,12 +679,17 @@ func handleListCliTasks(db *gorm.DB) gin.HandlerFunc {
 
 func handleGetCliTask(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if _, _, ok := resolveGatewayCaller(c, db); !ok {
+		who, ok := resolveCliCaller(c, db)
+		if !ok {
 			return
 		}
 		id := strings.TrimSpace(c.Param("id"))
 		var task CliTask
-		if err := db.WithContext(c.Request.Context()).Where("id = ?", id).First(&task).Error; err != nil {
+		q := db.WithContext(c.Request.Context()).Where("id = ?", id)
+		if !who.IsSuperAdmin() {
+			q = q.Where("tenant_id = ? AND caller = ?", who.TenantID, who.Caller)
+		}
+		if err := q.First(&task).Error; err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
 			return
 		}

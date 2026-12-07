@@ -86,14 +86,40 @@ func jwkOf(pub *rsa.PublicKey) map[string]string {
 	}
 }
 
-// extraJWKs 把轮换保留的旧公钥（jwks-extra/*.pub）一并公布，在途 token 仍可验。
-func extraJWKs() []map[string]string {
-	dir := filepath.Join(filepath.Dir(envOr("JWT_PRIVATE_KEY_FILE", "/keys/pf-auth.pem")), "jwks-extra")
+// extraPubDir 返回轮换旧公钥目录：优先读取 JWT_EXTRA_PUB_DIR，默认与 JWT_PRIVATE_KEY_FILE 同级的 jwks-extra。
+func extraPubDir() string {
+	if dir := strings.TrimSpace(os.Getenv("JWT_EXTRA_PUB_DIR")); dir != "" {
+		return dir
+	}
+	return filepath.Join(filepath.Dir(envOr("JWT_PRIVATE_KEY_FILE", "/keys/pf-auth.pem")), "jwks-extra")
+}
+
+func parseRSAPublicKeyPEM(raw []byte) *rsa.PublicKey {
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		return nil
+	}
+	if key, err := x509.ParsePKIXPublicKey(block.Bytes); err == nil {
+		if pub, ok := key.(*rsa.PublicKey); ok {
+			return pub
+		}
+	}
+	if pub, err := x509.ParsePKCS1PublicKey(block.Bytes); err == nil {
+		return pub
+	}
+	return nil
+}
+
+// loadExtraPubKeys 读取 jwks-extra/*.pub 中的 RSA 公钥，用于 JWKS 发布与轮换后长周期 refresh token 验签回退。
+func loadExtraPubKeys(dir string) []*rsa.PublicKey {
+	if dir == "" {
+		return nil
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
-	var out []map[string]string
+	var out []*rsa.PublicKey
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".pub") {
 			continue
@@ -102,18 +128,21 @@ func extraJWKs() []map[string]string {
 		if err != nil {
 			continue
 		}
-		block, _ := pem.Decode(raw)
-		if block == nil {
-			continue
+		if pub := parseRSAPublicKeyPEM(raw); pub != nil {
+			out = append(out, pub)
 		}
-		key, err := x509.ParsePKIXPublicKey(block.Bytes)
-		if err != nil {
-			continue
-		}
-		pub, ok := key.(*rsa.PublicKey)
-		if !ok {
-			continue
-		}
+	}
+	return out
+}
+
+// extraJWKs 把轮换保留的旧公钥（jwks-extra/*.pub）一并公布，在途 token 仍可验。
+func extraJWKs() []map[string]string {
+	pubs := loadExtraPubKeys(extraPubDir())
+	if len(pubs) == 0 {
+		return nil
+	}
+	out := make([]map[string]string, 0, len(pubs))
+	for _, pub := range pubs {
 		out = append(out, jwkOf(pub))
 	}
 	return out

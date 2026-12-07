@@ -260,3 +260,59 @@ func TestNotifyConsoleInertiaHTMLAndJSON(t *testing.T) {
 		t.Fatalf("expected retried notification status=pending attempts=0, got %+v", requeued)
 	}
 }
+
+func TestNotifySecurityHardeningAndRecipientFallback(t *testing.T) {
+	key, router := setupNotifyTestEnv(t)
+	t.Setenv("PF_ACCEPT_SERVICE_TOKENS", "*")
+	pfauth.Load()
+
+	// 1. Empty-auth console request MUST return 401
+	wAnon := httptest.NewRecorder()
+	router.ServeHTTP(wAnon, httptest.NewRequest(http.MethodGet, "/api/notify/console", nil))
+	if wAnon.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /api/notify/console, got %d", wAnon.Code)
+	}
+
+	// 2. Service token with svc-notify:send supports recipient fallback + tenantId override
+	svcTok, _ := jwt.NewWithClaims(jwt.SigningMethodRS256, pfauth.Claims{
+		TokenType: "service", Svc: "svc-desk", Scopes: []string{"svc-notify:send"},
+		RegisteredClaims: jwt.RegisteredClaims{Issuer: "pf-auth", ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))},
+	}).SignedString(key)
+
+	body, _ := json.Marshal(map[string]any{
+		"channel":   "email",
+		"recipient": "customer@example.com",
+		"subject":   "Ticket\r\nBcc: attacker@evil.com",
+		"body":      "Resolved",
+		"tenantId":  9,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/notify/send", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+svcTok)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("service send with recipient+tenantId failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 3. CRLF in recipient is rejected (400), and SSRF webhook is rejected (400)
+	badMail, _ := json.Marshal(map[string]any{"channel": "email", "to": "victim@example.com\r\nBcc: evil@example.com"})
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/notify/send", bytes.NewReader(badMail))
+	reqBad.Header.Set("Authorization", "Bearer "+svcTok)
+	reqBad.Header.Set("Content-Type", "application/json")
+	wBad := httptest.NewRecorder()
+	router.ServeHTTP(wBad, reqBad)
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on CRLF email recipient, got %d", wBad.Code)
+	}
+
+	ssrfHook, _ := json.Marshal(map[string]any{"channel": "webhook", "to": "http://169.254.169.254/latest/meta-data"})
+	reqSSRF := httptest.NewRequest(http.MethodPost, "/api/notify/send", bytes.NewReader(ssrfHook))
+	reqSSRF.Header.Set("Authorization", "Bearer "+svcTok)
+	reqSSRF.Header.Set("Content-Type", "application/json")
+	wSSRF := httptest.NewRecorder()
+	router.ServeHTTP(wSSRF, reqSSRF)
+	if wSSRF.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on SSRF webhook target, got %d", wSSRF.Code)
+	}
+}

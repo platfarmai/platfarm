@@ -43,6 +43,7 @@ runtime:
     - WECHAT_STUB
     - FEISHU_APP_ID
     - FEISHU_APP_SECRET
+    - OAUTH_DEV_MOCK
     - PF_REDIS_URL
 
 data:

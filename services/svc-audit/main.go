@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"embed"
 	"io/fs"
 	"log"
@@ -146,7 +147,8 @@ type eventInput struct {
 func handleInternalIngest(repo *pform.Repo[AuditEvent]) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		expected := strings.TrimSpace(os.Getenv("AUDIT_INTERNAL_TOKEN"))
-		if expected != "" && c.GetHeader("X-PF-Internal-Token") != expected {
+		got := strings.TrimSpace(c.GetHeader("X-PF-Internal-Token"))
+		if expected == "" || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
 			c.JSON(403, gin.H{"error": "invalid internal token"})
 			return
 		}
@@ -179,6 +181,13 @@ func handleInternalIngest(repo *pform.Repo[AuditEvent]) gin.HandlerFunc {
 func handleCreateEvent(repo *pform.Repo[AuditEvent]) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := claimsOf(c)
+		isScopedService := claims.TokenType == "service" && claims.HasScope("svc-audit:write")
+		isOBOWriter := claims.CallerSvc != "" && claims.HasScope("svc-audit:write")
+		if !isScopedService && !isOBOWriter && claims.Role != "admin" {
+			c.JSON(403, gin.H{"error": "audit write permission required"})
+			return
+		}
+
 		var in eventInput
 		if err := c.ShouldBindJSON(&in); err != nil || strings.TrimSpace(in.Action) == "" {
 			c.JSON(400, gin.H{"error": "action required"})
@@ -187,7 +196,8 @@ func handleCreateEvent(repo *pform.Repo[AuditEvent]) gin.HandlerFunc {
 		svcName := strings.TrimSpace(in.Service)
 		actor := strings.TrimSpace(in.Actor)
 		tid := claims.TenantId
-		if claims.TokenType == "service" {
+		switch {
+		case claims.TokenType == "service":
 			svcName = claims.Svc // 防止插件伪造其他服务的审计日志来源
 			if actor == "" {
 				actor = claims.Svc
@@ -195,14 +205,20 @@ func handleCreateEvent(repo *pform.Repo[AuditEvent]) gin.HandlerFunc {
 			if tid == 0 && in.TenantID > 0 {
 				tid = in.TenantID
 			}
-		} else {
-			if claims.Role != "admin" {
+		case isOBOWriter && claims.Role != "admin":
+			svcName = claims.CallerSvc
+			if actor == "" {
 				actor = claims.Username
-			} else if actor == "" {
+			}
+		default:
+			if actor == "" {
 				actor = claims.Username
 			}
 			if svcName == "" {
 				svcName = "portal"
+			}
+			if claims.IsSuperAdmin() && in.TenantID > 0 {
+				tid = in.TenantID
 			}
 		}
 
@@ -229,7 +245,7 @@ func queryAuditEvents(ctx context.Context, repo *pform.Repo[AuditEvent], claims 
 		limit = 200
 	}
 	rows, err := repo.All(ctx, func(q *gorm.DB) *gorm.DB {
-		if claims.TenantId != 0 {
+		if !claims.IsSuperAdmin() && !(claims.TokenType == "service" && claims.TenantId == 0) {
 			q = q.Where("tenant_id = ?", claims.TenantId)
 		}
 		switch {
@@ -285,6 +301,10 @@ func queryAuditEvents(ctx context.Context, repo *pform.Repo[AuditEvent], claims 
 func handleListEvents(repo *pform.Repo[AuditEvent]) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := claimsOf(c)
+		if claims.TokenType == "service" && !claims.HasScope("svc-audit:read") && !claims.HasScope("svc-audit:write") {
+			c.JSON(403, gin.H{"error": "missing scope svc-audit:read"})
+			return
+		}
 		limit, _ := strconv.Atoi(c.DefaultQuery("limit", "100"))
 		beforeID, _ := strconv.ParseInt(c.DefaultQuery("beforeId", "0"), 10, 64)
 		items, err := queryAuditEvents(

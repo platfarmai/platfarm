@@ -1,16 +1,19 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/platfarmai/sdk/go/pfnet"
 	"gorm.io/gorm"
 )
 
@@ -39,13 +42,67 @@ var (
 	providersMu sync.RWMutex
 	providers   = map[string]Provider{}
 
-	directClient = &http.Client{
-		Timeout:   15 * time.Second,
-		Transport: &http.Transport{Proxy: nil},
-	}
+	directClient         = newDirectSafeClient(15 * time.Second)
+	safeDefaultClient    = pfnet.NewSafeExternalClient(15 * time.Second)
 	proxyClients         sync.Map // proxyURL -> *http.Client
 	outboundHTTPOverride *http.Client
 )
+
+func newDirectSafeClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if os.Getenv("PFNET_ALLOW_LOCAL_TEST") == "1" || os.Getenv("PF_ALLOW_LOCAL_WEBHOOKS") == "1" {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			cleanHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+			if ip, perr := netip.ParseAddr(cleanHost); perr == nil {
+				if pfnet.IsBlockedIP(ip) {
+					return nil, fmt.Errorf("oauth: blocked non-public IP %s", ip.String())
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			}
+			if err := pfnet.ValidateExternalURL("https://" + cleanHost); err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", cleanHost)
+			if err != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("oauth: resolve %q failed: %v", cleanHost, err)
+			}
+			for _, ip := range ips {
+				if pfnet.IsBlockedIP(ip) {
+					return nil, fmt.Errorf("oauth: blocked non-public IP %s for %q", ip.String(), cleanHost)
+				}
+			}
+			var lastErr error
+			for _, ip := range ips {
+				conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+				if dErr == nil {
+					return conn, nil
+				}
+				lastErr = dErr
+			}
+			return nil, lastErr
+		},
+		TLSHandshakeTimeout: 10 * time.Second,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("oauth: stopped after 5 redirects")
+			}
+			return pfnet.ValidateExternalURL(req.URL.String())
+		},
+	}
+}
 
 func registerProvider(p Provider) {
 	providersMu.Lock()
@@ -53,9 +110,15 @@ func registerProvider(p Provider) {
 	providers[p.ID()] = p
 }
 
-// resolveProvider 优先从静态注册表（如 mock）查找，再从数据库动态加载已启用渠道。
+// resolveProvider 优先判断开发态 mock 开关，再查静态注册表与数据库动态渠道。
 func resolveProvider(db *gorm.DB, id string) (Provider, bool, error) {
 	cleanID := strings.ToLower(strings.TrimSpace(id))
+	if cleanID == "mock" {
+		if isDevMockEnabled() {
+			return newMockProvider(), true, nil
+		}
+		return nil, false, nil
+	}
 	providersMu.RLock()
 	staticP, ok := providers[cleanID]
 	providersMu.RUnlock()
@@ -83,8 +146,8 @@ func resolveProvider(db *gorm.DB, id string) (Provider, bool, error) {
 	return drv, true, nil
 }
 
-// oauthHTTPClient 智能出网分流：
-//   - direct 模式或国内微信/飞书/*.cn 及内网测试地址强制直连；
+// oauthHTTPClient 智能出网分流（全路径受 pfnet SSRF 与 DNS Rebinding 防护保护）：
+//   - direct 模式或国内微信/飞书/*.cn 强制直连（不走海外出网代理）；
 //   - proxy/auto 模式下海外 Google / Discord / GitHub 自动复用 PF_OUTBOUND_PROXY / HTTPS_PROXY。
 func oauthHTTPClient(targetURL, mode string) *http.Client {
 	if outboundHTTPOverride != nil {
@@ -99,30 +162,43 @@ func oauthHTTPClient(targetURL, mode string) *http.Client {
 	}
 	host := strings.ToLower(u.Hostname())
 	if !strings.EqualFold(mode, "proxy") {
-		if host == "" || host == "localhost" || strings.HasSuffix(host, ".cn") ||
+		if host == "" || strings.HasSuffix(host, ".cn") ||
 			strings.Contains(host, "weixin.qq.com") || strings.Contains(host, "feishu.cn") {
 			return directClient
 		}
-		if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate()) {
-			return directClient
-		}
 	}
-	for _, k := range []string{"PF_OUTBOUND_PROXY", "HTTPS_PROXY", "HTTP_PROXY"} {
+	if strings.TrimSpace(os.Getenv("PF_OUTBOUND_PROXY")) != "" {
+		return safeDefaultClient
+	}
+	for _, k := range []string{"HTTPS_PROXY", "HTTP_PROXY"} {
 		if raw := strings.TrimSpace(os.Getenv(k)); raw != "" {
 			if pu, perr := url.Parse(raw); perr == nil && pu.Hostname() != "" {
 				if cached, ok := proxyClients.Load(pu.String()); ok {
 					return cached.(*http.Client)
 				}
 				hc := &http.Client{
-					Timeout:   15 * time.Second,
-					Transport: &http.Transport{Proxy: http.ProxyURL(pu)},
+					Timeout: 15 * time.Second,
+					Transport: &http.Transport{
+						Proxy: func(req *http.Request) (*url.URL, error) {
+							if err := pfnet.ValidateExternalURL(req.URL.String()); err != nil {
+								return nil, err
+							}
+							return pu, nil
+						},
+					},
+					CheckRedirect: func(req *http.Request, via []*http.Request) error {
+						if len(via) >= 5 {
+							return errors.New("oauth: stopped after 5 redirects")
+						}
+						return pfnet.ValidateExternalURL(req.URL.String())
+					},
 				}
 				actual, _ := proxyClients.LoadOrStore(pu.String(), hc)
 				return actual.(*http.Client)
 			}
 		}
 	}
-	return directClient
+	return safeDefaultClient
 }
 
 func selfURL() string {

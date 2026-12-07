@@ -85,16 +85,16 @@ func (s *server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// adminActor 校验内网调用方（service token 白名单）+ 代持用户须平台 admin。
-// 返回 nil 表示放行，否则已写响应。
+// adminActor 校验内网调用方（service token 白名单）+ 代持用户须平台超管（Role=="admin" && TenantId==0）。
+// 非零租户管理员（TenantId>0）无权管理全局租户与开放平台 oauth_apps。
 func (s *server) adminActor(w http.ResponseWriter, r *http.Request) bool {
 	if _, err := s.bearerService(r, s.loginServices); err != nil {
 		writeErr(w, 401, err.Error())
 		return false
 	}
 	uc, err := s.parse(r.Header.Get("X-PF-User-Token"))
-	if err != nil || uc.TokenType != "access" || uc.Role != "admin" {
-		writeErr(w, 403, "platform admin required")
+	if err != nil || uc.TokenType != "access" || uc.Role != "admin" || uc.TenantId != 0 {
+		writeErr(w, 403, "platform superadmin required")
 		return false
 	}
 	return true

@@ -7,12 +7,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"log"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"path"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -55,6 +57,7 @@ type FileObject struct {
 	ID          int64     `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
 	OwnerID     int       `gorm:"column:owner_id;not null;index" json:"ownerId"`
 	TenantID    int       `gorm:"column:tenant_id;not null;default:0" json:"tenantId"`
+	UploaderSvc string    `gorm:"column:uploader_svc;not null;default:''" json:"uploaderSvc,omitempty"`
 	Visibility  string    `gorm:"column:visibility;not null;default:'private'" json:"visibility"`
 	Filename    string    `gorm:"column:filename;not null" json:"filename"`
 	Mime        string    `gorm:"column:mime;not null;default:''" json:"mime"`
@@ -69,14 +72,15 @@ func (FileObject) TableName() string {
 }
 
 type fileRow struct {
-	ID         int64  `json:"id"`
-	OwnerID    int    `json:"ownerId"`
-	TenantID   int    `json:"tenantId"`
-	Visibility string `json:"visibility"`
-	Filename   string `json:"filename"`
-	Mime       string `json:"mime"`
-	Size       int64  `json:"size"`
-	CreatedAt  string `json:"createdAt"`
+	ID          int64  `json:"id"`
+	OwnerID     int    `json:"ownerId"`
+	TenantID    int    `json:"tenantId"`
+	UploaderSvc string `json:"uploaderSvc,omitempty"`
+	Visibility  string `json:"visibility"`
+	Filename    string `json:"filename"`
+	Mime        string `json:"mime"`
+	Size        int64  `json:"size"`
+	CreatedAt   string `json:"createdAt"`
 }
 
 func (f FileObject) toRow() fileRow {
@@ -85,14 +89,15 @@ func (f FileObject) toRow() fileRow {
 		created = f.CreatedAt.UTC().Format(time.RFC3339)
 	}
 	return fileRow{
-		ID:         f.ID,
-		OwnerID:    f.OwnerID,
-		TenantID:   f.TenantID,
-		Visibility: f.Visibility,
-		Filename:   f.Filename,
-		Mime:       f.Mime,
-		Size:       f.Size,
-		CreatedAt:  created,
+		ID:          f.ID,
+		OwnerID:     f.OwnerID,
+		TenantID:    f.TenantID,
+		UploaderSvc: f.UploaderSvc,
+		Visibility:  f.Visibility,
+		Filename:    f.Filename,
+		Mime:        f.Mime,
+		Size:        f.Size,
+		CreatedAt:   created,
 	}
 }
 
@@ -208,14 +213,24 @@ func metricsMiddleware(service string) gin.HandlerFunc {
 // handleUploadURL 建元数据行 + 预签名 PUT（15min）；storage_key 归属前缀防越权覆盖。
 func handleUploadURL(c *gin.Context) {
 	claims := claimsOf(c)
+	if claims.TokenType == "service" && !claims.HasScope("svc-file:write") {
+		c.JSON(403, gin.H{"error": "svc-file:write scope required"})
+		return
+	}
 	var in struct {
 		Filename   string `json:"filename"`
 		Mime       string `json:"mime"`
 		Size       int64  `json:"size"`
 		Visibility string `json:"visibility"`
+		TenantID   *int   `json:"tenantId"`
 	}
-	if c.ShouldBindJSON(&in) != nil || in.Filename == "" {
+	if c.ShouldBindJSON(&in) != nil || strings.TrimSpace(in.Filename) == "" {
 		c.JSON(400, gin.H{"error": "filename required"})
+		return
+	}
+	cleanName := strings.NewReplacer("\r", "", "\n", "", "\x00", "", "\"", "_").Replace(path.Base(strings.ReplaceAll(strings.TrimSpace(in.Filename), "\\", "/")))
+	if cleanName == "" || cleanName == "." || cleanName == ".." {
+		c.JSON(400, gin.H{"error": "invalid filename"})
 		return
 	}
 	if in.Size < 0 || in.Size > maxSize {
@@ -229,16 +244,36 @@ func handleUploadURL(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "visibility must be private|public"})
 		return
 	}
-	key := "u" + strconv.Itoa(claims.UserId) + "/" + randomHex(16) + "_" + path.Base(in.Filename)
+	targetTenant := claims.TenantId
+	if in.TenantID != nil {
+		if *in.TenantID < 0 {
+			c.JSON(400, gin.H{"error": "invalid tenantId"})
+			return
+		}
+		if *in.TenantID != claims.TenantId {
+			if claims.IsSuperAdmin() || (claims.TokenType == "service" && claims.TenantId == 0) {
+				targetTenant = *in.TenantID
+			} else {
+				c.JSON(403, gin.H{"error": "cannot override tenantId"})
+				return
+			}
+		}
+	}
+	ownerPrefix := "u" + strconv.Itoa(claims.UserId)
+	if claims.TokenType == "service" && claims.UserId == 0 && claims.Svc != "" {
+		ownerPrefix = "s_" + claims.Svc
+	}
+	key := ownerPrefix + "/" + randomHex(16) + "_" + cleanName
 	token := ""
 	if in.Visibility == "public" {
 		token = randomHex(16) // 公开链接不可按自增 id 枚举
 	}
 	obj := &FileObject{
 		OwnerID:     claims.UserId,
-		TenantID:    claims.TenantId,
+		TenantID:    targetTenant,
+		UploaderSvc: claims.EffectiveSvc(),
 		Visibility:  in.Visibility,
-		Filename:    path.Base(in.Filename),
+		Filename:    cleanName,
 		Mime:        in.Mime,
 		Size:        in.Size,
 		StorageKey:  key,
@@ -282,30 +317,60 @@ func loadFile(c *gin.Context) (fileRow, string, bool) {
 	return obj.toRow(), obj.StorageKey, true
 }
 
-// sameTenant 多租户隔离参考（specs/022）：tenant 0 视为未分租户，不额外隔离；
-// 非 0 租户只能碰本租户的行。平台 admin 跨租户。
+// sameTenant 多租户强隔离：仅平台超级管理员（role=="admin" && tenantId==0）或未绑定特定租户的受控 service token 可跨租户；
+// 普通用户（含 tenantId==0）与租户管理员一律严格要求 f.TenantID == claims.TenantId。
 func sameTenant(f fileRow, claims *Claims) bool {
-	if claims.Role == "admin" || claims.TenantId == 0 || f.TenantID == 0 {
+	if claims == nil {
+		return false
+	}
+	if claims.IsSuperAdmin() {
+		return true
+	}
+	if claims.TokenType == "service" && claims.TenantId == 0 {
 		return true
 	}
 	return f.TenantID == claims.TenantId
 }
 
-// L3 归属判定（架构 §5）：private 仅 owner；admin 或授权 service token 放行；public 任意登录者可读。
+// L3 归属判定（架构 §5）：private 仅本人（userId>0）、同租户 admin、超管或携带 svc-file:read/write 的 service token。
 func canRead(f fileRow, claims *Claims) bool {
 	if !sameTenant(f, claims) {
 		return false
 	}
 	if claims.TokenType == "service" {
-		return true
+		return claims.HasScope("svc-file:read") || claims.HasScope("svc-file:write")
 	}
-	return f.Visibility == "public" || f.OwnerID == claims.UserId || claims.Role == "admin"
+	return f.Visibility == "public" || (claims.UserId > 0 && f.OwnerID == claims.UserId) || claims.Role == "admin"
 }
+
 func canWrite(f fileRow, claims *Claims) bool {
 	if !sameTenant(f, claims) {
 		return false
 	}
-	return f.OwnerID == claims.UserId || claims.Role == "admin"
+	if claims.IsSuperAdmin() {
+		return true
+	}
+	if claims.TokenType == "service" {
+		if !claims.HasScope("svc-file:write") {
+			return false
+		}
+		return f.UploaderSvc != "" && f.UploaderSvc == claims.Svc
+	}
+	if claims.Role == "admin" {
+		return true
+	}
+	return claims.UserId > 0 && f.OwnerID == claims.UserId
+}
+
+func safeContentDisposition(filename string) string {
+	clean := strings.NewReplacer("\r", "", "\n", "", "\x00", "", "\"", "_").Replace(strings.TrimSpace(filename))
+	if clean == "" {
+		clean = "download"
+	}
+	if formatted := mime.FormatMediaType("attachment", map[string]string{"filename": clean}); formatted != "" {
+		return formatted
+	}
+	return `attachment; filename="download"`
 }
 
 func handleDownloadURL(c *gin.Context) {
@@ -317,7 +382,7 @@ func handleDownloadURL(c *gin.Context) {
 		c.JSON(403, gin.H{"error": "forbidden"})
 		return
 	}
-	params := url.Values{"response-content-disposition": {`attachment; filename="` + f.Filename + `"`}}
+	params := url.Values{"response-content-disposition": {safeContentDisposition(f.Filename)}}
 	u, err := s3Sign.PresignedGetObject(c.Request.Context(), bucket, key, presignTTL, params)
 	if err != nil {
 		c.JSON(502, gin.H{"error": "presign failed"})
@@ -349,10 +414,18 @@ func handleDelete(c *gin.Context) {
 
 func handleMine(c *gin.Context) {
 	claims := claimsOf(c)
+	if claims.TokenType == "service" && !claims.HasScope("svc-file:read") && !claims.HasScope("svc-file:write") {
+		c.JSON(403, gin.H{"error": "svc-file:read scope required"})
+		return
+	}
 	objs, err := fileRepo.All(c.Request.Context(), func(q *gorm.DB) *gorm.DB {
-		q = q.Where("owner_id = ?", claims.UserId)
-		if claims.TenantId != 0 {
-			q = q.Where("(tenant_id = ? OR tenant_id = 0)", claims.TenantId)
+		if claims.TokenType == "service" {
+			q = q.Where("uploader_svc = ?", claims.Svc)
+			if claims.TenantId != 0 {
+				q = q.Where("tenant_id = ?", claims.TenantId)
+			}
+		} else {
+			q = q.Where("owner_id = ? AND tenant_id = ?", claims.UserId, claims.TenantId)
 		}
 		return q.Order("id DESC").Limit(200)
 	})

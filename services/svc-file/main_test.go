@@ -102,8 +102,8 @@ func TestPformMigrationsAndFileObjectRepo(t *testing.T) {
 	if err := ormDB.Raw("SELECT COUNT(1) FROM schema_migrations").Scan(&migCount).Error; err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if migCount != 2 {
-		t.Fatalf("expected 2 applied migrations, got %d", migCount)
+	if migCount != 3 {
+		t.Fatalf("expected 3 applied migrations, got %d", migCount)
 	}
 
 	// Create private & public FileObject rows
@@ -242,5 +242,59 @@ func TestHTTPUploadDownloadMineAndDelete(t *testing.T) {
 	router.ServeHTTP(wDelAlice, reqDelAlice)
 	if wDelAlice.Code != http.StatusOK {
 		t.Fatalf("Alice DELETE want 200, got %d: %s", wDelAlice.Code, wDelAlice.Body.String())
+	}
+
+	// 4. Security checks: tenant 0 normal user CANNOT read tenant 1 file, and service B CANNOT delete service A's file
+	t.Setenv("PF_ACCEPT_SERVICE_TOKENS", "*")
+	pfauth.Load()
+	u0Tok := signUserToken(t, key, 30, "zero", "user", 0)
+	svcATok, _ := jwt.NewWithClaims(jwt.SigningMethodRS256, pfauth.Claims{
+		TokenType: "service", Svc: "svc-io", Scopes: []string{"svc-file:write", "svc-file:read"},
+		RegisteredClaims: jwt.RegisteredClaims{Issuer: "pf-auth", ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))},
+	}).SignedString(key)
+	svcBTok, _ := jwt.NewWithClaims(jwt.SigningMethodRS256, pfauth.Claims{
+		TokenType: "service", Svc: "svc-other", Scopes: []string{"svc-file:write"},
+		RegisteredClaims: jwt.RegisteredClaims{Issuer: "pf-auth", ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))},
+	}).SignedString(key)
+
+	svcUpBody, _ := json.Marshal(map[string]any{"filename": "exp\"ort\r\n.csv", "size": 100, "tenantId": 1})
+	reqSvcUp := httptest.NewRequest(http.MethodPost, "/api/file/upload-url", bytes.NewReader(svcUpBody))
+	reqSvcUp.Header.Set("Authorization", "Bearer "+svcATok)
+	reqSvcUp.Header.Set("Content-Type", "application/json")
+	wSvcUp := httptest.NewRecorder()
+	router.ServeHTTP(wSvcUp, reqSvcUp)
+	if wSvcUp.Code != http.StatusOK {
+		t.Fatalf("service A upload failed: %d %s", wSvcUp.Code, wSvcUp.Body.String())
+	}
+	var svcUp struct {
+		FileID int64 `json:"fileId"`
+	}
+	_ = json.Unmarshal(wSvcUp.Body.Bytes(), &svcUp)
+
+	// Tenant 0 user gets 403 on tenant 1 file
+	reqU0 := httptest.NewRequest(http.MethodGet, "/api/file/"+strconv.FormatInt(svcUp.FileID, 10)+"/download-url", nil)
+	reqU0.Header.Set("Authorization", "Bearer "+u0Tok)
+	wU0 := httptest.NewRecorder()
+	router.ServeHTTP(wU0, reqU0)
+	if wU0.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when tenant 0 user accesses tenant 1 file, got %d", wU0.Code)
+	}
+
+	// Service B (UserId=0) CANNOT delete Service A's file
+	reqSvcBDel := httptest.NewRequest(http.MethodDelete, "/api/file/"+strconv.FormatInt(svcUp.FileID, 10), nil)
+	reqSvcBDel.Header.Set("Authorization", "Bearer "+svcBTok)
+	wSvcBDel := httptest.NewRecorder()
+	router.ServeHTTP(wSvcBDel, reqSvcBDel)
+	if wSvcBDel.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when service B deletes service A file, got %d", wSvcBDel.Code)
+	}
+
+	// Service A CAN delete its own file
+	reqSvcADel := httptest.NewRequest(http.MethodDelete, "/api/file/"+strconv.FormatInt(svcUp.FileID, 10), nil)
+	reqSvcADel.Header.Set("Authorization", "Bearer "+svcATok)
+	wSvcADel := httptest.NewRecorder()
+	router.ServeHTTP(wSvcADel, reqSvcADel)
+	if wSvcADel.Code != http.StatusOK {
+		t.Fatalf("expected 200 when service A deletes own file, got %d", wSvcADel.Code)
 	}
 }

@@ -291,6 +291,16 @@ func TestRepo_CRUD_Paginate_AndTransaction(t *testing.T) {
 			page3.Total, page3.CurrentPage, page3.PerPage, page3.LastPage, len(page3.Data))
 	}
 
+	// Paginate default perPage (<= 0 -> 20) and max cap (> 500 -> 500)
+	defPage, err := prodRepo.Paginate(ctx, 1, 0)
+	if err != nil || defPage.PerPage != 20 {
+		t.Fatalf("expected default PerPage=20 when <=0, got %+v err=%v", defPage, err)
+	}
+	capPage, err := prodRepo.Paginate(ctx, 1, 9999)
+	if err != nil || capPage.PerPage != 500 {
+		t.Fatalf("expected capped PerPage=500 when >500, got %+v err=%v", capPage, err)
+	}
+
 	// Delete & IsNotFound
 	if err := prodRepo.Delete(ctx, "prod-target-99"); err != nil {
 		t.Fatalf("Delete: %v", err)
@@ -368,6 +378,12 @@ func TestMigrateSQL_PostgresDDLAutoAdaptsOnSQLiteAndEnvDSN(t *testing.T) {
 	sp, boot := extractPostgresSearchPath(gotSchemaDSN)
 	if sp != "svc_oauth" || boot != "postgres://platfarm:pwd@postgres:5432/platfarm?sslmode=disable" {
 		t.Fatalf("unexpected extractPostgresSearchPath: sp=%q boot=%q", sp, boot)
+	}
+
+	kwDSN := AppendSearchPath("host=postgres user=platfarm dbname=platfarm sslmode=disable", "svc_billing")
+	kwSP, kwBoot := extractPostgresSearchPath(kwDSN)
+	if kwSP != "svc_billing" || kwBoot != "host=postgres user=platfarm dbname=platfarm sslmode=disable" {
+		t.Fatalf("unexpected keyword DSN extractPostgresSearchPath: sp=%q boot=%q", kwSP, kwBoot)
 	}
 
 	// Explicit dedicated DB override MUST win without forcing PF_DB_SCHEMA onto the dedicated DB

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/platfarmai/sdk/go/pfnet"
 	"github.com/platfarmai/sdk/go/pform"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -27,7 +28,7 @@ const (
 	notifyLeaseTTL = 2 * time.Minute
 )
 
-var webhookClient = &http.Client{Timeout: 10 * time.Second}
+var webhookClient = pfnet.NewSafeExternalClient(10 * time.Second)
 
 func deliveryWorker(ctx context.Context) {
 	for {
@@ -119,13 +120,18 @@ func deliverBatch(ctx context.Context) error {
 
 // sendEmail 标准库 net/smtp 直投（STARTTLS 自动协商）；SMTP_HOST 空 = dev 模式只记日志。
 func sendEmail(to, subject, body string) error {
+	if strings.ContainsAny(to, "\r\n\x00") {
+		return fmt.Errorf("invalid email recipient")
+	}
+	cleanTo := strings.TrimSpace(to)
+	cleanSubject := strings.NewReplacer("\r", " ", "\n", " ", "\x00", "").Replace(subject)
 	host := os.Getenv("SMTP_HOST")
 	if host == "" {
-		log.Printf("[dev-email] to=%s subject=%q len=%d", to, subject, len(body))
+		log.Printf("[dev-email] to=%s subject=%q len=%d", cleanTo, cleanSubject, len(body))
 		return nil
 	}
 	port := notifyEnvOr("SMTP_PORT", "587")
-	from := notifyEnvOr("SMTP_FROM", "noreply@platfarm.local")
+	from := strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(notifyEnvOr("SMTP_FROM", "noreply@platfarm.local"))
 	user := os.Getenv("SMTP_USER")
 	pass := os.Getenv("SMTP_PASS")
 
@@ -133,20 +139,23 @@ func sendEmail(to, subject, body string) error {
 	if user != "" {
 		auth = smtp.PlainAuth("", user, pass, host)
 	}
-	hdrSubject := mime.QEncoding.Encode("utf-8", subject)
+	hdrSubject := mime.QEncoding.Encode("utf-8", cleanSubject)
 	msg := strings.Join([]string{
 		"From: " + from,
-		"To: " + to,
+		"To: " + cleanTo,
 		"Subject: " + hdrSubject,
 		"MIME-Version: 1.0",
 		"Content-Type: text/plain; charset=utf-8",
 		"",
 		body,
 	}, "\r\n")
-	return smtp.SendMail(host+":"+port, auth, from, []string{to}, []byte(msg))
+	return smtp.SendMail(host+":"+port, auth, from, []string{cleanTo}, []byte(msg))
 }
 
 func sendWebhook(ctx context.Context, target, subject, body string) error {
+	if err := validateWebhook(target); err != nil {
+		return err
+	}
 	payload, _ := json.Marshal(map[string]string{"subject": subject, "body": body})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
 	if err != nil {

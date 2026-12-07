@@ -49,14 +49,17 @@ func requireUser(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
 	}
+	c.Set("claims", claims)
 	c.Set("role", claims.Role)
 	c.Set("username", claims.Username)
 	c.Next()
 }
 
 func requireAdmin(c *gin.Context) {
-	if c.GetString("role") != "admin" {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "需要 admin 角色"})
+	raw, _ := c.Get("claims")
+	claims, _ := raw.(*pfauth.Claims)
+	if claims == nil || !claims.IsSuperAdmin() {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "需要平台超级管理员权限"})
 	}
 }
 
@@ -213,7 +216,7 @@ func mountConsole(r *gin.Engine, inertia *pfinertia.Engine, ormDB *gorm.DB) {
 	renderConsole := func(c *gin.Context) {
 		claims, err := resolveIdentity(c)
 		authenticated := err == nil && claims != nil
-		isAdmin := authenticated && claims.Role == "admin"
+		isAdmin := authenticated && claims.IsSuperAdmin()
 
 		tab := strings.TrimSpace(c.DefaultQuery("tab", "providers"))
 		switch tab {

@@ -1,30 +1,8 @@
 package main
 
-import (
-	"fmt"
-	"net"
-	"net/url"
-	"strings"
-)
+import "github.com/platfarmai/sdk/go/pfnet"
 
-// 与 svc-jobs 同一条 SSRF 边界：通知 webhook 也从 core-net 发出。
-var blockedWebhookHosts = map[string]bool{
-	"localhost": true, "postgres": true, "redis": true, "plugin-pg": true,
-	"minio": true, "loki": true, "gateway": true, "grafana": true, "promtail": true,
-	"auth": true, "metadata.google.internal": true,
-}
-
+// 通知 webhook 统一走 pfnet 强校验（阻断私网/环回/元数据 IP、core-net 内部服务名及非标准数值 IP）。
 func validateWebhook(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("webhook must be an http(s) URL")
-	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" || blockedWebhookHosts[host] || strings.HasPrefix(host, "svc-") {
-		return fmt.Errorf("webhook host %q is not allowed", host)
-	}
-	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()) {
-		return fmt.Errorf("webhook must not target a raw IP address")
-	}
-	return nil
+	return pfnet.ValidateExternalURL(raw)
 }

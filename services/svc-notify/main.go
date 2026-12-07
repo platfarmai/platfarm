@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -193,13 +194,25 @@ func main() {
 
 func claimsOf(c *gin.Context) *Claims { return c.MustGet("claims").(*Claims) }
 
-// senderIdentity 发送权限：service token（网关外不可达 + 白名单）或 admin 用户。
+// senderIdentity 发送权限：携带 svc-notify:send scope 的 service/OBO 调用方或 admin 用户。
 func senderIdentity(claims *Claims) (string, bool) {
+	if claims == nil {
+		return "", false
+	}
 	if claims.TokenType == "service" {
-		return claims.Svc, true
+		if !claims.HasScope("svc-notify:send") {
+			return "", false
+		}
+		return "svc:" + claims.Svc, true
+	}
+	if claims.CallerSvc != "" && claims.HasScope("svc-notify:send") {
+		if claims.Username != "" {
+			return "user:" + claims.Username, true
+		}
+		return "svc:" + claims.CallerSvc, true
 	}
 	if claims.Role == "admin" {
-		return claims.Username, true
+		return "user:" + claims.Username, true
 	}
 	return "", false
 }
@@ -208,30 +221,63 @@ func handleSend(c *gin.Context) {
 	claims := claimsOf(c)
 	sender, ok := senderIdentity(claims)
 	if !ok {
-		c.JSON(403, gin.H{"error": "service token or admin required"})
+		c.JSON(403, gin.H{"error": "svc-notify:send scope or admin required"})
 		return
 	}
 	var in struct {
-		Channel string `json:"channel"`
-		To      string `json:"to"`
-		Subject string `json:"subject"`
-		Body    string `json:"body"`
+		Channel   string `json:"channel"`
+		To        string `json:"to"`
+		Recipient string `json:"recipient"`
+		Subject   string `json:"subject"`
+		Body      string `json:"body"`
+		TenantID  *int   `json:"tenantId"`
 	}
-	if c.ShouldBindJSON(&in) != nil || in.To == "" {
-		c.JSON(400, gin.H{"error": "channel and to required"})
+	if c.ShouldBindJSON(&in) != nil {
+		c.JSON(400, gin.H{"error": "invalid json"})
 		return
 	}
+	to := strings.TrimSpace(in.To)
+	if to == "" {
+		to = strings.TrimSpace(in.Recipient)
+	}
+	in.Channel = strings.TrimSpace(in.Channel)
+	if to == "" || in.Channel == "" {
+		c.JSON(400, gin.H{"error": "channel and to (or recipient) required"})
+		return
+	}
+	if strings.ContainsAny(to, "\r\n\x00") {
+		c.JSON(400, gin.H{"error": "recipient must not contain control characters"})
+		return
+	}
+	cleanSubject := strings.NewReplacer("\r", " ", "\n", " ", "\x00", "").Replace(in.Subject)
+
+	targetTenant := claims.TenantId
+	if in.TenantID != nil {
+		if *in.TenantID < 0 {
+			c.JSON(400, gin.H{"error": "invalid tenantId"})
+			return
+		}
+		if *in.TenantID != claims.TenantId {
+			if claims.IsSuperAdmin() || (claims.TokenType == "service" && claims.TenantId == 0) {
+				targetTenant = *in.TenantID
+			} else {
+				c.JSON(403, gin.H{"error": "cannot override tenantId"})
+				return
+			}
+		}
+	}
+
 	status := "pending"
 	switch in.Channel {
 	case "email":
 	case "webhook":
-		if err := validateWebhook(in.To); err != nil {
+		if err := validateWebhook(to); err != nil {
 			c.JSON(400, gin.H{"error": err.Error()})
 			return
 		}
 	case "inbox":
 		status = "unread"
-		if _, err := strconv.Atoi(in.To); err != nil {
+		if _, err := strconv.Atoi(to); err != nil {
 			c.JSON(400, gin.H{"error": "inbox recipient must be a userId"})
 			return
 		}
@@ -241,14 +287,14 @@ func handleSend(c *gin.Context) {
 	}
 	n := &Notification{
 		Channel:       in.Channel,
-		Recipient:     in.To,
-		Subject:       in.Subject,
+		Recipient:     to,
+		Subject:       cleanSubject,
 		Body:          in.Body,
 		Status:        status,
 		Attempts:      0,
 		NextAttemptAt: time.Now(),
 		CreatedBy:     sender,
-		TenantID:      claims.TenantId,
+		TenantID:      targetTenant,
 	}
 	if err := notifRepo.Create(c.Request.Context(), n); err != nil {
 		c.JSON(500, gin.H{"error": "insert failed"})
@@ -300,13 +346,13 @@ func handleMarkRead(c *gin.Context) {
 // handleOutbox admin 运维视图：最近投递记录与状态。
 func handleOutbox(c *gin.Context) {
 	claims := claimsOf(c)
-	if claims.Role != "admin" && claims.TokenType != "service" {
+	if claims.Role != "admin" && !(claims.TokenType == "service" && claims.HasScope("svc-notify:send")) {
 		c.JSON(403, gin.H{"error": "admin required"})
 		return
 	}
 	rows, err := notifRepo.All(c.Request.Context(), func(q *gorm.DB) *gorm.DB {
 		q = q.Where("channel IN ?", []string{"email", "webhook"})
-		if claims.TenantId != 0 {
+		if !claims.IsSuperAdmin() && !(claims.TokenType == "service" && claims.TenantId == 0) {
 			q = q.Where("tenant_id = ?", claims.TenantId)
 		}
 		return q.Order("id DESC").Limit(100)

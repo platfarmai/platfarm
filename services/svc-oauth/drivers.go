@@ -9,7 +9,31 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+
+	"github.com/platfarmai/sdk/go/pfnet"
 )
+
+const maxOAuthErrBytes = 512
+
+func truncateOAuthErr(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > maxOAuthErrBytes {
+		return s[:maxOAuthErrBytes] + "..."
+	}
+	return s
+}
+
+func validateOAuthEndpoints(providerID string, urls ...string) error {
+	for _, u := range urls {
+		if strings.TrimSpace(u) == "" {
+			continue
+		}
+		if err := pfnet.ValidateExternalURL(u); err != nil {
+			return fmt.Errorf("%s invalid endpoint URL: %w", providerID, err)
+		}
+	}
+	return nil
+}
 
 var oidcDiscoveryCache sync.Map // issuerURL -> oidcDiscoveryDoc
 
@@ -146,19 +170,25 @@ func (p *standardOAuth2Provider) ID() string { return p.id }
 
 func (p *standardOAuth2Provider) ensureEndpoints() error {
 	if p.authURL != "" && p.tokenURL != "" && p.userInfoURL != "" {
-		return nil
+		return validateOAuthEndpoints(p.id, p.authURL, p.tokenURL, p.userInfoURL)
 	}
 	if !p.isOIDC || p.issuerURL == "" {
 		return fmt.Errorf("%s: missing authUrl/tokenUrl/userInfoUrl", p.id)
+	}
+	if err := validateOAuthEndpoints(p.id, p.issuerURL); err != nil {
+		return err
 	}
 	if cached, ok := oidcDiscoveryCache.Load(p.issuerURL); ok {
 		doc := cached.(oidcDiscoveryDoc)
 		p.authURL = firstNonEmpty(p.authURL, doc.AuthorizationEndpoint)
 		p.tokenURL = firstNonEmpty(p.tokenURL, doc.TokenEndpoint)
 		p.userInfoURL = firstNonEmpty(p.userInfoURL, doc.UserinfoEndpoint)
-		return nil
+		return validateOAuthEndpoints(p.id, p.authURL, p.tokenURL, p.userInfoURL)
 	}
 	discURL := p.issuerURL + "/.well-known/openid-configuration"
+	if err := validateOAuthEndpoints(p.id, discURL); err != nil {
+		return err
+	}
 	resp, err := oauthHTTPClient(discURL, p.useProxy).Get(discURL)
 	if err != nil {
 		return fmt.Errorf("%s oidc discovery: %w", p.id, err)
@@ -171,13 +201,16 @@ func (p *standardOAuth2Provider) ensureEndpoints() error {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); err != nil {
 		return fmt.Errorf("%s oidc discovery decode: %w", p.id, err)
 	}
-	oidcDiscoveryCache.Store(p.issuerURL, doc)
 	p.authURL = firstNonEmpty(p.authURL, doc.AuthorizationEndpoint)
 	p.tokenURL = firstNonEmpty(p.tokenURL, doc.TokenEndpoint)
 	p.userInfoURL = firstNonEmpty(p.userInfoURL, doc.UserinfoEndpoint)
 	if p.authURL == "" || p.tokenURL == "" || p.userInfoURL == "" {
 		return fmt.Errorf("%s: incomplete oidc discovery document", p.id)
 	}
+	if err := validateOAuthEndpoints(p.id, p.authURL, p.tokenURL, p.userInfoURL); err != nil {
+		return err
+	}
+	oidcDiscoveryCache.Store(p.issuerURL, doc)
 	return nil
 }
 
@@ -270,7 +303,7 @@ func (p *standardOAuth2Provider) Callback(code string) (*ExternalProfile, error)
 		return nil, fmt.Errorf("%s token decode (HTTP %d): %w", p.id, resp.StatusCode, err)
 	}
 	if tok.Error != "" {
-		return nil, fmt.Errorf("%s token error: %s (%s)", p.id, tok.Error, tok.ErrorDesc)
+		return nil, fmt.Errorf("%s token error: %s (%s)", p.id, truncateOAuthErr(tok.Error), truncateOAuthErr(tok.ErrorDesc))
 	}
 	accessToken := strings.TrimSpace(tok.AccessToken)
 	if accessToken == "" && tok.Data != nil {
@@ -296,7 +329,7 @@ func (p *standardOAuth2Provider) Callback(code string) (*ExternalProfile, error)
 		return nil, fmt.Errorf("%s userinfo read: %w", p.id, err)
 	}
 	if uresp.StatusCode >= 300 {
-		return nil, fmt.Errorf("%s userinfo HTTP %d: %s", p.id, uresp.StatusCode, string(rawUser))
+		return nil, fmt.Errorf("%s userinfo HTTP %d: %s", p.id, uresp.StatusCode, truncateOAuthErr(string(rawUser)))
 	}
 	var doc map[string]any
 	if err := json.Unmarshal(rawUser, &doc); err != nil {
@@ -363,6 +396,9 @@ func (p *feishuProvider) Start(state string) (string, error) {
 	if p.appID == "" || p.appSecret == "" {
 		return "", misconfig(p.id)
 	}
+	if err := validateOAuthEndpoints(p.id, p.authURL, p.tokenURL, p.userURL); err != nil {
+		return "", err
+	}
 	q := url.Values{
 		"client_id":     {p.appID},
 		"app_id":        {p.appID},
@@ -379,6 +415,9 @@ func (p *feishuProvider) Start(state string) (string, error) {
 func (p *feishuProvider) Callback(code string) (*ExternalProfile, error) {
 	if p.appID == "" || p.appSecret == "" {
 		return nil, misconfig(p.id)
+	}
+	if err := validateOAuthEndpoints(p.id, p.authURL, p.tokenURL, p.userURL); err != nil {
+		return nil, err
 	}
 	payload, _ := json.Marshal(map[string]string{
 		"grant_type":    "authorization_code",
@@ -407,7 +446,7 @@ func (p *feishuProvider) Callback(code string) (*ExternalProfile, error) {
 		return nil, fmt.Errorf("feishu token decode: %w", err)
 	}
 	if tok.Code != 0 || tok.AccessToken == "" {
-		return nil, fmt.Errorf("feishu token error code=%d msg=%s %s", tok.Code, tok.Msg, tok.ErrDesc)
+		return nil, fmt.Errorf("feishu token error code=%d msg=%s %s", tok.Code, truncateOAuthErr(tok.Msg), truncateOAuthErr(tok.ErrDesc))
 	}
 
 	ureq, _ := http.NewRequest(http.MethodGet, p.userURL, nil)
@@ -433,7 +472,7 @@ func (p *feishuProvider) Callback(code string) (*ExternalProfile, error) {
 	}
 	sub := firstNonEmpty(u.Data.UnionID, u.Data.OpenID)
 	if u.Code != 0 || sub == "" {
-		return nil, fmt.Errorf("feishu userinfo code=%d msg=%s", u.Code, u.Msg)
+		return nil, fmt.Errorf("feishu userinfo code=%d msg=%s", u.Code, truncateOAuthErr(u.Msg))
 	}
 	return &ExternalProfile{
 		Provider:    p.id,

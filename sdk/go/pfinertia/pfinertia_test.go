@@ -194,18 +194,19 @@ func TestInertiaVisit_JSONAndVersionMismatch409(t *testing.T) {
 		t.Fatalf("shared dynamic prop missing: %+v", page.Props)
 	}
 
-	// 2. Stale X-Inertia-Version on GET -> 409 Conflict + X-Inertia-Location
+	// 2. Stale X-Inertia-Version on GET -> 409 Conflict + relative X-Inertia-Location (blocks X-Forwarded-Host open redirect!)
 	reqStale := httptest.NewRequest(http.MethodGet, "http://console.local/admin/products?page=2", nil)
 	reqStale.Header.Set(HeaderInertia, "true")
 	reqStale.Header.Set(HeaderVersion, "v1.0.0")
+	reqStale.Header.Set("X-Forwarded-Host", "evil.attacker.example")
 	wStale := httptest.NewRecorder()
 	r.ServeHTTP(wStale, reqStale)
 
 	if wStale.Code != http.StatusConflict {
 		t.Fatalf("want 409 Conflict on version mismatch, got %d", wStale.Code)
 	}
-	if loc := wStale.Header().Get(HeaderLocation); loc != "http://console.local/admin/products?page=2" {
-		t.Fatalf("want X-Inertia-Location full URL, got %q", loc)
+	if loc := wStale.Header().Get(HeaderLocation); loc != "/admin/products?page=2" {
+		t.Fatalf("want relative X-Inertia-Location '/admin/products?page=2', got %q", loc)
 	}
 }
 
@@ -382,5 +383,62 @@ func TestMountConsoleHandlesBothSlashAndNoSlash(t *testing.T) {
 		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "/platform/ui/v1/pf-ui.js") {
 			t.Fatalf("GET %s failed: status=%d body=%s", u, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestMiddleware_CookieCSRFAndSecureFlashCookie(t *testing.T) {
+	eng := newTestEngine("v1")
+	r := gin.New()
+	grp := eng.ConsoleGroup(r)
+	grp.POST("/save", func(c *gin.Context) {
+		eng.SetFlash(c, "success", "Saved")
+		eng.Redirect(c, "/admin")
+	})
+
+	// 1. Cross-site Sec-Fetch-Site with pf_access cookie and no Authorization -> 403
+	reqCrossSite := httptest.NewRequest(http.MethodPost, "http://console.local/admin/save", nil)
+	reqCrossSite.AddCookie(&http.Cookie{Name: "pf_access", Value: "cookie-jwt"})
+	reqCrossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+	wCS := httptest.NewRecorder()
+	r.ServeHTTP(wCS, reqCrossSite)
+	if wCS.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on Sec-Fetch-Site=cross-site cookie mutation, got %d", wCS.Code)
+	}
+
+	// 2. Mismatched Origin header with pf_access cookie -> 403
+	reqBadOrigin := httptest.NewRequest(http.MethodPost, "http://console.local/admin/save", nil)
+	reqBadOrigin.AddCookie(&http.Cookie{Name: "pf_access", Value: "cookie-jwt"})
+	reqBadOrigin.Header.Set("Origin", "https://evil.example")
+	wBO := httptest.NewRecorder()
+	r.ServeHTTP(wBO, reqBadOrigin)
+	if wBO.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on mismatched Origin cookie mutation, got %d", wBO.Code)
+	}
+
+	// 3. Matching Origin + X-Forwarded-Proto: https -> 303 + Secure flash cookie
+	reqSameOrigin := httptest.NewRequest(http.MethodPost, "http://svc-cms:8080/admin/save", nil)
+	reqSameOrigin.AddCookie(&http.Cookie{Name: "pf_access", Value: "cookie-jwt"})
+	reqSameOrigin.Header.Set("X-Forwarded-Host", "console.platfarm.io")
+	reqSameOrigin.Header.Set("X-Forwarded-Proto", "https")
+	reqSameOrigin.Header.Set("Origin", "https://console.platfarm.io")
+	wOK := httptest.NewRecorder()
+	r.ServeHTTP(wOK, reqSameOrigin)
+	if wOK.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 for valid same-origin cookie mutation, got %d", wOK.Code)
+	}
+	cookies := wOK.Result().Cookies()
+	if len(cookies) != 1 || !cookies[0].Secure {
+		t.Fatalf("expected Secure=true flash cookie behind X-Forwarded-Proto=https, got %+v", cookies)
+	}
+
+	// 4. Explicit Authorization Bearer bypasses browser cookie CSRF guard
+	reqBearer := httptest.NewRequest(http.MethodPost, "http://console.local/admin/save", nil)
+	reqBearer.AddCookie(&http.Cookie{Name: "pf_access", Value: "cookie-jwt"})
+	reqBearer.Header.Set("Authorization", "Bearer api-jwt")
+	reqBearer.Header.Set("Origin", "https://app.external.io")
+	wBearer := httptest.NewRecorder()
+	r.ServeHTTP(wBearer, reqBearer)
+	if wBearer.Code != http.StatusSeeOther {
+		t.Fatalf("expected Authorization Bearer request to pass, got %d", wBearer.Code)
 	}
 }

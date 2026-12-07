@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/hex"
 	"errors"
 	"net/http"
@@ -43,7 +44,10 @@ func newTokenID() string {
 }
 
 func baseClaims(tokenType string, ttl time.Duration) Claims {
-	now := time.Now()
+	return baseClaimsAt(time.Now(), tokenType, ttl)
+}
+
+func baseClaimsAt(now time.Time, tokenType string, ttl time.Duration) Claims {
 	return Claims{
 		TokenId:   newTokenID(),
 		TokenType: tokenType,
@@ -57,14 +61,22 @@ func baseClaims(tokenType string, ttl time.Duration) Claims {
 
 // signUser 签发用户 token（RS256，kid 进 header 供 JWKS 轮换）。
 func (s *server) signUser(u user, tokenType string, ttl time.Duration) (string, *Claims, error) {
-	c := baseClaims(tokenType, ttl)
+	now := time.Now()
+	if u.ID != 0 {
+		if cutoff := s.userKilledBefore(u.ID); !cutoff.IsZero() && now.Before(cutoff) {
+			now = cutoff
+		}
+	}
+	c := baseClaimsAt(now, tokenType, ttl)
 	c.ClientType = "web"
 	c.UserId = u.ID
 	c.Username = u.Username
 	c.Role = u.Role
 	c.TenantId = u.TenantID // 多租户激活（specs/022）：0 = 未分配/单租户
 	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, &c)
-	tok.Header["kid"] = keyIDOf(&s.key.PublicKey)
+	if s.key != nil {
+		tok.Header["kid"] = keyIDOf(&s.key.PublicKey)
+	}
 	signed, err := tok.SignedString(s.key)
 	return signed, &c, err
 }
@@ -75,7 +87,9 @@ func (s *server) signService(svc string, scopes []string) (string, error) {
 	c.Svc = svc
 	c.Scopes = scopes
 	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, &c)
-	tok.Header["kid"] = keyIDOf(&s.key.PublicKey)
+	if s.key != nil {
+		tok.Header["kid"] = keyIDOf(&s.key.PublicKey)
+	}
 	return tok.SignedString(s.key)
 }
 
@@ -85,25 +99,93 @@ func (s *server) signApp(appKey string, scopes []string) (string, error) {
 	c.AppKey = appKey
 	c.Scopes = scopes
 	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, &c)
-	tok.Header["kid"] = keyIDOf(&s.key.PublicKey)
+	if s.key != nil {
+		tok.Header["kid"] = keyIDOf(&s.key.PublicKey)
+	}
 	return tok.SignedString(s.key)
 }
 
-func (s *server) parse(tokenString string) (*Claims, error) {
+func verifyTokenWithKey(tokenString string, pub *rsa.PublicKey) (*Claims, string, bool) {
+	if pub == nil {
+		return nil, "", false
+	}
 	claims := &Claims{}
+	var tokenKID string
 	tok, err := jwt.ParseWithClaims(tokenString, claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodRSA); !ok {
 			return nil, errors.New("unexpected signing method")
 		}
-		return &s.key.PublicKey, nil
+		if kid, ok := t.Header["kid"].(string); ok {
+			tokenKID = kid
+		}
+		return pub, nil
 	}, jwt.WithIssuer(issuer))
 	if err != nil || !tok.Valid {
+		return nil, tokenKID, false
+	}
+	return claims, tokenKID, true
+}
+
+func (s *server) fallbackPublicKeys() []*rsa.PublicKey {
+	seen := map[string]bool{}
+	if s.key != nil {
+		seen[keyIDOf(&s.key.PublicKey)] = true
+	}
+	var out []*rsa.PublicKey
+	add := func(list []*rsa.PublicKey) {
+		for _, pk := range list {
+			if pk == nil {
+				continue
+			}
+			kid := keyIDOf(pk)
+			if !seen[kid] {
+				seen[kid] = true
+				out = append(out, pk)
+			}
+		}
+	}
+	add(s.extraPubs)
+	add(loadExtraPubKeys(extraPubDir()))
+	return out
+}
+
+func (s *server) parse(tokenString string) (*Claims, error) {
+	var claims *Claims
+	var tokenKID string
+	var ok bool
+	if s.key != nil {
+		claims, tokenKID, ok = verifyTokenWithKey(tokenString, &s.key.PublicKey)
+	}
+	if !ok {
+		extras := s.fallbackPublicKeys()
+		if tokenKID != "" {
+			for _, pk := range extras {
+				if keyIDOf(pk) == tokenKID {
+					if c, _, matched := verifyTokenWithKey(tokenString, pk); matched {
+						claims = c
+						ok = true
+						break
+					}
+				}
+			}
+		}
+		if !ok {
+			for _, pk := range extras {
+				if c, _, matched := verifyTokenWithKey(tokenString, pk); matched {
+					claims = c
+					ok = true
+					break
+				}
+			}
+		}
+	}
+	if !ok || claims == nil {
 		return nil, errors.New("invalid token")
 	}
 	if s.isRevoked(claims.TokenId) {
 		return nil, errors.New("token revoked")
 	}
-	// 用户级吊销（specs/011）：禁用/改密后，此刻之前签发的用户 token 作废。
+	// 用户级吊销（specs/011）：禁用/改密后，截止时间之前签发的用户 token 作废。
 	if claims.UserId != 0 && claims.IssuedAt != nil {
 		if cutoff := s.userKilledBefore(claims.UserId); !cutoff.IsZero() &&
 			claims.IssuedAt.Time.Before(cutoff) {

@@ -38,8 +38,8 @@ func requireAdmin(c *gin.Context) (*Claims, bool) {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 		return nil, false
 	}
-	if claims.Role != "admin" {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin role required"})
+	if !claims.IsSuperAdmin() {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "platform superadmin required"})
 		return nil, false
 	}
 	return claims, true

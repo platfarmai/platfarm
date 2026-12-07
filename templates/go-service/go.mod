@@ -8,11 +8,13 @@ require (
 )
 
 // 平台第一方 Go SDK（pctl new / pctl sync 自动将 sdk/go/* 同步至 ./sdk/*）：
-//   - github.com/platfarmai/sdk/go/pfauth    JWT 验签与 OBO 身份提取
-//   - github.com/platfarmai/sdk/go/pform     GORM ORM + SQL/AutoMigrate 双轨迁移 + Repo[T] 泛型仓储
-//   - github.com/platfarmai/sdk/go/pfinertia Gin + Inertia.js v1/v2 管理后台服务端适配器
 replace (
 	github.com/platfarmai/sdk/go/pfauth => ./sdk/pfauth
-	github.com/platfarmai/sdk/go/pform => ./sdk/pform
+	github.com/platfarmai/sdk/go/pfclient => ./sdk/pfclient
+	github.com/platfarmai/sdk/go/pfcrypto => ./sdk/pfcrypto
 	github.com/platfarmai/sdk/go/pfinertia => ./sdk/pfinertia
+	github.com/platfarmai/sdk/go/pform => ./sdk/pform
+	github.com/platfarmai/sdk/go/pfnet => ./sdk/pfnet
+	platfarm/sdk/go/metrics => ./sdk/metrics
+	platfarm/sdk/go/otelx => ./sdk/otelx
 )

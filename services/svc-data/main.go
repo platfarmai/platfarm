@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -35,18 +36,18 @@ func decode(token string) (*Claims, error) {
 	return pfauth.Verify(token)
 }
 
-// identity 六步约定 + OBO：唯一实现委托 sdk/go/pfauth。
+// identity 六步约定 + OBO：唯一实现委托 sdk/go/pfauth（兼容同源 pf_access Cookie）。
 func identity(c *gin.Context) (*Claims, error) {
-	return pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
+	authHeader := c.GetHeader("Authorization")
+	if authHeader == "" {
+		if ck, err := c.Cookie("pf_access"); err == nil && strings.TrimSpace(ck) != "" {
+			authHeader = "Bearer " + strings.TrimSpace(ck)
+		}
+	}
+	return pfauth.Identity(authHeader, c.GetHeader("X-PF-User-Token"))
 }
 
-func main() {
-	mustLoadPub()
-	mustInitDB()
-	defer closeDB()
-	mustInitSecret()
-
-	gin.SetMode(gin.ReleaseMode)
+func buildRouter() *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery())
 
@@ -55,9 +56,10 @@ func main() {
 	// 上游分发：通用筛选查询（app token + data.records.read，见 query.go）
 	r.GET(mount+"/records", handleRecords)
 	r.GET(mount+"/stats", handleStats)
-	// 管理面：数据集/规则运行时编辑（admin，见 admin.go）+ 内嵌控制台
+	// 管理面：数据集/规则运行时编辑（superadmin，见 admin.go）+ 内嵌控制台
 	registerAdminRoutes(r)
-	// 管理页是给人看的 UI，不挂在 /api 下
+	r.GET(mount+"/console", handleConsole)
+	r.GET(mount+"/console/", handleConsole)
 	r.GET("/data/console", handleConsole)
 
 	r.GET(mount+"/public/ping", func(c *gin.Context) {
@@ -84,6 +86,17 @@ func main() {
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
+	return r
+}
+
+func main() {
+	mustLoadPub()
+	mustInitDB()
+	defer closeDB()
+	mustInitSecret()
+
+	gin.SetMode(gin.ReleaseMode)
+	r := buildRouter()
 
 	srv := &http.Server{Addr: ":8080", Handler: r}
 	go func() {

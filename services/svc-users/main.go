@@ -93,10 +93,10 @@ func newRouter(ac *authClient, ormDB *gorm.DB) (*gin.Engine, *pfinertia.Engine) 
 		return "/internal/auth/users"
 	}))
 	api.PATCH("/:id", proxyBody(ac, inertia, http.MethodPatch, "用户信息已更新", false, func(c *gin.Context) string {
-		return "/internal/auth/users/" + c.Param("id")
+		return "/internal/auth/users/" + url.PathEscape(c.Param("id"))
 	}))
 	api.POST("/:id/reset-password", proxyBody(ac, inertia, http.MethodPost, "密码已重置", true, func(c *gin.Context) string {
-		return "/internal/auth/users/" + c.Param("id") + "/reset-password"
+		return "/internal/auth/users/" + url.PathEscape(c.Param("id")) + "/reset-password"
 	}))
 
 	return r, inertia

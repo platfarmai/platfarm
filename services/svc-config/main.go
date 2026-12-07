@@ -306,6 +306,13 @@ func (st *configState) queryNamespace(ctx context.Context, tenantID int, namespa
 
 // ── REST 与热更新监听端点 ────────────────────────────────────
 
+func canReadServiceScope(claims *Claims) bool {
+	if claims == nil {
+		return false
+	}
+	return claims.HasScope("svc-config:read") || claims.HasScope("svc-config:write")
+}
+
 func canWriteConfig(claims *Claims) bool {
 	if claims == nil {
 		return false
@@ -313,14 +320,61 @@ func canWriteConfig(claims *Claims) bool {
 	if claims.Role == "admin" {
 		return true
 	}
-	if claims.TokenType == "service" {
-		for _, s := range claims.Scopes {
-			if s == "svc-config" || s == "svc-config:write" {
-				return true
-			}
-		}
+	if claims.TokenType == "service" || claims.CallerSvc != "" {
+		return claims.HasScope("svc-config:write")
 	}
 	return false
+}
+
+func canRevealSecrets(claims *Claims, targetTenant int) bool {
+	if claims == nil {
+		return false
+	}
+	if claims.TokenType == "service" {
+		return canReadServiceScope(claims) && (claims.TenantId == 0 || claims.TenantId == targetTenant)
+	}
+	if claims.CallerSvc != "" && canReadServiceScope(claims) {
+		return claims.IsSuperAdmin() || claims.TenantId == targetTenant
+	}
+	if claims.Role == "admin" && (claims.TenantId == 0 || claims.TenantId == targetTenant) {
+		return true
+	}
+	return false
+}
+
+func resolveItemsTenant(c *gin.Context, claims *Claims, needWrite bool) (int, bool) {
+	if claims == nil {
+		c.JSON(401, gin.H{"error": "authentication required"})
+		return 0, false
+	}
+	if claims.TokenType == "service" {
+		if needWrite && !claims.HasScope("svc-config:write") {
+			c.JSON(403, gin.H{"error": "svc-config:write scope required"})
+			return 0, false
+		}
+		if !needWrite && !canReadServiceScope(claims) {
+			c.JSON(403, gin.H{"error": "svc-config:read scope required"})
+			return 0, false
+		}
+	}
+	raw := strings.TrimSpace(firstNonEmpty(c.Query("tenantId"), c.Query("tenant")))
+	if raw == "" {
+		return claims.TenantId, true
+	}
+	tid, err := strconv.Atoi(raw)
+	if err != nil || tid < 0 {
+		c.JSON(400, gin.H{"error": "invalid tenantId"})
+		return 0, false
+	}
+	if tid == claims.TenantId {
+		return tid, true
+	}
+	canOverride := claims.IsSuperAdmin() || (claims.TokenType == "service" && claims.TenantId == 0)
+	if !canOverride {
+		c.JSON(403, gin.H{"error": "cannot override tenantId"})
+		return 0, false
+	}
+	return tid, true
 }
 
 func actorName(claims *Claims) string {
@@ -330,15 +384,24 @@ func actorName(claims *Claims) string {
 	if claims.Username != "" {
 		return claims.Username
 	}
-	return claims.Svc
+	return claims.EffectiveSvc()
 }
 
 func (st *configState) handleListItems() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := claimsOf(c)
+		tid, ok := resolveItemsTenant(c, claims, false)
+		if !ok {
+			return
+		}
 		ns := strings.TrimSpace(c.Query("namespace"))
-		reveal := claims.TokenType == "service" || (claims.Role == "admin" && c.Query("reveal") == "1")
-		items, ver, err := st.queryNamespace(c.Request.Context(), claims.TenantId, ns, reveal)
+		reveal := false
+		if claims.TokenType == "service" {
+			reveal = canRevealSecrets(claims, tid)
+		} else if c.Query("reveal") == "1" {
+			reveal = canRevealSecrets(claims, tid)
+		}
+		items, ver, err := st.queryNamespace(c.Request.Context(), tid, ns, reveal)
 		if err != nil {
 			c.JSON(500, gin.H{"error": "query failed"})
 			return
@@ -350,10 +413,14 @@ func (st *configState) handleListItems() gin.HandlerFunc {
 func (st *configState) handleWatch() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := claimsOf(c)
+		tid, ok := resolveItemsTenant(c, claims, false)
+		if !ok {
+			return
+		}
 		ns := strings.TrimSpace(c.DefaultQuery("namespace", "default"))
 		since, _ := strconv.ParseInt(c.DefaultQuery("sinceVersion", "0"), 10, 64)
-		reveal := claims.TokenType == "service" || claims.Role == "admin"
-		items, ver, err := st.queryNamespace(c.Request.Context(), claims.TenantId, ns, reveal)
+		reveal := canRevealSecrets(claims, tid)
+		items, ver, err := st.queryNamespace(c.Request.Context(), tid, ns, reveal)
 		if err != nil {
 			c.JSON(500, gin.H{"error": "watch failed"})
 			return
@@ -377,6 +444,10 @@ func (st *configState) handleUpsert(inertia *pfinertia.Engine) gin.HandlerFunc {
 			c.JSON(403, gin.H{"error": "admin or svc-config:write scope required"})
 			return
 		}
+		tid, ok := resolveItemsTenant(c, claims, true)
+		if !ok {
+			return
+		}
 		ns := strings.TrimSpace(c.Param("namespace"))
 		key := strings.TrimSpace(c.Param("key"))
 		if !nsRe.MatchString(ns) || !keyRe.MatchString(key) {
@@ -395,7 +466,7 @@ func (st *configState) handleUpsert(inertia *pfinertia.Engine) gin.HandlerFunc {
 		if in.ValType == "secret" {
 			in.Encrypted = true
 		}
-		if err := st.saveConfig(c.Request.Context(), claims.TenantId, ns, key, in.Value, in.ValType, in.Encrypted, actorName(claims)); err != nil {
+		if err := st.saveConfig(c.Request.Context(), tid, ns, key, in.Value, in.ValType, in.Encrypted, actorName(claims)); err != nil {
 			if pfinertia.IsInertia(c) {
 				inertia.SetFlash(c, "error", "配置写入失败: "+err.Error())
 				inertia.Redirect(c, consoleBackURL(c))
@@ -420,9 +491,13 @@ func (st *configState) handleDelete(inertia *pfinertia.Engine) gin.HandlerFunc {
 			c.JSON(403, gin.H{"error": "admin or svc-config:write scope required"})
 			return
 		}
+		tid, ok := resolveItemsTenant(c, claims, true)
+		if !ok {
+			return
+		}
 		ns := strings.TrimSpace(c.Param("namespace"))
 		key := strings.TrimSpace(c.Param("key"))
-		affected, err := st.deleteConfig(c.Request.Context(), claims.TenantId, ns, key)
+		affected, err := st.deleteConfig(c.Request.Context(), tid, ns, key)
 		if err != nil {
 			c.JSON(500, gin.H{"error": "delete failed"})
 			return
@@ -450,8 +525,15 @@ func (st *configState) handleDelete(inertia *pfinertia.Engine) gin.HandlerFunc {
 func (st *configState) handleNacosGet() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := claimsOf(c)
+		if claims.TokenType == "service" && !canReadServiceScope(claims) {
+			c.String(403, "svc-config:read scope required")
+			return
+		}
 		dataID := strings.TrimSpace(c.Query("dataId"))
-		group := strings.TrimSpace(c.DefaultQuery("group", "DEFAULT_GROUP"))
+		group := strings.TrimSpace(c.Query("group"))
+		if (group == "" || group == "DEFAULT_GROUP") && strings.TrimSpace(c.Query("namespace")) != "" {
+			group = strings.TrimSpace(c.Query("namespace"))
+		}
 		if group == "" {
 			group = "DEFAULT_GROUP"
 		}
@@ -460,13 +542,18 @@ func (st *configState) handleNacosGet() gin.HandlerFunc {
 			return
 		}
 		tid := resolveCompatTenant(claims, c.Query("tenant"))
-		items, _, err := st.queryNamespace(c.Request.Context(), tid, group, true)
+		reveal := canRevealSecrets(claims, tid)
+		items, _, err := st.queryNamespace(c.Request.Context(), tid, group, reveal)
 		if err != nil {
 			c.String(500, "query error")
 			return
 		}
 		for _, it := range items {
 			if it.Key == dataID {
+				if it.Encrypted && !reveal {
+					c.String(403, "forbidden")
+					return
+				}
 				c.Data(200, "text/plain; charset=utf-8", []byte(it.Value))
 				return
 			}
@@ -483,7 +570,13 @@ func (st *configState) handleNacosPost() gin.HandlerFunc {
 			return
 		}
 		dataID := strings.TrimSpace(firstNonEmpty(c.PostForm("dataId"), c.Query("dataId")))
-		group := strings.TrimSpace(firstNonEmpty(c.PostForm("group"), c.Query("group"), "DEFAULT_GROUP"))
+		group := strings.TrimSpace(firstNonEmpty(c.PostForm("group"), c.Query("group")))
+		if (group == "" || group == "DEFAULT_GROUP") && strings.TrimSpace(firstNonEmpty(c.PostForm("namespace"), c.Query("namespace"))) != "" {
+			group = strings.TrimSpace(firstNonEmpty(c.PostForm("namespace"), c.Query("namespace")))
+		}
+		if group == "" {
+			group = "DEFAULT_GROUP"
+		}
 		content := firstNonEmpty(c.PostForm("content"), c.Query("content"))
 		valType := strings.TrimSpace(firstNonEmpty(c.PostForm("type"), c.Query("type"), "text"))
 		tenantRaw := firstNonEmpty(c.PostForm("tenant"), c.Query("tenant"))
@@ -508,7 +601,13 @@ func (st *configState) handleNacosDelete() gin.HandlerFunc {
 			return
 		}
 		dataID := strings.TrimSpace(c.Query("dataId"))
-		group := strings.TrimSpace(c.DefaultQuery("group", "DEFAULT_GROUP"))
+		group := strings.TrimSpace(c.Query("group"))
+		if (group == "" || group == "DEFAULT_GROUP") && strings.TrimSpace(c.Query("namespace")) != "" {
+			group = strings.TrimSpace(c.Query("namespace"))
+		}
+		if group == "" {
+			group = "DEFAULT_GROUP"
+		}
 		tid := resolveCompatTenant(claims, c.Query("tenant"))
 		_, err := st.deleteConfig(c.Request.Context(), tid, group, dataID)
 		if err != nil {
@@ -522,10 +621,16 @@ func (st *configState) handleNacosDelete() gin.HandlerFunc {
 func (st *configState) handleApolloGet() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := claimsOf(c)
+		if claims.TokenType == "service" && !canReadServiceScope(claims) {
+			c.JSON(403, gin.H{"error": "svc-config:read scope required"})
+			return
+		}
 		appID := c.Param("appId")
 		cluster := c.Param("cluster")
 		ns := strings.TrimSuffix(c.Param("namespace"), ".properties")
-		items, ver, err := st.queryNamespace(c.Request.Context(), claims.TenantId, ns, true)
+		tid := resolveCompatTenant(claims, c.Query("tenant"))
+		reveal := canRevealSecrets(claims, tid)
+		items, ver, err := st.queryNamespace(c.Request.Context(), tid, ns, reveal)
 		if err != nil {
 			c.JSON(500, gin.H{"error": "apollo query failed"})
 			return

@@ -34,8 +34,11 @@ const (
 var distFS embed.FS
 
 var (
-	draining              atomic.Bool
-	errInsufficientCredit = errors.New("insufficient credits")
+	draining               atomic.Bool
+	errInsufficientCredit  = errors.New("insufficient credits")
+	errIdempotencyConflict = errors.New("idempotency key conflict")
+	errInvalidRefundRef    = errors.New("invalid or non-existent original charge for refund")
+	errRefundExceedsCharge = errors.New("refund amount exceeds original charge refundable balance")
 )
 
 func main() {
@@ -147,17 +150,26 @@ type txResult struct {
 	EntryID   int64
 }
 
-// applyLedgerMutation 在单库事务 + 行级锁（Postgres FOR UPDATE）内完成幂等判重与余额扣减/充值。
-func applyLedgerMutation(ctx context.Context, ormDB *gorm.DB, tenantID int, kind string, amount int64, svcName, subject, idemKey, actor string) (txResult, error) {
+type refundRef struct {
+	RequireRef             bool
+	OriginalIdempotencyKey string
+	RefEntryID             int64
+}
+
+// applyLedgerMutation 在单库事务 + 行级锁（Postgres FOR UPDATE）内完成租户级幂等判重与余额扣减/充值/原单退款。
+func applyLedgerMutation(ctx context.Context, ormDB *gorm.DB, tenantID int, kind string, amount int64, svcName, subject, idemKey, actor string, ref *refundRef) (txResult, error) {
 	var out txResult
 	err := ormDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var existing LedgerEntry
-		if err := tx.Where("idempotency_key = ?", idemKey).First(&existing).Error; err == nil {
+		if err := tx.Where("tenant_id = ? AND idempotency_key = ?", tenantID, idemKey).First(&existing).Error; err == nil {
+			if existing.Kind != kind || existing.Amount != amount {
+				return errIdempotencyConflict
+			}
 			out = txResult{Duplicate: true, Balance: existing.BalanceAfter, EntryID: existing.ID}
 			return nil
 		}
 
-		// 确保租户钱包行已存在，再加行级排他锁防并发超扣
+		// 确保租户钱包行已存在，再加行级排他锁防并发超扣/超退
 		if err := tx.Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "tenant_id"}},
 			DoNothing: true,
@@ -172,6 +184,40 @@ func applyLedgerMutation(ctx context.Context, ormDB *gorm.DB, tenantID int, kind
 		}
 		if err := q.First(&w).Error; err != nil {
 			return err
+		}
+
+		var resolvedRefID *int64
+		if kind == "refund" && ref != nil && (ref.RequireRef || ref.OriginalIdempotencyKey != "" || ref.RefEntryID > 0) {
+			cq := tx.Where("tenant_id = ? AND kind = ?", tenantID, "charge")
+			hasFilter := false
+			if ref.OriginalIdempotencyKey != "" {
+				cq = cq.Where("idempotency_key = ?", ref.OriginalIdempotencyKey)
+				hasFilter = true
+			}
+			if ref.RefEntryID > 0 {
+				cq = cq.Where("id = ?", ref.RefEntryID)
+				hasFilter = true
+			}
+			if !hasFilter {
+				return errInvalidRefundRef
+			}
+			var origCharge LedgerEntry
+			if err := cq.First(&origCharge).Error; err != nil {
+				return errInvalidRefundRef
+			}
+			if amount > origCharge.Amount {
+				return errRefundExceedsCharge
+			}
+			var alreadyRefunded int64
+			_ = tx.Model(&LedgerEntry{}).
+				Where("tenant_id = ? AND kind = ? AND ref_entry_id = ?", tenantID, "refund", origCharge.ID).
+				Select("COALESCE(SUM(amount), 0)").
+				Scan(&alreadyRefunded).Error
+			if alreadyRefunded+amount > origCharge.Amount {
+				return errRefundExceedsCharge
+			}
+			cid := origCharge.ID
+			resolvedRefID = &cid
 		}
 
 		nextBalance := w.Balance
@@ -203,6 +249,7 @@ func applyLedgerMutation(ctx context.Context, ormDB *gorm.DB, tenantID int, kind
 			Service:        svcName,
 			Subject:        subject,
 			IdempotencyKey: idemKey,
+			RefEntryID:     resolvedRefID,
 			Actor:          actor,
 			CreatedAt:      now,
 		}
@@ -256,10 +303,20 @@ func resolveTargetTenant(claims *Claims, requested int) int {
 	if claims.TenantId != 0 {
 		return claims.TenantId
 	}
-	if (claims.Role == "admin" || claims.TokenType == "service") && requested >= 0 {
+	if (claims.IsSuperAdmin() || claims.TokenType == "service") && requested >= 0 {
 		return requested
 	}
 	return claims.TenantId
+}
+
+func canRead(claims *Claims) bool {
+	if claims == nil {
+		return false
+	}
+	if claims.TokenType == "service" {
+		return claims.HasScope("svc-billing:read")
+	}
+	return true
 }
 
 func canCharge(claims *Claims) bool {
@@ -269,12 +326,8 @@ func canCharge(claims *Claims) bool {
 	if claims.Role == "admin" {
 		return true
 	}
-	if claims.TokenType == "service" {
-		for _, s := range claims.Scopes {
-			if s == "svc-billing" || s == "svc-billing:charge" {
-				return true
-			}
-		}
+	if claims.TokenType == "service" || claims.CallerSvc != "" {
+		return claims.HasScope("svc-billing:charge")
 	}
 	return false
 }
@@ -286,12 +339,8 @@ func canTopup(claims *Claims) bool {
 	if claims.Role == "admin" {
 		return true
 	}
-	if claims.TokenType == "service" {
-		for _, s := range claims.Scopes {
-			if s == "svc-billing" || s == "svc-billing:topup" {
-				return true
-			}
-		}
+	if claims.TokenType == "service" || claims.CallerSvc != "" {
+		return claims.HasScope("svc-billing:topup")
 	}
 	return false
 }
@@ -299,6 +348,10 @@ func canTopup(claims *Claims) bool {
 func handleGetWallet(ormDB *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := claimsOf(c)
+		if !canRead(claims) {
+			c.JSON(403, gin.H{"error": "svc-billing:read scope required"})
+			return
+		}
 		reqTID, _ := strconv.Atoi(c.DefaultQuery("tenantId", "0"))
 		tid := resolveTargetTenant(claims, reqTID)
 		bal, heldBal, entries, err := queryWalletView(c.Request.Context(), ormDB, tid)
@@ -318,43 +371,72 @@ func handleGetWallet(ormDB *gorm.DB) gin.HandlerFunc {
 func handleMutate(ormDB *gorm.DB, kind string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims := claimsOf(c)
-		if kind == "topup" {
+		switch kind {
+		case "topup":
 			if !canTopup(claims) {
 				c.JSON(403, gin.H{"error": "admin or svc-billing:topup scope required"})
 				return
 			}
-		} else if !canCharge(claims) {
-			c.JSON(403, gin.H{"error": "admin or svc-billing:charge scope required"})
-			return
+		case "charge":
+			if !canCharge(claims) {
+				c.JSON(403, gin.H{"error": "admin or svc-billing:charge scope required"})
+				return
+			}
+		case "refund":
+			if !canTopup(claims) && !canCharge(claims) {
+				c.JSON(403, gin.H{"error": "admin, svc-billing:topup, or svc-billing:charge scope required"})
+				return
+			}
 		}
 
 		var in struct {
-			TenantID       int    `json:"tenantId"`
-			Amount         int64  `json:"amount"`
-			Subject        string `json:"subject"`
-			IdempotencyKey string `json:"idempotencyKey"`
+			TenantID               int    `json:"tenantId"`
+			Amount                 int64  `json:"amount"`
+			Subject                string `json:"subject"`
+			IdempotencyKey         string `json:"idempotencyKey"`
+			OriginalIdempotencyKey string `json:"originalIdempotencyKey"`
+			RefEntryID             int64  `json:"refEntryId"`
 		}
 		if err := c.ShouldBindJSON(&in); err != nil {
 			c.JSON(400, gin.H{"error": "invalid json"})
 			return
 		}
 		in.IdempotencyKey = strings.TrimSpace(firstNonEmpty(in.IdempotencyKey, c.GetHeader("Idempotency-Key")))
+		in.OriginalIdempotencyKey = strings.TrimSpace(in.OriginalIdempotencyKey)
 		if in.Amount <= 0 || in.IdempotencyKey == "" {
 			c.JSON(400, gin.H{"error": "positive amount and idempotencyKey are required"})
 			return
 		}
 
+		var ref *refundRef
+		if kind == "refund" {
+			hasTopupAuth := canTopup(claims) && (claims.IsSuperAdmin() || claims.TokenType == "service" || claims.TenantId == resolveTargetTenant(claims, in.TenantID))
+			// Note: tenant-level Role=="admin" without superadmin/topup-service MUST also reference a real prior charge to refund,
+			// preventing tenant admins or charge-only services from minting arbitrary credits via /refund!
+			hasUnrestrictedRefund := claims.IsSuperAdmin() || ((claims.TokenType == "service" || claims.CallerSvc != "") && claims.HasScope("svc-billing:topup"))
+			_ = hasTopupAuth
+			if !hasUnrestrictedRefund && in.OriginalIdempotencyKey == "" && in.RefEntryID <= 0 {
+				c.JSON(403, gin.H{"error": "svc-billing:topup scope or originalIdempotencyKey/refEntryId required for refund"})
+				return
+			}
+			ref = &refundRef{
+				RequireRef:             !hasUnrestrictedRefund,
+				OriginalIdempotencyKey: in.OriginalIdempotencyKey,
+				RefEntryID:             in.RefEntryID,
+			}
+		}
+
 		tid := resolveTargetTenant(claims, in.TenantID)
-		svcName := claims.Svc
+		svcName := claims.EffectiveSvc()
 		actor := claims.Username
 		if svcName == "" {
 			svcName = "portal"
 		}
 		if actor == "" {
-			actor = claims.Svc
+			actor = claims.EffectiveSvc()
 		}
 
-		res, err := applyLedgerMutation(c.Request.Context(), ormDB, tid, kind, in.Amount, svcName, strings.TrimSpace(in.Subject), in.IdempotencyKey, actor)
+		res, err := applyLedgerMutation(c.Request.Context(), ormDB, tid, kind, in.Amount, svcName, strings.TrimSpace(in.Subject), in.IdempotencyKey, actor, ref)
 		if errors.Is(err, errInsufficientCredit) {
 			c.JSON(http.StatusPaymentRequired, gin.H{
 				"error":    "insufficient credits",
@@ -362,6 +444,18 @@ func handleMutate(ormDB *gorm.DB, kind string) gin.HandlerFunc {
 				"balance":  res.Balance,
 				"required": in.Amount,
 			})
+			return
+		}
+		if errors.Is(err, errIdempotencyConflict) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, errInvalidRefundRef) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, errRefundExceedsCharge) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 			return
 		}
 		if err != nil {
@@ -442,7 +536,7 @@ func mountConsole(r *gin.Engine, inertia *pfinertia.Engine, ormDB *gorm.DB) {
 		}
 		tid := resolveTargetTenant(claims, in.TenantID)
 		idem := fmt.Sprintf("console-topup-%d-%d", tid, time.Now().UnixNano())
-		if _, err := applyLedgerMutation(c.Request.Context(), ormDB, tid, "topup", in.Amount, "console", strings.TrimSpace(in.Subject), idem, claims.Username); err != nil {
+		if _, err := applyLedgerMutation(c.Request.Context(), ormDB, tid, "topup", in.Amount, "console", strings.TrimSpace(in.Subject), idem, claims.Username, nil); err != nil {
 			if pfinertia.IsInertia(c) {
 				inertia.SetFlash(c, "error", "充值失败")
 				inertia.Redirect(c, consoleBackURL(c))

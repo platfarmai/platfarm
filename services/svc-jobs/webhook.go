@@ -1,46 +1,23 @@
-// webhook 目标约束（审计 H1）：回调从 core-net 发出，裸 IP、localhost、
-// 云元数据地址和平台基础设施主机名一律拒绝，避免把内网面暴露成 SSRF。
+// webhook 目标约束（审计 H1）：外部回调统一走 pfnet SSRF / DNS Rebinding 防护，
+// 仅严格不含点号的 core-net 内部服务名（auth / svc-*）可被识别为平台内回调并附带 service token，
+// 彻底杜绝 https://svc-hook.example.com 等外部域名骗取平台服务凭据。
 package main
 
 import (
-	"fmt"
-	"net"
-	"net/url"
 	"strings"
+
+	"github.com/platfarmai/sdk/go/pfnet"
 )
 
-var blockedWebhookHosts = map[string]bool{
-	"localhost": true, "postgres": true, "redis": true, "plugin-pg": true,
-	"minio": true, "loki": true, "gateway": true, "grafana": true, "promtail": true,
-	"metadata.google.internal": true,
-}
-
 func validateWebhook(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("webhook must be an http(s) URL")
+	if platformWebhook(raw) {
+		return nil
 	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" || blockedWebhookHosts[host] {
-		return fmt.Errorf("webhook host %q is not allowed", host)
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
-			return fmt.Errorf("webhook must not target a raw IP address")
-		}
-	}
-	if host == "169.254.169.254" {
-		return fmt.Errorf("webhook host is not allowed")
-	}
-	return nil
+	return pfnet.ValidateExternalURL(raw)
 }
 
-// platformWebhook 平台内服务名才配得上附带 service token。
+// platformWebhook 仅匹配严格 core-net 单标签内部服务 URL（auth 或 svc-<name>）。
 func platformWebhook(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	return host == "auth" || strings.HasPrefix(host, "svc-")
+	svc, ok := pfnet.IsInternalServiceURL(raw)
+	return ok && (svc == "auth" || strings.HasPrefix(svc, "svc-"))
 }

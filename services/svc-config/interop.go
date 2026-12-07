@@ -342,12 +342,23 @@ func (a *apolloUpstream) Remove(ctx context.Context, tenantID int, namespace, ke
 	return nil
 }
 
-// parseCompatTenant 从 Nacos tenant 参数（如 "pf-tenant-3" 或纯数字 "3"）提取租户 ID；已认证身份非 0 租户时强制取身份租户防越权。
+// resolveCompatTenant 从 Nacos tenant 参数（如 "pf-tenant-3" 或纯数字 "3"）提取租户 ID。
+// 仅允许 service token（未绑定特定非 0 租户）或平台超级管理员（role=="admin" && tenantId==0）跨租户指定 ?tenant=；
+// 普通用户（含 tenantId==0 && role!="admin"）及租户管理员一律强制锁定为自身 claims.TenantId，杜绝跨租户越权。
 func resolveCompatTenant(claims *Claims, rawTenant string) int {
-	if claims != nil && claims.TenantId != 0 {
+	if claims == nil {
+		return 0
+	}
+	if claims.TenantId != 0 {
+		return claims.TenantId
+	}
+	if claims.TokenType != "service" && !claims.IsSuperAdmin() {
 		return claims.TenantId
 	}
 	rawTenant = strings.TrimSpace(rawTenant)
+	if rawTenant == "" {
+		return claims.TenantId
+	}
 	if strings.HasPrefix(rawTenant, "pf-tenant-") {
 		if id, err := strconv.Atoi(strings.TrimPrefix(rawTenant, "pf-tenant-")); err == nil && id >= 0 {
 			return id
@@ -356,5 +367,5 @@ func resolveCompatTenant(claims *Claims, rawTenant string) int {
 	if id, err := strconv.Atoi(rawTenant); err == nil && id >= 0 {
 		return id
 	}
-	return 0
+	return claims.TenantId
 }

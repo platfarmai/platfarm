@@ -57,6 +57,7 @@ func setupTestAdminJWT(t *testing.T) string {
 
 func TestDiscordGoogleAndZeroCodeCustomOIDCFlow(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	t.Setenv("PFNET_ALLOW_LOCAL_TEST", "1")
 	adminJWT := setupTestAdminJWT(t)
 
 	// Mock upstream OAuth/OIDC server + internal auth server
@@ -245,6 +246,7 @@ func TestDiscordGoogleAndZeroCodeCustomOIDCFlow(t *testing.T) {
 
 func TestExternalRedirectAllowlistHMACAndAESGCMAndTicketMode(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	t.Setenv("PFNET_ALLOW_LOCAL_TEST", "1")
 	adminJWT := setupTestAdminJWT(t)
 
 	var externalLoginCalls int
@@ -438,6 +440,7 @@ func TestExternalRedirectAllowlistHMACAndAESGCMAndTicketMode(t *testing.T) {
 
 func TestProfileAvatarExtraErrorRedirectAndJSONTokenStyle(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	t.Setenv("PFNET_ALLOW_LOCAL_TEST", "1")
 	t.Setenv("OAUTH_SECRET_KEY", "test-secret-key-for-avatar-and-json-token")
 	t.Setenv("SELF_URL", "http://platfarm.test")
 	adminJWT := setupTestAdminJWT(t)
@@ -591,5 +594,92 @@ func TestProfileAvatarExtraErrorRedirectAndJSONTokenStyle(t *testing.T) {
 	}
 	if wAssert.Subject != "wallet-sub-42" || wAssert.Avatar != "https://cdn.example.com/u/42.png" || wAssert.Extra["wallet_address"] != "0xAbCd1234" {
 		t.Fatalf("unexpected walletgw assertion: %+v", wAssert)
+	}
+}
+
+func TestOAuthSecurityHardening(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubDER, _ := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	pubPath := filepath.Join(t.TempDir(), "jwt.pub")
+	_ = os.WriteFile(pubPath, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}), 0o644)
+	t.Setenv("JWT_PUBLIC_KEY_FILE", pubPath)
+	pfauth.Load()
+
+	signTok := func(tenantID int) string {
+		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+			"iss":       "pf-auth",
+			"tokenType": "access",
+			"userId":    1,
+			"username":  "admin",
+			"role":      "admin",
+			"tenantId":  tenantID,
+			"exp":       time.Now().Add(time.Hour).Unix(),
+		})
+		s, _ := tok.SignedString(priv)
+		return s
+	}
+	superJWT := signTok(0)
+	tenantAdminJWT := signTok(5)
+
+	db, err := pform.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = initOAuthDB(db)
+	st = newStore(db)
+	r := newRouter(db)
+
+	// 1. Mock provider is gated behind OAUTH_DEV_MOCK
+	wMockOff := httptest.NewRecorder()
+	r.ServeHTTP(wMockOff, httptest.NewRequest(http.MethodGet, "/api/oauth/mock/authorize", nil))
+	if wMockOff.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when OAUTH_DEV_MOCK is unset, got %d", wMockOff.Code)
+	}
+	t.Setenv("OAUTH_DEV_MOCK", "true")
+	wMockOn := httptest.NewRecorder()
+	r.ServeHTTP(wMockOn, httptest.NewRequest(http.MethodGet, "/api/oauth/mock/authorize", nil))
+	if wMockOn.Code != http.StatusFound {
+		t.Fatalf("expected 302 when OAUTH_DEV_MOCK=true, got %d", wMockOn.Code)
+	}
+
+	// 2. Prefix isolation on /api/oauth/exchange blocks ext: and w3n: keys without burning them
+	st.putCode("ext:tk123", map[string]any{"secret": "ticket"})
+	exBody, _ := json.Marshal(map[string]string{"code": "ext:tk123"})
+	wEx := httptest.NewRecorder()
+	r.ServeHTTP(wEx, httptest.NewRequest(http.MethodPost, "/api/oauth/exchange", bytes.NewReader(exBody)))
+	if wEx.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for colon-prefixed code on /exchange, got %d", wEx.Code)
+	}
+	if st.takeCode("ext:tk123") == nil {
+		t.Fatalf("ext:tk123 should NOT have been consumed by rejected /exchange attempt")
+	}
+
+	// 3. Tenant admin (tenantId > 0) rejected on global OAuth admin routes
+	wTA := httptest.NewRecorder()
+	reqTA := httptest.NewRequest(http.MethodGet, "/api/oauth/admin/providers", nil)
+	reqTA.Header.Set("Authorization", "Bearer "+tenantAdminJWT)
+	r.ServeHTTP(wTA, reqTA)
+	if wTA.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-superadmin tenant admin, got %d", wTA.Code)
+	}
+
+	// 4. SSRF blocked on custom OIDC/OAuth2 URLs when PFNET_ALLOW_LOCAL_TEST is unset
+	t.Setenv("PFNET_ALLOW_LOCAL_TEST", "")
+	badCfg, _ := json.Marshal(map[string]any{
+		"driver": "oidc", "displayName": "Bad", "enabled": true,
+		"clientId": "c", "clientSecret": "s",
+		"issuerUrl": "http://169.254.169.254/latest/meta-data",
+	})
+	wSSRF := httptest.NewRecorder()
+	reqSSRF := httptest.NewRequest(http.MethodPut, "/api/oauth/admin/providers/eviloidc", bytes.NewReader(badCfg))
+	reqSSRF.Header.Set("Authorization", "Bearer "+superJWT)
+	reqSSRF.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wSSRF, reqSSRF)
+	if wSSRF.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on SSRF issuerUrl, got %d %s", wSSRF.Code, wSSRF.Body.String())
 	}
 }
