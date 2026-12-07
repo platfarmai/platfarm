@@ -131,8 +131,17 @@ func (r *Repo[T]) Delete(ctx context.Context, id any) error {
 
 // Count returns the total number of records matching optional scopes.
 func (r *Repo[T]) Count(ctx context.Context, scopes ...func(*gorm.DB) *gorm.DB) (int64, error) {
+	q := r.Query(ctx)
+	for _, fn := range scopes {
+		if fn != nil {
+			q = fn(q)
+		}
+	}
+	countQ := q.Session(&gorm.Session{})
+	delete(countQ.Statement.Clauses, "ORDER BY")
+	delete(countQ.Statement.Clauses, "LIMIT")
 	var total int64
-	err := r.Query(ctx).Scopes(scopes...).Count(&total).Error
+	err := countQ.Count(&total).Error
 	return total, err
 }
 
@@ -155,10 +164,20 @@ func (r *Repo[T]) Paginate(ctx context.Context, page, perPage int, scopes ...fun
 		perPage = 500
 	}
 
-	base := r.Query(ctx).Scopes(scopes...).Session(&gorm.Session{})
+	q := r.Query(ctx)
+	for _, fn := range scopes {
+		if fn != nil {
+			q = fn(q)
+		}
+	}
+	base := q.Session(&gorm.Session{})
+
+	countQ := base.Session(&gorm.Session{})
+	delete(countQ.Statement.Clauses, "ORDER BY")
+	delete(countQ.Statement.Clauses, "LIMIT")
 
 	var total int64
-	if err := base.Session(&gorm.Session{}).Count(&total).Error; err != nil {
+	if err := countQ.Count(&total).Error; err != nil {
 		return nil, err
 	}
 
