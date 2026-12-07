@@ -60,6 +60,7 @@ jobs:
         run: |
           for svc in services/*/; do
             [ -f "${svc}go.mod" ] || continue
+            [ -f "${svc}.disabled" ] && continue
             echo "=== Service: ${svc} ==="
             go -C "$svc" vet ./...
             CGO_ENABLED=0 go -C "$svc" build -o /dev/null .
@@ -116,6 +117,7 @@ jobs:
           fi
           for d in services/*/; do
             [ -f "${d}Dockerfile" ] || continue
+            [ -f "${d}.disabled" ] && continue
             svc=$(basename "$d")
             if echo "$changed" | grep -qE "^services/${svc}/"; then
               target_map["$svc"]=1

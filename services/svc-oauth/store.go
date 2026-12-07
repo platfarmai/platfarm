@@ -17,12 +17,13 @@ const (
 )
 
 type stateMeta struct {
-	Provider    string `json:"provider,omitempty"`
-	ReturnTo    string `json:"returnTo,omitempty"`
-	ClientID    string `json:"clientId,omitempty"`
-	RedirectURI string `json:"redirectUri,omitempty"`
-	ExtState    string `json:"extState,omitempty"`
-	Delivery    string `json:"delivery,omitempty"` // payload | ticket
+	Provider     string `json:"provider,omitempty"`
+	ReturnTo     string `json:"returnTo,omitempty"`
+	ReturnOrigin string `json:"returnOrigin,omitempty"`
+	ClientID     string `json:"clientId,omitempty"`
+	RedirectURI  string `json:"redirectUri,omitempty"`
+	ExtState     string `json:"extState,omitempty"`
+	Delivery     string `json:"delivery,omitempty"` // payload | ticket
 }
 
 // store 保存 CSRF state 与一次性兑换码：

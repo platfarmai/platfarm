@@ -73,6 +73,11 @@ var builtinPresets = []presetSpec{
 		EnvID: "DISCORD_CLIENT_ID", EnvSecret: "DISCORD_CLIENT_SECRET",
 	},
 	{
+		ID: "facebook", Driver: "facebook", DisplayName: "Facebook", Icon: "facebook",
+		Scopes: "public_profile,email", UseProxy: "auto", SortOrder: 25,
+		EnvID: "FACEBOOK_CLIENT_ID", EnvSecret: "FACEBOOK_CLIENT_SECRET",
+	},
+	{
 		ID: "github", Driver: "github", DisplayName: "GitHub", Icon: "github",
 		Scopes: "read:user user:email", UseProxy: "auto", SortOrder: 30,
 		EnvID: "GITHUB_CLIENT_ID", EnvSecret: "GITHUB_CLIENT_SECRET",

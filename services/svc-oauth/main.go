@@ -45,7 +45,7 @@ var (
 	draining    atomic.Bool
 	slugRegex   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,47}$`)
 	validDriver = map[string]bool{
-		"google": true, "discord": true, "github": true,
+		"google": true, "discord": true, "facebook": true, "github": true,
 		"wechat": true, "feishu": true, "oidc": true, "oauth2": true,
 	}
 	reservedRouteIDs = map[string]bool{
@@ -145,6 +145,61 @@ func sanitizeReturnTo(raw string) string {
 		return s
 	}
 	return ""
+}
+
+func firstForwardedHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	for _, cand := range []string{r.Header.Get("X-Forwarded-Host"), r.Host} {
+		h := strings.TrimSpace(cand)
+		if idx := strings.IndexByte(h, ','); idx >= 0 {
+			h = strings.TrimSpace(h[:idx])
+		}
+		if h != "" {
+			return h
+		}
+	}
+	return ""
+}
+
+// sanitizeReturnOrigin 允许在受信任的多子域站点间回跳（如 https://fc.mmom.com），
+// 仅当 host 匹配 SELF_URL 或显式配置的 OAUTH_ALLOWED_RETURN_HOSTS（精确主机名或 *.domain 通配）时放行。
+func sanitizeReturnOrigin(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return ""
+	}
+	allowed := false
+	if su, serr := url.Parse(selfURL()); serr == nil && strings.EqualFold(strings.TrimSuffix(su.Hostname(), "."), host) {
+		allowed = true
+	}
+	if !allowed {
+		for _, rule := range strings.Split(os.Getenv("OAUTH_ALLOWED_RETURN_HOSTS"), ",") {
+			r := strings.ToLower(strings.TrimSpace(rule))
+			if r == "" {
+				continue
+			}
+			if strings.HasPrefix(r, "*.") {
+				suf := r[1:]
+				if len(host) > len(suf) && strings.HasSuffix(host, suf) {
+					allowed = true
+					break
+				}
+			} else if host == r {
+				allowed = true
+				break
+			}
+		}
+	}
+	if !allowed {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 func newRouter(db *gorm.DB) *gin.Engine {
@@ -663,8 +718,17 @@ func newRouter(db *gorm.DB) *gin.Engine {
 			}
 			meta.Delivery = delivery
 		} else {
-			// 分支 B：默认系统内应用模式（仅允许单斜杠站内相对路径 return_to）
+			// 分支 B：默认系统内应用模式（仅允许单斜杠站内相对路径 return_to；跨子站域名须命中 OAUTH_ALLOWED_RETURN_HOSTS）
 			meta.ReturnTo = sanitizeReturnTo(c.Query("return_to"))
+			if rawOrigin := strings.TrimSpace(c.Query("return_origin")); rawOrigin != "" {
+				meta.ReturnOrigin = sanitizeReturnOrigin(rawOrigin)
+			} else if xfh := firstForwardedHost(c.Request); xfh != "" {
+				scheme := "https"
+				if p := strings.ToLower(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto"))); p == "http" || p == "https" {
+					scheme = p
+				}
+				meta.ReturnOrigin = sanitizeReturnOrigin(scheme + "://" + xfh)
+			}
 		}
 
 		state := newState()
@@ -841,17 +905,28 @@ func newRouter(db *gorm.DB) *gin.Engine {
 			c.JSON(500, gin.H{"error": err.Error()})
 			return
 		}
+		tokens["profile"] = map[string]any{
+			"provider":    profile.Provider,
+			"subject":     profile.Subject,
+			"displayName": profile.DisplayName,
+			"username":    profile.Username,
+			"email":       profile.Email,
+			"avatar":      profile.Avatar,
+		}
 		once := newState()
 		st.putCode(once, tokens)
 
 		if rt := sanitizeReturnTo(meta.ReturnTo); rt != "" {
-			u, perr := url.Parse(rt)
-			if perr == nil {
+			if u, perr := url.Parse(rt); perr == nil {
 				q := u.Query()
 				q.Set("oauth_code", once)
 				q.Set("provider", provID)
 				u.RawQuery = q.Encode()
-				c.Redirect(http.StatusFound, u.String())
+				dest := u.String()
+				if origin := sanitizeReturnOrigin(meta.ReturnOrigin); origin != "" {
+					dest = origin + dest
+				}
+				c.Redirect(http.StatusFound, dest)
 				return
 			}
 		}

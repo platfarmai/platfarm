@@ -108,6 +108,28 @@ func buildDriverFromRow(row OAuthProviderRow, secret string) (Provider, error) {
 			authStyle:      firstNonEmpty(row.AuthStyle, "post"),
 			extraAuth:      map[string]string{"prompt": "none"},
 		}, nil
+	case "facebook":
+		scopes := strings.TrimSpace(row.Scopes)
+		if scopes == "" {
+			scopes = "public_profile,email"
+		}
+		return &standardOAuth2Provider{
+			id:             row.ID,
+			driver:         "facebook",
+			clientID:       strings.TrimSpace(row.ClientID),
+			secret:         strings.TrimSpace(secret),
+			scopes:         scopes,
+			authURL:        firstNonEmpty(row.AuthURL, "https://www.facebook.com/v20.0/dialog/oauth"),
+			tokenURL:       firstNonEmpty(row.TokenURL, "https://graph.facebook.com/v20.0/oauth/access_token"),
+			userInfoURL:    firstNonEmpty(row.UserInfoURL, "https://graph.facebook.com/v20.0/me?fields=id,name,email,picture.type(large)"),
+			idFields:       splitCSVOrDefault(row.IDField, "id"),
+			nameFields:     splitCSVOrDefault(row.NameField, "name", "email"),
+			usernameFields: []string{"email", "name"},
+			emailFields:    splitCSVOrDefault(row.EmailField, "email"),
+			avatarFields:   []string{"picture.data.url", "picture"},
+			useProxy:       firstNonEmpty(row.UseProxy, "auto"),
+			authStyle:      firstNonEmpty(row.AuthStyle, "post"),
+		}, nil
 	case "feishu":
 		return &feishuProvider{
 			id:        row.ID,
