@@ -73,9 +73,24 @@ var builtinPresets = []presetSpec{
 		EnvID: "DISCORD_CLIENT_ID", EnvSecret: "DISCORD_CLIENT_SECRET",
 	},
 	{
+		ID: "x", Driver: "x", DisplayName: "X (Twitter)", Icon: "x",
+		Scopes: "users.read tweet.read", UseProxy: "auto", SortOrder: 22,
+		EnvID: "X_CLIENT_ID", EnvSecret: "X_CLIENT_SECRET",
+	},
+	{
+		ID: "instagram", Driver: "instagram", DisplayName: "Instagram", Icon: "instagram",
+		Scopes: "instagram_business_basic", UseProxy: "auto", SortOrder: 24,
+		EnvID: "INSTAGRAM_CLIENT_ID", EnvSecret: "INSTAGRAM_CLIENT_SECRET",
+	},
+	{
 		ID: "facebook", Driver: "facebook", DisplayName: "Facebook", Icon: "facebook",
 		Scopes: "public_profile,email", UseProxy: "auto", SortOrder: 25,
 		EnvID: "FACEBOOK_CLIENT_ID", EnvSecret: "FACEBOOK_CLIENT_SECRET",
+	},
+	{
+		ID: "twitch", Driver: "twitch", DisplayName: "Twitch", Icon: "twitch",
+		Scopes: "openid user:read:email", UseProxy: "auto", SortOrder: 28,
+		EnvID: "TWITCH_CLIENT_ID", EnvSecret: "TWITCH_CLIENT_SECRET",
 	},
 	{
 		ID: "github", Driver: "github", DisplayName: "GitHub", Icon: "github",

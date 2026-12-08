@@ -130,6 +130,73 @@ func buildDriverFromRow(row OAuthProviderRow, secret string) (Provider, error) {
 			useProxy:       firstNonEmpty(row.UseProxy, "auto"),
 			authStyle:      firstNonEmpty(row.AuthStyle, "post"),
 		}, nil
+	case "x":
+		scopes := strings.TrimSpace(row.Scopes)
+		if scopes == "" {
+			scopes = "users.read tweet.read"
+		}
+		return &standardOAuth2Provider{
+			id:             row.ID,
+			driver:         "x",
+			clientID:       strings.TrimSpace(row.ClientID),
+			secret:         strings.TrimSpace(secret),
+			scopes:         scopes,
+			authURL:        firstNonEmpty(row.AuthURL, "https://x.com/i/oauth2/authorize"),
+			tokenURL:       firstNonEmpty(row.TokenURL, "https://api.x.com/2/oauth2/token"),
+			userInfoURL:    firstNonEmpty(row.UserInfoURL, "https://api.x.com/2/users/me?user.fields=profile_image_url,username,name"),
+			idFields:       splitCSVOrDefault(row.IDField, "data.id", "id"),
+			nameFields:     splitCSVOrDefault(row.NameField, "data.name", "data.username", "name", "username"),
+			usernameFields: []string{"data.username", "username"},
+			emailFields:    splitCSVOrDefault(row.EmailField, "data.email", "email"),
+			avatarFields:   []string{"data.profile_image_url", "profile_image_url"},
+			useProxy:       firstNonEmpty(row.UseProxy, "auto"),
+			authStyle:      firstNonEmpty(row.AuthStyle, "basic"),
+			usePKCE:        true,
+		}, nil
+	case "instagram":
+		scopes := strings.TrimSpace(row.Scopes)
+		if scopes == "" {
+			scopes = "instagram_business_basic"
+		}
+		return &standardOAuth2Provider{
+			id:             row.ID,
+			driver:         "instagram",
+			clientID:       strings.TrimSpace(row.ClientID),
+			secret:         strings.TrimSpace(secret),
+			scopes:         scopes,
+			authURL:        firstNonEmpty(row.AuthURL, "https://www.instagram.com/oauth/authorize"),
+			tokenURL:       firstNonEmpty(row.TokenURL, "https://api.instagram.com/oauth/access_token"),
+			userInfoURL:    firstNonEmpty(row.UserInfoURL, "https://graph.instagram.com/me?fields=user_id,id,username,name,profile_picture_url"),
+			idFields:       splitCSVOrDefault(row.IDField, "user_id", "id"),
+			nameFields:     splitCSVOrDefault(row.NameField, "name", "username"),
+			usernameFields: []string{"username"},
+			emailFields:    splitCSVOrDefault(row.EmailField, "email"),
+			avatarFields:   []string{"profile_picture_url"},
+			useProxy:       firstNonEmpty(row.UseProxy, "auto"),
+			authStyle:      firstNonEmpty(row.AuthStyle, "post"),
+		}, nil
+	case "twitch":
+		scopes := strings.TrimSpace(row.Scopes)
+		if scopes == "" {
+			scopes = "openid user:read:email"
+		}
+		return &standardOAuth2Provider{
+			id:             row.ID,
+			driver:         "twitch",
+			clientID:       strings.TrimSpace(row.ClientID),
+			secret:         strings.TrimSpace(secret),
+			scopes:         scopes,
+			authURL:        firstNonEmpty(row.AuthURL, "https://id.twitch.tv/oauth2/authorize"),
+			tokenURL:       firstNonEmpty(row.TokenURL, "https://id.twitch.tv/oauth2/token"),
+			userInfoURL:    firstNonEmpty(row.UserInfoURL, "https://id.twitch.tv/oauth2/userinfo"),
+			idFields:       splitCSVOrDefault(row.IDField, "sub", "id"),
+			nameFields:     splitCSVOrDefault(row.NameField, "preferred_username", "name"),
+			usernameFields: []string{"preferred_username", "name"},
+			emailFields:    splitCSVOrDefault(row.EmailField, "email"),
+			avatarFields:   []string{"picture"},
+			useProxy:       firstNonEmpty(row.UseProxy, "auto"),
+			authStyle:      firstNonEmpty(row.AuthStyle, "post"),
+		}, nil
 	case "feishu":
 		return &feishuProvider{
 			id:        row.ID,
@@ -186,7 +253,16 @@ type standardOAuth2Provider struct {
 	useProxy       string
 	authStyle      string // post | basic | json
 	extraAuth      map[string]string
+	usePKCE        bool
 }
+
+type pkceProvider interface {
+	NeedsPKCE() bool
+	StartWithPKCE(state, codeChallenge string) (string, error)
+	CallbackWithPKCE(code, codeVerifier string) (*ExternalProfile, error)
+}
+
+func (p *standardOAuth2Provider) NeedsPKCE() bool { return p.usePKCE }
 
 func (p *standardOAuth2Provider) ID() string { return p.id }
 
@@ -237,6 +313,10 @@ func (p *standardOAuth2Provider) ensureEndpoints() error {
 }
 
 func (p *standardOAuth2Provider) Start(state string) (string, error) {
+	return p.StartWithPKCE(state, "")
+}
+
+func (p *standardOAuth2Provider) StartWithPKCE(state, codeChallenge string) (string, error) {
 	if p.clientID == "" || p.secret == "" {
 		return "", misconfig(p.id)
 	}
@@ -252,6 +332,10 @@ func (p *standardOAuth2Provider) Start(state string) (string, error) {
 	if strings.TrimSpace(p.scopes) != "" {
 		q.Set("scope", strings.TrimSpace(p.scopes))
 	}
+	if strings.TrimSpace(codeChallenge) != "" {
+		q.Set("code_challenge", strings.TrimSpace(codeChallenge))
+		q.Set("code_challenge_method", "S256")
+	}
 	for k, v := range p.extraAuth {
 		q.Set(k, v)
 	}
@@ -263,6 +347,10 @@ func (p *standardOAuth2Provider) Start(state string) (string, error) {
 }
 
 func (p *standardOAuth2Provider) Callback(code string) (*ExternalProfile, error) {
+	return p.CallbackWithPKCE(code, "")
+}
+
+func (p *standardOAuth2Provider) CallbackWithPKCE(code, codeVerifier string) (*ExternalProfile, error) {
 	if p.clientID == "" || p.secret == "" {
 		return nil, misconfig(p.id)
 	}
@@ -272,13 +360,17 @@ func (p *standardOAuth2Provider) Callback(code string) (*ExternalProfile, error)
 	var req *http.Request
 	var err error
 	if strings.EqualFold(p.authStyle, "json") {
-		bodyJSON, _ := json.Marshal(map[string]string{
+		payload := map[string]string{
 			"grant_type":    "authorization_code",
 			"code":          code,
 			"redirect_uri":  callbackURLFor(p.id),
 			"client_id":     p.clientID,
 			"client_secret": p.secret,
-		})
+		}
+		if strings.TrimSpace(codeVerifier) != "" {
+			payload["code_verifier"] = strings.TrimSpace(codeVerifier)
+		}
+		bodyJSON, _ := json.Marshal(payload)
 		req, err = http.NewRequest(http.MethodPost, p.tokenURL, bytes.NewReader(bodyJSON))
 		if err != nil {
 			return nil, fmt.Errorf("%s token req: %w", p.id, err)
@@ -289,6 +381,9 @@ func (p *standardOAuth2Provider) Callback(code string) (*ExternalProfile, error)
 			"grant_type":   {"authorization_code"},
 			"code":         {code},
 			"redirect_uri": {callbackURLFor(p.id)},
+		}
+		if strings.TrimSpace(codeVerifier) != "" {
+			form.Set("code_verifier", strings.TrimSpace(codeVerifier))
 		}
 		if !strings.EqualFold(p.authStyle, "basic") {
 			form.Set("client_id", p.clientID)

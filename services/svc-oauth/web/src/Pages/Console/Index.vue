@@ -11,6 +11,7 @@ const props = defineProps({
 });
 
 const tab = ref("presets");
+const activePresetId = ref("google");
 const sdkLang = ref("node");
 const notice = ref("");
 const errorMsg = ref("");
@@ -48,7 +49,31 @@ watch(
 const builtinList = computed(() =>
   (props.providers || []).filter((p) => p.builtin).map((p) => presetForms[p.id] || p)
 );
+const activePreset = computed(() => {
+  const list = builtinList.value;
+  if (!list.length) return null;
+  return list.find((p) => p.id === activePresetId.value) || list[0];
+});
+const enabledBuiltinCount = computed(() =>
+  builtinList.value.filter((p) => p.enabled && p.hasSecret).length
+);
 const customList = computed(() => (props.providers || []).filter((p) => !p.builtin));
+
+const presetMeta = {
+  google: { badge: "G", bg: "#ffffff", fg: "#111827", hint: "Google Cloud Console → APIs & Services → Credentials" },
+  discord: { badge: "D", bg: "#5865F2", fg: "#ffffff", hint: "Discord Developer Portal → OAuth2 → Redirects" },
+  x: { badge: "𝕏", bg: "#0f1419", fg: "#ffffff", hint: "X Developer Portal → User authentication settings (OAuth 2.0 + PKCE 自动启用)" },
+  instagram: { badge: "IG", bg: "#E1306C", fg: "#ffffff", hint: "Meta App Dashboard → Instagram API with Instagram Login" },
+  facebook: { badge: "f", bg: "#1877F2", fg: "#ffffff", hint: "Meta for Developers → Facebook Login → Settings" },
+  twitch: { badge: "Tv", bg: "#9146FF", fg: "#ffffff", hint: "Twitch Developer Console → Applications" },
+  github: { badge: "GH", bg: "#24292F", fg: "#ffffff", hint: "GitHub Settings → Developer settings → OAuth Apps" },
+  wechat: { badge: "微", bg: "#07C160", fg: "#ffffff", hint: "微信开放平台 → 网站应用 → 授权回调域" },
+  feishu: { badge: "飞", bg: "#3370FF", fg: "#ffffff", hint: "飞书开放平台 → 安全设置 → 重定向 URL" },
+};
+
+function getPresetMeta(id) {
+  return presetMeta[id] || { badge: (id || "?").slice(0, 2).toUpperCase(), bg: "#334155", fg: "#ffffff", hint: "" };
+}
 
 const customForm = reactive({
   id: "",
@@ -465,95 +490,153 @@ async function connectAndVerifySolana(bindOnly = false) {
         }}</code>
       </div>
 
-      <!-- Tabs -->
-      <div class="pf-toolbar mb-4 flex-wrap">
-        <pf-button
-          :variant="tab === 'presets' ? 'primary' : 'default'"
-          size="sm"
-          @click="tab = 'presets'"
-        >
-          1. 主流预设渠道 (Google / Discord / GitHub / 微信 / 飞书)
-        </pf-button>
-        <pf-button
-          :variant="tab === 'custom' ? 'primary' : 'default'"
-          size="sm"
-          @click="tab = 'custom'"
-        >
-          2. 自定义 OAuth2 / OIDC ({{ customList.length }})
-        </pf-button>
-        <pf-button
-          :variant="tab === 'clients' ? 'primary' : 'default'"
-          size="sm"
-          @click="tab = 'clients'"
-        >
-          3. 第三方 URL 重定向跳板 ({{ clients.length }})
-        </pf-button>
-        <pf-button
-          :variant="tab === 'web3' ? 'primary' : 'default'"
-          size="sm"
-          @click="tab = 'web3'"
-        >
-          4. 🦊 Web3 钱包登录 (EVM SIWE &amp; Solana)
-        </pf-button>
-        <pf-button
-          :variant="tab === 'guide' ? 'primary' : 'default'"
-          size="sm"
-          @click="tab = 'guide'"
-        >
-          5. 系统内 & 第三方验签解密代码
-        </pf-button>
+      <!-- KPI Overview -->
+      <div class="pf-kpi-grid">
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">主流预设渠道</div>
+          <div class="pf-kpi-value text-emerald-600">{{ enabledBuiltinCount }} / {{ builtinList.length }}</div>
+        </div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">自定义 OAuth2 / OIDC</div>
+          <div class="pf-kpi-value">{{ customList.length }}</div>
+        </div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">外部跳转跳板客户端</div>
+          <div class="pf-kpi-value text-blue-600">{{ clients.length }}</div>
+        </div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">出网代理状态</div>
+          <div class="mt-1">
+            <pf-badge :tone="hasProxy ? 'ok' : 'default'">
+              {{ hasProxy ? "PF_OUTBOUND_PROXY" : "直连模式" }}
+            </pf-badge>
+          </div>
+        </div>
       </div>
 
-      <!-- Tab 1: Built-in Presets -->
-      <div v-if="tab === 'presets'" class="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div v-for="p in builtinList" :key="p.id" class="pf-card flex flex-col gap-3">
-          <div class="flex items-center justify-between">
+      <!-- Tabs -->
+      <div class="pf-tabs" role="tablist">
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'presets' }" @click="tab = 'presets'">
+          1. 主流预设渠道 ({{ enabledBuiltinCount }}/{{ builtinList.length }})
+        </button>
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'custom' }" @click="tab = 'custom'">
+          2. 自定义 OAuth2 / OIDC ({{ customList.length }})
+        </button>
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'clients' }" @click="tab = 'clients'">
+          3. 第三方 URL 重定向跳板 ({{ clients.length }})
+        </button>
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'web3' }" @click="tab = 'web3'">
+          4. 🦊 Web3 钱包登录
+        </button>
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'guide' }" @click="tab = 'guide'">
+          5. 验签解密代码
+        </button>
+      </div>
+
+      <!-- Tab 1: Built-in Presets (Compact Sub-Tabs — no long scroll) -->
+      <div v-if="tab === 'presets'" class="flex flex-col gap-4">
+        <div class="pf-subtabs" role="tablist">
+          <button
+            v-for="p in builtinList"
+            :key="p.id"
+            type="button"
+            class="pf-subtab"
+            :class="{ 'is-active': activePreset && activePreset.id === p.id }"
+            @click="activePresetId = p.id"
+          >
+            <span
+              :style="{
+                width: '20px',
+                height: '20px',
+                borderRadius: '6px',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontSize: '11px',
+                fontWeight: '800',
+                background: getPresetMeta(p.id).bg,
+                color: getPresetMeta(p.id).fg,
+                border: p.id === 'google' ? '1px solid rgba(148,163,184,0.4)' : 'none',
+              }"
+            >{{ getPresetMeta(p.id).badge }}</span>
+            <span>{{ p.displayName }}</span>
+            <span
+              v-if="p.enabled && p.hasSecret"
+              title="已启用"
+              style="width:7px;height:7px;border-radius:50%;background:#10b981;display:inline-block"
+            ></span>
+          </button>
+        </div>
+
+        <div v-if="activePreset" :key="activePreset.id" class="pf-card flex flex-col gap-3">
+          <div class="flex items-center justify-between flex-wrap gap-2">
             <div class="flex items-center gap-2">
-              <strong class="text-[16px]">{{ p.displayName }}</strong>
-              <pf-badge tone="info">{{ p.id }}</pf-badge>
-              <pf-badge :tone="p.enabled && p.hasSecret ? 'ok' : 'default'">
-                {{ p.enabled && p.hasSecret ? "已启用" : "未启用" }}
+              <span
+                :style="{
+                  width: '26px',
+                  height: '26px',
+                  borderRadius: '7px',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontSize: '12px',
+                  fontWeight: '800',
+                  background: getPresetMeta(activePreset.id).bg,
+                  color: getPresetMeta(activePreset.id).fg,
+                  border: activePreset.id === 'google' ? '1px solid rgba(148,163,184,0.4)' : 'none',
+                }"
+              >{{ getPresetMeta(activePreset.id).badge }}</span>
+              <strong class="text-[16px]">{{ activePreset.displayName }}</strong>
+              <pf-badge tone="info">{{ activePreset.id }}</pf-badge>
+              <pf-badge :tone="activePreset.enabled && activePreset.hasSecret ? 'ok' : 'default'">
+                {{ activePreset.enabled && activePreset.hasSecret ? "已启用" : "未启用" }}
               </pf-badge>
             </div>
             <label class="flex items-center gap-1 text-[13px] cursor-pointer">
-              <input v-model="p.enabled" type="checkbox" />
+              <input v-model="activePreset.enabled" type="checkbox" />
               <span>启用渠道</span>
             </label>
           </div>
 
+          <div v-if="getPresetMeta(activePreset.id).hint" class="text-[12px] pf-muted">
+            开放平台入口：{{ getPresetMeta(activePreset.id).hint }}
+          </div>
+
           <div class="text-[12px] pf-muted flex items-center justify-between gap-2 bg-slate-500/10 p-2 rounded">
-            <span class="truncate">回调地址：<code>{{ p.callbackUrl }}</code></span>
-            <pf-button size="sm" variant="default" @click="copyText(p.callbackUrl)">
+            <span class="truncate">回调地址：<code>{{ activePreset.callbackUrl }}</code></span>
+            <pf-button size="sm" variant="default" @click="copyText(activePreset.callbackUrl)">
               复制回调
             </pf-button>
           </div>
 
           <div class="pf-form">
-            <div class="pf-field">
-              <label>Client ID / AppID</label>
-              <input v-model="p.clientId" placeholder="填写开放平台 Client ID 或 AppID" />
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div class="pf-field">
+                <label>Client ID / AppID</label>
+                <input v-model="activePreset.clientId" placeholder="填写开放平台 Client ID 或 AppID" />
+              </div>
+              <div class="pf-field">
+                <label>
+                  Client Secret / AppSecret
+                  <span v-if="activePreset.hasSecret" class="pf-muted text-[12px]">
+                    （已加密保存，留空保持不变）
+                  </span>
+                </label>
+                <input
+                  v-model="activePreset.clientSecret"
+                  type="password"
+                  :placeholder="activePreset.hasSecret ? '••••••••••••（留空保持不变）' : '填写密钥，将以 AES-256-GCM 加密落库'"
+                />
+              </div>
             </div>
-            <div class="pf-field">
-              <label>
-                Client Secret / AppSecret
-                <span v-if="p.hasSecret" class="pf-muted text-[12px]">
-                  （已加密保存，留空保持不变）
-                </span>
-              </label>
-              <input
-                v-model="p.clientSecret"
-                type="password"
-                :placeholder="p.hasSecret ? '••••••••••••（留空保持不变）' : '填写密钥，将以 AES-256-GCM 加密落库'"
-              />
-            </div>
-            <div class="grid grid-cols-2 gap-3">
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div class="pf-field">
                 <label>Scopes</label>
-                <input v-model="p.scopes" />
+                <input v-model="activePreset.scopes" />
               </div>
               <div class="pf-field">
                 <label>出网策略</label>
-                <select v-model="p.useProxy">
+                <select v-model="activePreset.useProxy">
                   <option value="auto">智能分流 (海外走代理/国内直连)</option>
                   <option value="proxy">强制走 PF_OUTBOUND_PROXY</option>
                   <option value="direct">强制直连</option>
@@ -564,10 +647,10 @@ async function connectAndVerifySolana(bindOnly = false) {
               <pf-button
                 variant="primary"
                 size="sm"
-                :loading="savingId === p.id || undefined"
-                @click="savePreset(p)"
+                :loading="savingId === activePreset.id || undefined"
+                @click="savePreset(activePreset)"
               >
-                保存 {{ p.displayName }}
+                保存 {{ activePreset.displayName }} 配置
               </pf-button>
             </div>
           </div>
@@ -695,6 +778,7 @@ async function connectAndVerifySolana(bindOnly = false) {
 
         <div class="pf-card">
           <h3 class="m-0 mb-3 text-[15px] font-semibold">已创建的自定义渠道</h3>
+          <div class="pf-table-scroll">
           <table class="pf-table">
             <thead>
               <tr>
@@ -728,6 +812,7 @@ async function connectAndVerifySolana(bindOnly = false) {
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
       </div>
 
@@ -822,6 +907,7 @@ async function connectAndVerifySolana(bindOnly = false) {
 
         <div class="pf-card">
           <h3 class="m-0 mb-3 text-[15px] font-semibold">已授权的第三方重定向客户端</h3>
+          <div class="pf-table-scroll">
           <table class="pf-table">
             <thead>
               <tr>
@@ -872,6 +958,7 @@ async function connectAndVerifySolana(bindOnly = false) {
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
       </div>
 

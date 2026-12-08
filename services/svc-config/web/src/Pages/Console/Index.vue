@@ -12,7 +12,7 @@ const props = defineProps({
 });
 
 const consoleBase = "/api/config/console";
-const showForm = ref(false);
+const tab = ref("items");
 const saving = ref(false);
 const localErr = ref("");
 
@@ -34,6 +34,8 @@ const form = ref({
 
 const isAdmin = computed(() => !!props.auth?.isAdmin);
 const isAuthenticated = computed(() => !!props.auth?.authenticated);
+const secretCount = computed(() => props.items.filter((it) => it.encrypted).length);
+const namespaceCount = computed(() => new Set(props.items.map((it) => it.namespace)).size);
 const flashSuccess = computed(() => props.flash?.success || "");
 const flashError = computed(() => localErr.value || props.flash?.error || "");
 
@@ -76,7 +78,7 @@ function editItem(it) {
     value: it.encrypted ? "" : it.value,
     encrypted: !!it.encrypted,
   };
-  showForm.value = true;
+  tab.value = "edit";
 }
 
 function submitSave() {
@@ -101,7 +103,7 @@ function submitSave() {
       preserveScroll: true,
       onSuccess: () => {
         form.value = { namespace: ns, key: "", valType: "text", value: "", encrypted: false };
-        showForm.value = false;
+        tab.value = "items";
       },
       onFinish: () => {
         saving.value = false;
@@ -132,38 +134,121 @@ async function removeItem(it) {
       </span>
       <pf-theme-toggle></pf-theme-toggle>
       <pf-button variant="default" size="sm" @click="refresh">刷新</pf-button>
-      <pf-button v-if="isAdmin" variant="primary" size="sm" @click="showForm = !showForm">
-        {{ showForm ? "收起表单" : "新增 / 更新配置" }}
-      </pf-button>
     </pf-topbar>
 
     <div class="pf-container">
-      <pf-alert v-if="flashError" tone="danger" class="mb-4">{{ flashError }}</pf-alert>
-      <pf-alert v-if="flashSuccess" tone="ok" class="mb-4">{{ flashSuccess }}</pf-alert>
+      <pf-alert v-if="flashError" tone="danger">{{ flashError }}</pf-alert>
+      <pf-alert v-if="flashSuccess" tone="ok">{{ flashSuccess }}</pf-alert>
 
-      <div v-if="!isAuthenticated" class="pf-card mt-4">
+      <div v-if="!isAuthenticated" class="pf-card">
         <p class="m-0 mb-2 font-semibold">未检测到平台登录态</p>
         <p class="pf-muted m-0">请先在平台控制台（/platform/console/）登录后访问动态配置中心。</p>
       </div>
 
       <template v-else>
-        <div class="pf-card mb-4 text-[13px] pf-muted">
-          双向互通已就绪：兼容 Nacos 客户端（<span class="pf-code">/api/config/compat/nacos/v1/cs/configs</span>）与 Apollo 客户端（<span class="pf-code">/api/config/compat/apollo/configs/:appId/:cluster/:ns</span>）。
+        <!-- 多列 KPI 概览 -->
+        <div class="pf-kpi-grid">
+          <div class="pf-kpi">
+            <div class="pf-kpi-label">配置总条目</div>
+            <div class="pf-kpi-value">{{ items.length }}</div>
+          </div>
+          <div class="pf-kpi">
+            <div class="pf-kpi-label">AES-GCM 加密密钥</div>
+            <div class="pf-kpi-value text-amber-600">{{ secretCount }}</div>
+          </div>
+          <div class="pf-kpi">
+            <div class="pf-kpi-label">命名空间数量</div>
+            <div class="pf-kpi-value">{{ namespaceCount }}</div>
+          </div>
+          <div class="pf-kpi">
+            <div class="pf-kpi-label">底层存储驱动</div>
+            <div class="mt-1"><pf-badge tone="info">{{ backend }}</pf-badge></div>
+          </div>
         </div>
 
-        <div v-if="isAdmin && showForm" class="pf-card mb-4">
-          <h3 class="m-0 mb-3 text-[16px] font-semibold">发布动态配置 / 加密密钥</h3>
+        <!-- 主 Tab 切换 -->
+        <div class="pf-tabs" role="tablist">
+          <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'items' }" @click="tab = 'items'">
+            配置与密钥列表 ({{ items.length }})
+          </button>
+          <button v-if="isAdmin" type="button" class="pf-tab" :class="{ 'is-active': tab === 'edit' }" @click="tab = 'edit'">
+            新增 / 更新配置
+          </button>
+          <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'compat' }" @click="tab = 'compat'">
+            Nacos / Apollo 互通
+          </button>
+        </div>
+
+        <!-- Tab 1: 配置与密钥列表（限高滚动） -->
+        <div v-if="tab === 'items'" class="pf-card flex flex-col gap-3">
+          <div class="pf-toolbar flex-wrap gap-2">
+            <input
+              v-model="filterNamespace"
+              class="w-56"
+              placeholder="按命名空间过滤（如 default）"
+              @keyup.enter="applyFilter"
+            />
+            <pf-button variant="default" size="sm" @click="applyFilter">筛选</pf-button>
+            <pf-button v-if="filterNamespace" variant="ghost" size="sm" @click="resetFilter">重置</pf-button>
+            <span class="pf-muted ml-auto text-[13px]">共 {{ items.length }} 项配置</span>
+          </div>
+
+          <div class="pf-table-scroll">
+            <table class="pf-table">
+              <thead>
+                <tr>
+                  <th>命名空间</th>
+                  <th>键名</th>
+                  <th>类型</th>
+                  <th>值预览</th>
+                  <th>版本</th>
+                  <th>更新人</th>
+                  <th>更新时间</th>
+                  <th v-if="isAdmin">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="it in items" :key="`${it.namespace}/${it.key}`">
+                  <td><pf-badge>{{ it.namespace }}</pf-badge></td>
+                  <td><span class="pf-code">{{ it.key }}</span></td>
+                  <td>
+                    <pf-badge :tone="it.encrypted ? 'warn' : 'default'">
+                      {{ it.encrypted ? "secret (AES-GCM)" : it.valType }}
+                    </pf-badge>
+                  </td>
+                  <td><span class="pf-code">{{ it.value }}</span></td>
+                  <td>v{{ it.version }}</td>
+                  <td class="pf-muted">{{ it.updatedBy || "—" }}</td>
+                  <td class="pf-muted whitespace-nowrap">{{ formatTime(it.updatedAt) }}</td>
+                  <td v-if="isAdmin" class="whitespace-nowrap">
+                    <div class="flex gap-1.5">
+                      <pf-button variant="default" size="sm" @click="editItem(it)">编辑</pf-button>
+                      <pf-button variant="danger" size="sm" @click="removeItem(it)">删除</pf-button>
+                    </div>
+                  </td>
+                </tr>
+                <tr v-if="!items.length">
+                  <td :colspan="isAdmin ? 8 : 7"><span class="pf-muted">（暂无配置项）</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tab 2: 新增 / 更新配置 -->
+        <div v-if="tab === 'edit' && isAdmin" class="pf-card">
+          <h3 class="m-0 mb-3 text-[15px] font-semibold">发布动态配置 / 加密密钥</h3>
           <form class="pf-form" @submit.prevent="submitSave">
             <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
               <div class="pf-field">
                 <label>命名空间 (Namespace / Group)</label>
                 <input v-model="form.namespace" placeholder="default / svc-cms" />
-                <span v-if="errors?.namespace" class="text-[12px] text-red-600">{{ errors.namespace }}</span>
+                <span v-if="errors?.namespace" class="text-[12px] text-rose-600">{{ errors.namespace }}</span>
               </div>
               <div class="pf-field">
                 <label>配置键名 (Key / DataId)</label>
                 <input v-model="form.key" placeholder="如 llm.api_key / feature.flag" />
-                <span v-if="errors?.key" class="text-[12px] text-red-600">{{ errors.key }}</span>
+                <span v-if="errors?.key" class="text-[12px] text-rose-600">{{ errors.key }}</span>
               </div>
               <div class="pf-field">
                 <label>类型</label>
@@ -177,61 +262,31 @@ async function removeItem(it) {
             </div>
             <div class="pf-field mt-3">
               <label>配置值</label>
-              <textarea v-model="form.value" rows="3" placeholder="输入配置内容或密钥明文（secret 类型将自动 AES-256-GCM 密文落库）"></textarea>
+              <textarea v-model="form.value" rows="4" placeholder="输入配置内容或密钥明文（secret 类型将自动 AES-256-GCM 密文落库）"></textarea>
             </div>
             <div class="pf-toolbar mt-3">
               <pf-button variant="primary" :loading="saving || undefined" @click="submitSave">发布生效</pf-button>
-              <pf-button variant="ghost" @click="showForm = false">取消</pf-button>
+              <pf-button variant="ghost" @click="tab = 'items'">返回列表</pf-button>
             </div>
           </form>
         </div>
 
-        <div class="pf-card flex flex-col gap-3">
-          <div class="pf-toolbar flex-wrap gap-2">
-            <div class="pf-field w-56">
-              <input v-model="filterNamespace" placeholder="按命名空间过滤（如 default）" @keyup.enter="applyFilter" />
+        <!-- Tab 3: 双向互通说明 -->
+        <div v-if="tab === 'compat'" class="pf-card flex flex-col gap-3">
+          <h3 class="m-0 text-[15px] font-semibold">Nacos / Apollo 客户端双向互通端点</h3>
+          <p class="pf-muted text-[13px] m-0">
+            现有微服务可零改造接入 PlatFarm 配置中心，所有 secret 项均以 AES-256-GCM 密文落库：
+          </p>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div class="pf-kpi">
+              <div class="pf-kpi-label">Nacos 兼容接口</div>
+              <div class="mt-1"><span class="pf-code">/api/config/compat/nacos/v1/cs/configs</span></div>
             </div>
-            <pf-button variant="default" size="sm" @click="applyFilter">筛选</pf-button>
-            <pf-button v-if="filterNamespace" variant="ghost" size="sm" @click="resetFilter">重置</pf-button>
-            <span class="pf-muted ml-auto text-[13px]">共 {{ items.length }} 项配置</span>
+            <div class="pf-kpi">
+              <div class="pf-kpi-label">Apollo 兼容接口</div>
+              <div class="mt-1"><span class="pf-code">/api/config/compat/apollo/configs/:appId/:cluster/:ns</span></div>
+            </div>
           </div>
-
-          <table class="pf-table">
-            <thead>
-              <tr>
-                <th>命名空间</th>
-                <th>键名</th>
-                <th>类型</th>
-                <th>值预览</th>
-                <th>版本</th>
-                <th>更新人</th>
-                <th>更新时间</th>
-                <th v-if="isAdmin">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="it in items" :key="`${it.namespace}/${it.key}`">
-                <td><pf-badge>{{ it.namespace }}</pf-badge></td>
-                <td><span class="pf-code">{{ it.key }}</span></td>
-                <td>
-                  <pf-badge :tone="it.encrypted ? 'warn' : 'default'">
-                    {{ it.encrypted ? "secret (AES-GCM)" : it.valType }}
-                  </pf-badge>
-                </td>
-                <td><span class="pf-code">{{ it.value }}</span></td>
-                <td>v{{ it.version }}</td>
-                <td class="pf-muted">{{ it.updatedBy || "—" }}</td>
-                <td class="pf-muted">{{ formatTime(it.updatedAt) }}</td>
-                <td v-if="isAdmin" class="flex gap-2">
-                  <pf-button variant="default" size="sm" @click="editItem(it)">编辑</pf-button>
-                  <pf-button variant="danger" size="sm" @click="removeItem(it)">删除</pf-button>
-                </td>
-              </tr>
-              <tr v-if="!items.length">
-                <td :colspan="isAdmin ? 8 : 7"><span class="pf-muted">（暂无配置项）</span></td>
-              </tr>
-            </tbody>
-          </table>
         </div>
       </template>
     </div>

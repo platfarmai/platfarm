@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"embed"
 	"encoding/base64"
 	"errors"
@@ -45,7 +46,8 @@ var (
 	draining    atomic.Bool
 	slugRegex   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,47}$`)
 	validDriver = map[string]bool{
-		"google": true, "discord": true, "facebook": true, "github": true,
+		"google": true, "discord": true, "x": true, "instagram": true,
+		"facebook": true, "twitch": true, "github": true,
 		"wechat": true, "feishu": true, "oidc": true, "oauth2": true,
 	}
 	reservedRouteIDs = map[string]bool{
@@ -420,7 +422,7 @@ func newRouter(db *gorm.DB) *gin.Engine {
 				driver = existing.Driver
 			}
 			if !validDriver[driver] {
-				c.JSON(400, gin.H{"error": "unsupported driver (allowed: google, discord, github, wechat, feishu, oidc, oauth2)"})
+				c.JSON(400, gin.H{"error": "unsupported driver (allowed: google, discord, x, instagram, facebook, twitch, github, wechat, feishu, oidc, oauth2)"})
 				return
 			}
 
@@ -732,8 +734,19 @@ func newRouter(db *gorm.DB) *gin.Engine {
 		}
 
 		state := newState()
-		st.putStateMeta(state, meta)
-		loc, err := p.Start(state)
+		var loc string
+		var err error
+		if pp, ok := p.(pkceProvider); ok && pp.NeedsPKCE() {
+			verifier := newState()
+			sum := sha256.Sum256([]byte(verifier))
+			challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+			meta.CodeVerifier = verifier
+			st.putStateMeta(state, meta)
+			loc, err = pp.StartWithPKCE(state, challenge)
+		} else {
+			st.putStateMeta(state, meta)
+			loc, err = p.Start(state)
+		}
 		if err != nil {
 			if errors.Is(err, ErrNotConfigured) {
 				c.JSON(501, gin.H{"error": err.Error()})
@@ -803,7 +816,13 @@ func newRouter(db *gorm.DB) *gin.Engine {
 			c.JSON(400, gin.H{"error": upstreamErr, "errorDescription": errDesc, "provider": provID})
 			return
 		}
-		profile, err := p.Callback(code)
+		var profile *ExternalProfile
+		var err error
+		if pp, ok := p.(pkceProvider); ok && pp.NeedsPKCE() {
+			profile, err = pp.CallbackWithPKCE(code, meta.CodeVerifier)
+		} else {
+			profile, err = p.Callback(code)
+		}
 		if err != nil {
 			if errors.Is(err, ErrNotConfigured) {
 				c.JSON(501, gin.H{"error": err.Error()})

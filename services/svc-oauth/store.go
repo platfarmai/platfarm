@@ -24,6 +24,7 @@ type stateMeta struct {
 	RedirectURI  string `json:"redirectUri,omitempty"`
 	ExtState     string `json:"extState,omitempty"`
 	Delivery     string `json:"delivery,omitempty"` // payload | ticket
+	CodeVerifier string `json:"codeVerifier,omitempty"`
 }
 
 // store 保存 CSRF state 与一次性兑换码：
