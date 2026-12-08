@@ -31,9 +31,7 @@ func initJobsInertia() *pfinertia.Engine {
 		DistFS:     sub,
 		EntryName:  "src/main.js",
 		CookieName: "pf_jobs_inertia_flash",
-		HeadHTML: `<link rel="stylesheet" href="/platform/ui/v1/pf-ui.css">` +
-			`<link rel="stylesheet" href="/platform/ui/v1/tw.css">` +
-			`<script src="/platform/ui/v1/pf-ui.js" defer></script>`,
+		HeadHTML:   pfinertia.DefaultPFUIHead,
 	})
 	eng.Share("system", map[string]any{
 		"service": "svc-jobs",

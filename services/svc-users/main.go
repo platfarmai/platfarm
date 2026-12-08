@@ -26,7 +26,7 @@ var distFS embed.FS
 
 const (
 	consolePrefix = "/api/users/console"
-	pfUIHead      = `<link rel="stylesheet" href="/platform/ui/v1/pf-ui.css"><link rel="stylesheet" href="/platform/ui/v1/tw.css"><script type="module" src="/platform/ui/v1/pf-ui.js"></script>`
+	pfUIHead      = pfinertia.DefaultPFUIHead
 )
 
 func main() {

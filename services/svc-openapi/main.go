@@ -24,9 +24,7 @@ var distFS embed.FS
 
 const consolePrefix = "/api/openapi/console"
 
-const pfUIHeadHTML = `<link rel="stylesheet" href="/platform/ui/v1/pf-ui.css">` + "\n  " +
-	`<link rel="stylesheet" href="/platform/ui/v1/tw.css">` + "\n  " +
-	`<script src="/platform/ui/v1/pf-ui.js" defer></script>`
+const pfUIHeadHTML = pfinertia.DefaultPFUIHead
 
 func buildRouter(ac *authClient) *gin.Engine {
 	r := gin.New()
