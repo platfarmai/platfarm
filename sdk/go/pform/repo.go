@@ -129,6 +129,26 @@ func (r *Repo[T]) Delete(ctx context.Context, id any) error {
 	return r.db.WithContext(ctx).Where(r.pkColumn()+" = ?", id).Delete(&zero).Error
 }
 
+// countStripped executes COUNT(*) on an isolated clone of q with ORDER BY and LIMIT/OFFSET stripped
+// (required by PostgreSQL without mutating q.Statement.Clauses for subsequent Find calls),
+// and preserves multi-column / no-arg DISTINCT counts via subquery wrapping.
+func (r *Repo[T]) countStripped(ctx context.Context, q *gorm.DB) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	countQ := q.Session(&gorm.Session{Initialized: true})
+	delete(countQ.Statement.Clauses, "ORDER BY")
+	delete(countQ.Statement.Clauses, "LIMIT")
+
+	var total int64
+	if countQ.Statement.Distinct && len(countQ.Statement.Selects) != 1 {
+		err := r.db.WithContext(ctx).Table("(?) AS _pf_cnt", countQ).Count(&total).Error
+		return total, err
+	}
+	err := countQ.Count(&total).Error
+	return total, err
+}
+
 // Count returns the total number of records matching optional scopes.
 func (r *Repo[T]) Count(ctx context.Context, scopes ...func(*gorm.DB) *gorm.DB) (int64, error) {
 	q := r.Query(ctx)
@@ -137,19 +157,14 @@ func (r *Repo[T]) Count(ctx context.Context, scopes ...func(*gorm.DB) *gorm.DB) 
 			q = fn(q)
 		}
 	}
-	countQ := q.Session(&gorm.Session{})
-	delete(countQ.Statement.Clauses, "ORDER BY")
-	delete(countQ.Statement.Clauses, "LIMIT")
-	var total int64
-	err := countQ.Count(&total).Error
-	return total, err
+	return r.countStripped(ctx, q)
 }
 
 // Exists reports whether at least one record matches the given WHERE clause.
 func (r *Repo[T]) Exists(ctx context.Context, query any, args ...any) (bool, error) {
-	var total int64
-	err := r.Query(ctx).Where(query, args...).Limit(1).Count(&total).Error
-	return total > 0, err
+	var hit int
+	err := r.Query(ctx).Select("1").Where(query, args...).Limit(1).Scan(&hit).Error
+	return hit == 1, err
 }
 
 // Paginate executes a count query + offset/limit fetch and returns Page[T].
@@ -170,21 +185,17 @@ func (r *Repo[T]) Paginate(ctx context.Context, page, perPage int, scopes ...fun
 			q = fn(q)
 		}
 	}
-	base := q.Session(&gorm.Session{})
+	base := q.Session(&gorm.Session{Initialized: true})
 
-	countQ := base.Session(&gorm.Session{})
-	delete(countQ.Statement.Clauses, "ORDER BY")
-	delete(countQ.Statement.Clauses, "LIMIT")
-
-	var total int64
-	if err := countQ.Count(&total).Error; err != nil {
+	total, err := r.countStripped(ctx, base)
+	if err != nil {
 		return nil, err
 	}
 
 	items := make([]T, 0)
 	offset := (page - 1) * perPage
 	if total > 0 {
-		if err := base.Session(&gorm.Session{}).Offset(offset).Limit(perPage).Find(&items).Error; err != nil {
+		if err := base.Session(&gorm.Session{Initialized: true}).Offset(offset).Limit(perPage).Find(&items).Error; err != nil {
 			return nil, err
 		}
 	}

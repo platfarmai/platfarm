@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -166,19 +167,45 @@ func firstForwardedHost(r *http.Request) string {
 }
 
 // sanitizeReturnOrigin 允许在受信任的多子域站点间回跳（如 https://fc.mmom.com），
-// 仅当 host 匹配 SELF_URL 或显式配置的 OAUTH_ALLOWED_RETURN_HOSTS（精确主机名或 *.domain 通配）时放行。
+// 仅当 host[:port] 匹配 SELF_URL 或显式配置的 OAUTH_ALLOWED_RETURN_HOSTS（精确主机名、*.domain 通配或显式 host:port）时放行。
 func sanitizeReturnOrigin(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "\\\r\n\t ") {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" || u.User != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	if strings.HasSuffix(u.Host, ":") {
 		return ""
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 	if host == "" {
 		return ""
 	}
+	port := u.Port()
+
+	su, serr := url.Parse(selfURL())
+	if serr == nil && strings.EqualFold(su.Scheme, "https") && scheme == "http" {
+		if host != "localhost" && host != "127.0.0.1" {
+			return ""
+		}
+	}
+
 	allowed := false
-	if su, serr := url.Parse(selfURL()); serr == nil && strings.EqualFold(strings.TrimSuffix(su.Hostname(), "."), host) {
-		allowed = true
+	if serr == nil {
+		selfHost := strings.ToLower(strings.TrimSuffix(su.Hostname(), "."))
+		if selfHost != "" && host == selfHost && port == su.Port() {
+			allowed = true
+		}
 	}
 	if !allowed {
 		for _, rule := range strings.Split(os.Getenv("OAUTH_ALLOWED_RETURN_HOSTS"), ",") {
@@ -186,13 +213,34 @@ func sanitizeReturnOrigin(raw string) string {
 			if r == "" {
 				continue
 			}
-			if strings.HasPrefix(r, "*.") {
-				suf := r[1:]
+			ruleHost := r
+			rulePort := ""
+			if strings.Contains(r, "://") {
+				ru, rerr := url.Parse(r)
+				if rerr != nil || ru.Host == "" || !strings.EqualFold(ru.Scheme, scheme) {
+					continue
+				}
+				ruleHost = ru.Hostname()
+				rulePort = ru.Port()
+			} else if strings.Contains(r, ":") {
+				h, p, perr := net.SplitHostPort(r)
+				if perr != nil || p == "" {
+					continue
+				}
+				ruleHost = h
+				rulePort = p
+			}
+			ruleHost = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(ruleHost)), ".")
+			if ruleHost == "" || port != rulePort {
+				continue
+			}
+			if strings.HasPrefix(ruleHost, "*.") {
+				suf := ruleHost[1:]
 				if len(host) > len(suf) && strings.HasSuffix(host, suf) {
 					allowed = true
 					break
 				}
-			} else if host == r {
+			} else if host == ruleHost {
 				allowed = true
 				break
 			}
@@ -201,7 +249,14 @@ func sanitizeReturnOrigin(raw string) string {
 	if !allowed {
 		return ""
 	}
-	return u.Scheme + "://" + u.Host
+	outHost := host
+	if strings.Contains(outHost, ":") {
+		outHost = "[" + outHost + "]"
+	}
+	if port != "" {
+		return scheme + "://" + outHost + ":" + port
+	}
+	return scheme + "://" + outHost
 }
 
 func newRouter(db *gorm.DB) *gin.Engine {
@@ -386,7 +441,7 @@ func newRouter(db *gorm.DB) *gin.Engine {
 				return
 			}
 			id := strings.ToLower(strings.TrimSpace(c.Param("id")))
-			if !slugRegex.MatchString(id) || reservedRouteIDs[id] {
+			if (!slugRegex.MatchString(id) && !isBuiltinPresetID(id)) || reservedRouteIDs[id] {
 				c.JSON(400, gin.H{"error": "invalid or reserved provider id (use 2-48 chars a-z0-9_-)"})
 				return
 			}
@@ -467,7 +522,15 @@ func newRouter(db *gorm.DB) *gin.Engine {
 			}
 			authStyle := strings.ToLower(strings.TrimSpace(in.AuthStyle))
 			if authStyle != "post" && authStyle != "basic" && authStyle != "json" {
-				authStyle = firstNonEmpty(existing.AuthStyle, "post")
+				defaultStyle := "post"
+				if driver == "x" {
+					defaultStyle = "basic"
+				}
+				if driver == "x" && (existing.AuthStyle == "" || (id == "x" && existing.AuthURL == "")) {
+					authStyle = "basic"
+				} else {
+					authStyle = firstNonEmpty(existing.AuthStyle, defaultStyle)
+				}
 			}
 
 			row := OAuthProviderRow{
@@ -686,7 +749,8 @@ func newRouter(db *gorm.DB) *gin.Engine {
 				c.JSON(501, gin.H{"error": rerr.Error()})
 				return
 			}
-			c.JSON(500, gin.H{"error": rerr.Error()})
+			log.Printf("svc-oauth: authorize resolve %s failed: %v", provID, sanitizeOutboundErr(rerr))
+			c.JSON(500, gin.H{"error": "oauth provider unavailable"})
 			return
 		}
 
@@ -737,7 +801,7 @@ func newRouter(db *gorm.DB) *gin.Engine {
 		var loc string
 		var err error
 		if pp, ok := p.(pkceProvider); ok && pp.NeedsPKCE() {
-			verifier := newState()
+			verifier := newPKCEVerifier()
 			sum := sha256.Sum256([]byte(verifier))
 			challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 			meta.CodeVerifier = verifier
@@ -752,7 +816,8 @@ func newRouter(db *gorm.DB) *gin.Engine {
 				c.JSON(501, gin.H{"error": err.Error()})
 				return
 			}
-			c.JSON(500, gin.H{"error": err.Error()})
+			log.Printf("svc-oauth: authorize start %s failed: %v", provID, sanitizeOutboundErr(err))
+			c.JSON(500, gin.H{"error": "failed to initiate oauth authorization"})
 			return
 		}
 		c.Redirect(http.StatusFound, loc)
@@ -770,7 +835,8 @@ func newRouter(db *gorm.DB) *gin.Engine {
 				c.JSON(501, gin.H{"error": rerr.Error()})
 				return
 			}
-			c.JSON(500, gin.H{"error": rerr.Error()})
+			log.Printf("svc-oauth: callback resolve %s failed: %v", provID, sanitizeOutboundErr(rerr))
+			c.JSON(500, gin.H{"error": "oauth provider unavailable"})
 			return
 		}
 		state := c.Query("state")
@@ -809,7 +875,11 @@ func newRouter(db *gorm.DB) *gin.Engine {
 					}
 					q.Set("provider", provID)
 					u.RawQuery = q.Encode()
-					c.Redirect(http.StatusFound, u.String())
+					dest := u.String()
+					if origin := sanitizeReturnOrigin(meta.ReturnOrigin); origin != "" {
+						dest = origin + dest
+					}
+					c.Redirect(http.StatusFound, dest)
 					return
 				}
 			}
@@ -828,7 +898,8 @@ func newRouter(db *gorm.DB) *gin.Engine {
 				c.JSON(501, gin.H{"error": err.Error()})
 				return
 			}
-			c.JSON(500, gin.H{"error": err.Error()})
+			log.Printf("svc-oauth: callback %s failed: %v", provID, sanitizeOutboundErr(err))
+			c.JSON(500, gin.H{"error": "oauth callback exchange failed"})
 			return
 		}
 
@@ -853,7 +924,8 @@ func newRouter(db *gorm.DB) *gin.Engine {
 			if cl.IssuePlatformUser {
 				tokens, exErr := exchangeExternal(profile)
 				if exErr != nil {
-					c.JSON(500, gin.H{"error": exErr.Error()})
+					log.Printf("svc-oauth: callback %s external-login failed: %v", provID, sanitizeOutboundErr(exErr))
+					c.JSON(500, gin.H{"error": "failed to provision platform session"})
 					return
 				}
 				exchangeCode = newState()
@@ -902,7 +974,8 @@ func newRouter(db *gorm.DB) *gin.Engine {
 				st.putCode("ext:"+ticket, ticketData)
 				loc, berr := buildSignedTicketRedirectURL(meta.RedirectURI, cl.ClientID, signingSecret, ticket, meta.ExtState)
 				if berr != nil {
-					c.JSON(500, gin.H{"error": berr.Error()})
+					log.Printf("svc-oauth: callback %s build ticket redirect failed: %v", provID, sanitizeOutboundErr(berr))
+					c.JSON(500, gin.H{"error": "failed to build client redirect"})
 					return
 				}
 				c.Redirect(http.StatusFound, loc)
@@ -911,7 +984,8 @@ func newRouter(db *gorm.DB) *gin.Engine {
 
 			loc, berr := buildSignedPayloadRedirectURL(meta.RedirectURI, cl, signingSecret, assertion)
 			if berr != nil {
-				c.JSON(500, gin.H{"error": berr.Error()})
+				log.Printf("svc-oauth: callback %s build payload redirect failed: %v", provID, sanitizeOutboundErr(berr))
+				c.JSON(500, gin.H{"error": "failed to build client redirect"})
 				return
 			}
 			c.Redirect(http.StatusFound, loc)
@@ -921,7 +995,8 @@ func newRouter(db *gorm.DB) *gin.Engine {
 		// 分支 B：默认系统内应用登录模式
 		tokens, err := exchangeExternal(profile)
 		if err != nil {
-			c.JSON(500, gin.H{"error": err.Error()})
+			log.Printf("svc-oauth: callback %s external-login failed: %v", provID, sanitizeOutboundErr(err))
+			c.JSON(500, gin.H{"error": "failed to exchange oauth identity"})
 			return
 		}
 		tokens["profile"] = map[string]any{
@@ -983,6 +1058,14 @@ func isDevMockEnabled() bool {
 
 func newState() string {
 	b := make([]byte, 18)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// newPKCEVerifier generates a 43-character URL-safe base64 string (32 random bytes),
+// strictly compliant with RFC 7636 §4.1 (43..128 characters).
+func newPKCEVerifier() string {
+	b := make([]byte, 32)
 	_, _ = rand.Read(b)
 	return base64.RawURLEncoding.EncodeToString(b)
 }

@@ -61,7 +61,7 @@ func serviceToken() (string, error) {
 	})
 	resp, err := authHTTP.Post(authURL()+"/auth/service-token", "application/json", bytes.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("service-token: %w", err)
+		return "", fmt.Errorf("service-token: %w", sanitizeOutboundErr(err))
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
@@ -106,13 +106,13 @@ func exchangeExternal(profile *ExternalProfile) (map[string]any, error) {
 		}
 		req, err := http.NewRequest(http.MethodPost, authURL()+"/internal/auth/external-login", bytes.NewReader(body))
 		if err != nil {
-			return nil, fmt.Errorf("external-login: %w", err)
+			return nil, fmt.Errorf("external-login: %w", sanitizeOutboundErr(err))
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+tok)
 		resp, err := authHTTP.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("external-login: %w", err)
+			return nil, fmt.Errorf("external-login: %w", sanitizeOutboundErr(err))
 		}
 		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
@@ -149,14 +149,14 @@ func bindExternal(userAccessJWT string, profile *ExternalProfile) error {
 		}
 		req, err := http.NewRequest(http.MethodPost, authURL()+"/internal/auth/bind-external", bytes.NewReader(body))
 		if err != nil {
-			return fmt.Errorf("bind-external: %w", err)
+			return fmt.Errorf("bind-external: %w", sanitizeOutboundErr(err))
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("X-PF-User-Token", userAccessJWT)
 		resp, err := authHTTP.Do(req)
 		if err != nil {
-			return fmt.Errorf("bind-external: %w", err)
+			return fmt.Errorf("bind-external: %w", sanitizeOutboundErr(err))
 		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()

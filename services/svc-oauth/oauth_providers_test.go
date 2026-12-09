@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -79,6 +83,7 @@ func TestDiscordGoogleAndZeroCodeCustomOIDCFlow(t *testing.T) {
 				"id":          "987654321",
 				"global_name": "DiscordGamer",
 				"email":       "gamer@discord.test",
+				"verified":    true,
 			})
 		case "/linuxdo/.well-known/openid-configuration":
 			base := "http://" + r.Host + "/linuxdo"
@@ -264,6 +269,7 @@ func TestExternalRedirectAllowlistHMACAndAESGCMAndTicketMode(t *testing.T) {
 				"id":          "777888999",
 				"global_name": "ExternalSiteUser",
 				"email":       "secret-user@shop.test",
+				"verified":    true,
 			})
 		default:
 			http.NotFound(w, r)
@@ -457,6 +463,7 @@ func TestProfileAvatarExtraErrorRedirectAndJSONTokenStyle(t *testing.T) {
 				"discriminator": "0001",
 				"avatar":        "a_hash123",
 				"email":         "gamer01@test.gg",
+				"verified":      true,
 			})
 		case "/wallet/token":
 			if !strings.Contains(r.Header.Get("Content-Type"), "application/json") {
@@ -681,5 +688,435 @@ func TestOAuthSecurityHardening(t *testing.T) {
 	r.ServeHTTP(wSSRF, reqSSRF)
 	if wSSRF.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on SSRF issuerUrl, got %d %s", wSSRF.Code, wSSRF.Body.String())
+	}
+}
+
+func TestBatch1OAuthProtocolPrecisionEmailVerificationAndHardening(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("PFNET_ALLOW_LOCAL_TEST", "1")
+	t.Setenv("OAUTH_SECRET_KEY", "batch1-test-master-secret-key-32b")
+	t.Setenv("SELF_URL", "https://sso.platfarm.test")
+	t.Setenv("OAUTH_ALLOWED_RETURN_HOSTS", "*.platfarm.test,localhost:5173,*.dev.local:8443")
+	adminJWT := setupTestAdminJWT(t)
+
+	var (
+		gotXChallenge string
+		gotXVerifier  string
+		gotXBasicUser string
+		gotXBasicPass string
+		gotIGCode     string
+		discordVerif  any = false
+		twitchVerif   any = false
+	)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/auth/service-token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"accessToken": "svc-tok-b1"})
+		case "/internal/auth/external-login":
+			var req map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"accessToken": "jwt-" + req["Provider"] + "-" + req["ExternalId"],
+			})
+		case "/x/token":
+			_ = r.ParseForm()
+			gotXVerifier = r.FormValue("code_verifier")
+			u, p, ok := r.BasicAuth()
+			if !ok || r.FormValue("client_secret") != "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_client", "error_description": "expected HTTP Basic auth without form client_secret"})
+				return
+			}
+			gotXBasicUser, gotXBasicPass = u, p
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "x-tok-1"})
+		case "/x/me":
+			// 19-digit Snowflake integer ID + confirmed_email
+			_, _ = w.Write([]byte(`{"data":{"id":1892345678901234567,"name":"XBuilder","username":"xbuilder","confirmed_email":"x@verified.test"}}`))
+		case "/ig/token":
+			_ = r.ParseForm()
+			gotIGCode = r.FormValue("code")
+			if gotIGCode == "bad-meta-err" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"Invalid verification code format.","type":"OAuthException","code":100}}`))
+				return
+			}
+			// Instagram Business Login array token response + 17-digit user_id (> 2^53)
+			_, _ = w.Write([]byte(`{"data":[{"access_token":"ig-array-tok-99","user_id":17841400000000001,"permissions":"instagram_business_basic"}]}`))
+		case "/ig/me":
+			// 17-digit unquoted integer user_id (> 2^53, would round to 17841400000000000 in float64!)
+			_, _ = w.Write([]byte(`{"user_id":17841400000000001,"username":"insta_creator","name":"Insta Creator"}`))
+		case "/discord/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "dc-tok-b1"})
+		case "/discord/me":
+			payload := map[string]any{
+				"id":       "123456789012345678",
+				"username": "dc_unverified",
+				"email":    "spoofed@victim.com",
+			}
+			if discordVerif != nil {
+				payload["verified"] = discordVerif
+			}
+			_ = json.NewEncoder(w).Encode(payload)
+		case "/twitch/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tw-tok-b1"})
+		case "/twitch/userinfo":
+			payload := map[string]any{
+				"sub":                "998877",
+				"preferred_username": "twitch_streamer",
+				"email":              "unverified@twitch.test",
+			}
+			if twitchVerif != nil {
+				payload["email_verified"] = twitchVerif
+			}
+			_ = json.NewEncoder(w).Encode(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	t.Setenv("AUTH_URL", upstream.URL)
+	t.Setenv("PF_CLIENT_ID", "svc-oauth")
+	t.Setenv("PF_CLIENT_SECRET", "sec")
+
+	origAuthHTTP := authHTTP
+	authHTTP = upstream.Client()
+	origOverride := outboundHTTPOverride
+	outboundHTTPOverride = upstream.Client()
+	defer func() {
+		authHTTP = origAuthHTTP
+		outboundHTTPOverride = origOverride
+	}()
+
+	db, err := pform.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initOAuthDB(db); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify seeded X preset defaults to auth_style = "basic"
+	var seededX OAuthProviderRow
+	if err := db.Where("id = ?", "x").First(&seededX).Error; err != nil {
+		t.Fatalf("load seeded x: %v", err)
+	}
+	if seededX.AuthStyle != "basic" {
+		t.Fatalf("expected seeded x auth_style='basic', got %q", seededX.AuthStyle)
+	}
+
+	st = newStore(db)
+	r := newRouter(db)
+
+	putProv := func(id string, cfg map[string]any) OAuthProviderRow {
+		t.Helper()
+		raw, _ := json.Marshal(cfg)
+		req := httptest.NewRequest(http.MethodPut, "/api/oauth/admin/providers/"+id, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+adminJWT)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatalf("PUT provider %s failed: %d %s", id, w.Code, w.Body.String())
+		}
+		var out struct {
+			Provider OAuthProviderRow `json:"provider"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return out.Provider
+	}
+
+	// ── 1. [C-03] & [M-02]: X OAuth 2.0 43-char PKCE verifier + Basic Auth default + data.confirmed_email + 19-digit Snowflake ID ──
+	// Even if an old DB row had auth_style="post" and empty auth_url, PUT with empty authStyle heals it to "basic"
+	_ = db.Model(&OAuthProviderRow{}).Where("id = ?", "x").Updates(map[string]any{"auth_style": "post", "auth_url": ""}).Error
+	xRow := putProv("x", map[string]any{
+		"driver": "x", "displayName": "X", "enabled": true,
+		"clientId": "x-cid", "clientSecret": "x-csec",
+		"authUrl": upstream.URL + "/x/authorize", "tokenUrl": upstream.URL + "/x/token", "userInfoUrl": upstream.URL + "/x/me",
+	})
+	if xRow.AuthStyle != "basic" {
+		t.Fatalf("expected PUT /providers/x with empty authStyle to default to 'basic', got %q", xRow.AuthStyle)
+	}
+
+	wXAuth := httptest.NewRecorder()
+	r.ServeHTTP(wXAuth, httptest.NewRequest(http.MethodGet, "/api/oauth/x/authorize", nil))
+	if wXAuth.Code != http.StatusFound {
+		t.Fatalf("x authorize got %d %s", wXAuth.Code, wXAuth.Body.String())
+	}
+	uXAuth, _ := url.Parse(wXAuth.Header().Get("Location"))
+	gotXChallenge = uXAuth.Query().Get("code_challenge")
+	if uXAuth.Query().Get("code_challenge_method") != "S256" || gotXChallenge == "" {
+		t.Fatalf("missing PKCE S256 challenge on X authorize URL: %s", uXAuth)
+	}
+
+	wXCb := httptest.NewRecorder()
+	r.ServeHTTP(wXCb, httptest.NewRequest(http.MethodGet, "/api/oauth/x/callback?code=xcode1&state="+url.QueryEscape(uXAuth.Query().Get("state")), nil))
+	if wXCb.Code != 200 {
+		t.Fatalf("x callback failed: %d %s", wXCb.Code, wXCb.Body.String())
+	}
+	if len(gotXVerifier) != 43 {
+		t.Fatalf("expected RFC 7636 43-char PKCE code_verifier, got len=%d (%q)", len(gotXVerifier), gotXVerifier)
+	}
+	sum := sha256.Sum256([]byte(gotXVerifier))
+	if base64.RawURLEncoding.EncodeToString(sum[:]) != gotXChallenge {
+		t.Fatalf("PKCE S256 challenge mismatch for verifier %q", gotXVerifier)
+	}
+	if gotXBasicUser != "x-cid" || gotXBasicPass != "x-csec" {
+		t.Fatalf("expected X Basic auth credentials, got %q / %q", gotXBasicUser, gotXBasicPass)
+	}
+	var xCb map[string]any
+	_ = json.Unmarshal(wXCb.Body.Bytes(), &xCb)
+	xExBody, _ := json.Marshal(map[string]any{"code": xCb["exchangeCode"]})
+	wXEx := httptest.NewRecorder()
+	r.ServeHTTP(wXEx, httptest.NewRequest(http.MethodPost, "/api/oauth/exchange", bytes.NewReader(xExBody)))
+	if wXEx.Code != 200 || !strings.Contains(wXEx.Body.String(), `"1892345678901234567"`) || !strings.Contains(wXEx.Body.String(), `"x@verified.test"`) {
+		t.Fatalf("expected exact 19-digit X ID and confirmed_email, got %d %s", wXEx.Code, wXEx.Body.String())
+	}
+
+	// ── 2. [C-02] & [H-02]: Instagram 17-digit integer user_id (17841400000000001), data[0].access_token, & #_ code strip ──
+	putProv("instagram", map[string]any{
+		"driver": "instagram", "displayName": "Instagram", "enabled": true,
+		"clientId": "ig-cid", "clientSecret": "ig-sec",
+		"authUrl": upstream.URL + "/ig/authorize", "tokenUrl": upstream.URL + "/ig/token", "userInfoUrl": upstream.URL + "/ig/me",
+	})
+	wIGAuth := httptest.NewRecorder()
+	r.ServeHTTP(wIGAuth, httptest.NewRequest(http.MethodGet, "/api/oauth/instagram/authorize", nil))
+	uIGAuth, _ := url.Parse(wIGAuth.Header().Get("Location"))
+	wIGCb := httptest.NewRecorder()
+	// Pass code with trailing #_ (URL-encoded %23_)
+	r.ServeHTTP(wIGCb, httptest.NewRequest(http.MethodGet, "/api/oauth/instagram/callback?code=ig_raw_code%23_&state="+url.QueryEscape(uIGAuth.Query().Get("state")), nil))
+	if wIGCb.Code != 200 {
+		t.Fatalf("instagram callback failed: %d %s", wIGCb.Code, wIGCb.Body.String())
+	}
+	if gotIGCode != "ig_raw_code" {
+		t.Fatalf("expected trailing #_ stripped from Instagram code, got %q", gotIGCode)
+	}
+	var igCb map[string]any
+	_ = json.Unmarshal(wIGCb.Body.Bytes(), &igCb)
+	igExBody, _ := json.Marshal(map[string]any{"code": igCb["exchangeCode"]})
+	wIGEx := httptest.NewRecorder()
+	r.ServeHTTP(wIGEx, httptest.NewRequest(http.MethodPost, "/api/oauth/exchange", bytes.NewReader(igExBody)))
+	if wIGEx.Code != 200 || !strings.Contains(wIGEx.Body.String(), `"17841400000000001"`) {
+		t.Fatalf("expected exact 17-digit Instagram user_id 17841400000000001 without float64 rounding, got %d %s", wIGEx.Code, wIGEx.Body.String())
+	}
+
+	// Verify Meta Graph object error format in parseOAuthTokenResponse
+	igDrv, err := buildDriverFromRow(OAuthProviderRow{
+		ID: "instagram", Driver: "instagram", ClientID: "ig-cid",
+		AuthURL: upstream.URL + "/ig/authorize", TokenURL: upstream.URL + "/ig/token", UserInfoURL: upstream.URL + "/ig/me",
+	}, "ig-sec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := igDrv.Callback("bad-meta-err#_"); err == nil || !strings.Contains(err.Error(), "OAuthException: Invalid verification code format.") {
+		t.Fatalf("expected formatted Meta Graph OAuthException error, got %v", err)
+	}
+
+	// ── 3. [H-10] & [M-02]: Discord & Twitch unverified email scrubbing + Twitch OIDC claims param ──
+	putProv("discord", map[string]any{
+		"driver": "discord", "displayName": "Discord", "enabled": true,
+		"clientId": "dc-cid", "clientSecret": "dc-sec",
+		"authUrl": upstream.URL + "/discord/authorize", "tokenUrl": upstream.URL + "/discord/token", "userInfoUrl": upstream.URL + "/discord/me",
+	})
+	putProv("twitch", map[string]any{
+		"driver": "twitch", "displayName": "Twitch", "enabled": true,
+		"clientId": "tw-cid", "clientSecret": "tw-sec",
+		"authUrl": upstream.URL + "/twitch/authorize", "tokenUrl": upstream.URL + "/twitch/token", "userInfoUrl": upstream.URL + "/twitch/userinfo",
+	})
+
+	runProfileExchange := func(prov string) map[string]any {
+		t.Helper()
+		wA := httptest.NewRecorder()
+		r.ServeHTTP(wA, httptest.NewRequest(http.MethodGet, "/api/oauth/"+prov+"/authorize", nil))
+		if wA.Code != http.StatusFound {
+			t.Fatalf("%s authorize failed: %d", prov, wA.Code)
+		}
+		uA, _ := url.Parse(wA.Header().Get("Location"))
+		if prov == "twitch" && !strings.Contains(uA.Query().Get("claims"), `"email_verified":null`) {
+			t.Fatalf("expected Twitch OIDC claims parameter in authorize URL, got %q", uA.String())
+		}
+		wC := httptest.NewRecorder()
+		r.ServeHTTP(wC, httptest.NewRequest(http.MethodGet, "/api/oauth/"+prov+"/callback?code=c&state="+url.QueryEscape(uA.Query().Get("state")), nil))
+		if wC.Code != 200 {
+			t.Fatalf("%s callback failed: %d %s", prov, wC.Code, wC.Body.String())
+		}
+		var cb map[string]any
+		_ = json.Unmarshal(wC.Body.Bytes(), &cb)
+		exB, _ := json.Marshal(map[string]any{"code": cb["exchangeCode"]})
+		wE := httptest.NewRecorder()
+		r.ServeHTTP(wE, httptest.NewRequest(http.MethodPost, "/api/oauth/exchange", bytes.NewReader(exB)))
+		var tokOut map[string]any
+		_ = json.Unmarshal(wE.Body.Bytes(), &tokOut)
+		prof, _ := tokOut["profile"].(map[string]any)
+		return prof
+	}
+
+	discordVerif = false
+	if prof := runProfileExchange("discord"); prof["email"] != "" {
+		t.Fatalf("expected unverified Discord email to be scrubbed, got %v", prof["email"])
+	}
+	discordVerif = nil // missing verified field
+	if prof := runProfileExchange("discord"); prof["email"] != "" {
+		t.Fatalf("expected Discord email without verified=true to be scrubbed, got %v", prof["email"])
+	}
+	twitchVerif = false
+	if prof := runProfileExchange("twitch"); prof["email"] != "" {
+		t.Fatalf("expected unverified Twitch email to be scrubbed, got %v", prof["email"])
+	}
+	twitchVerif = "true"
+	if prof := runProfileExchange("twitch"); prof["email"] != "unverified@twitch.test" {
+		t.Fatalf("expected verified Twitch email to be retained, got %v", prof["email"])
+	}
+
+	// ── 4. [H-03]: sanitizeReturnOrigin downgrade/port-injection hardening + upstreamErr preserving ReturnOrigin ──
+	if got := sanitizeReturnOrigin("http://shop.platfarm.test"); got != "" {
+		t.Fatalf("expected http:// downgrade to be blocked when SELF_URL is https://, got %q", got)
+	}
+	if got := sanitizeReturnOrigin("https://shop.platfarm.test:9999"); got != "" {
+		t.Fatalf("expected :9999 port injection on *.platfarm.test to be blocked, got %q", got)
+	}
+	if got := sanitizeReturnOrigin("https://user:pass@shop.platfarm.test"); got != "" {
+		t.Fatalf("expected userinfo origin to be rejected, got %q", got)
+	}
+	if got := sanitizeReturnOrigin("https://shop.platfarm.test/evil"); got != "" {
+		t.Fatalf("expected non-root path in origin to be rejected, got %q", got)
+	}
+	if got := sanitizeReturnOrigin("https://Shop.Platfarm.Test."); got != "https://shop.platfarm.test" {
+		t.Fatalf("expected normalized origin without trailing dot, got %q", got)
+	}
+	if got := sanitizeReturnOrigin("http://localhost:5173"); got != "http://localhost:5173" {
+		t.Fatalf("expected explicit localhost:5173 dev origin to be allowed, got %q", got)
+	}
+	if got := sanitizeReturnOrigin("http://localhost:9999"); got != "" {
+		t.Fatalf("expected unlisted localhost:9999 port to be rejected, got %q", got)
+	}
+	if got := sanitizeReturnOrigin("https://app.dev.local:8443"); got != "https://app.dev.local:8443" {
+		t.Fatalf("expected wildcard host:port *.dev.local:8443 to match, got %q", got)
+	}
+
+	// Verify upstreamErr (?error=access_denied) preserves ReturnOrigin + ReturnTo
+	wErrAuth := httptest.NewRecorder()
+	r.ServeHTTP(wErrAuth, httptest.NewRequest(http.MethodGet,
+		"/api/oauth/discord/authorize?return_origin="+url.QueryEscape("https://portal.platfarm.test.")+"&return_to="+url.QueryEscape("/login"), nil))
+	uErrAuth, _ := url.Parse(wErrAuth.Header().Get("Location"))
+	wErrCb := httptest.NewRecorder()
+	r.ServeHTTP(wErrCb, httptest.NewRequest(http.MethodGet,
+		"/api/oauth/discord/callback?error=access_denied&error_description=cancelled&state="+url.QueryEscape(uErrAuth.Query().Get("state")), nil))
+	if wErrCb.Code != http.StatusFound {
+		t.Fatalf("expected 302 on upstream error with return_to, got %d", wErrCb.Code)
+	}
+	errRedir := wErrCb.Header().Get("Location")
+	if !strings.HasPrefix(errRedir, "https://portal.platfarm.test/login?") || !strings.Contains(errRedir, "oauth_error=access_denied") {
+		t.Fatalf("expected upstream error redirect to preserve ReturnOrigin, got %q", errRedir)
+	}
+
+	// ── 5. [H-01]: WeChat transport error & callback response never leak secret or raw internal URLs ──
+	t.Setenv("WECHAT_APPID", "wx-app-123")
+	t.Setenv("WECHAT_SECRET", "SUPER_SECRET_WECHAT_KEY_999")
+	wxP := newWeChatProvider()
+	origWXGet := wechatGet
+	wechatGet = func(rawURL string) (*http.Response, error) {
+		return nil, &url.Error{
+			Op:  "Get",
+			URL: rawURL,
+			Err: errors.New("dial tcp 198.51.100.9:443: i/o timeout"),
+		}
+	}
+	defer func() { wechatGet = origWXGet }()
+
+	_, wxErr := wxP.Callback("wx-code")
+	if wxErr == nil {
+		t.Fatal("expected WeChat transport error")
+	}
+	if strings.Contains(wxErr.Error(), "SUPER_SECRET_WECHAT_KEY_999") || strings.Contains(wxErr.Error(), "secret=") || strings.Contains(wxErr.Error(), "api.weixin.qq.com") {
+		t.Fatalf("WeChat transport error leaked secret or URL: %v", wxErr)
+	}
+
+	// Also verify HTTP /callback returns sanitized error body without internal URLs
+	putProv("wechat", map[string]any{
+		"driver": "wechat", "displayName": "WeChat", "enabled": true,
+		"clientId": "wx-app-123", "clientSecret": "SUPER_SECRET_WECHAT_KEY_999",
+	})
+	wWXAuth := httptest.NewRecorder()
+	r.ServeHTTP(wWXAuth, httptest.NewRequest(http.MethodGet, "/api/oauth/wechat/authorize", nil))
+	uWXAuth, _ := url.Parse(wWXAuth.Header().Get("Location"))
+	uWXClean, _ := url.Parse(strings.TrimSuffix(uWXAuth.String(), "#wechat_redirect"))
+	wWXCb := httptest.NewRecorder()
+	r.ServeHTTP(wWXCb, httptest.NewRequest(http.MethodGet, "/api/oauth/wechat/callback?code=wx-c&state="+url.QueryEscape(uWXClean.Query().Get("state")), nil))
+	if wWXCb.Code != 500 || strings.Contains(wWXCb.Body.String(), "SUPER_SECRET_WECHAT_KEY_999") || strings.Contains(wWXCb.Body.String(), "weixin.qq.com") {
+		t.Fatalf("unexpected callback error body: %d %s", wWXCb.Code, wWXCb.Body.String())
+	}
+
+	// ── 6. [M-04]: Store keeps s.rdb when startup Ping fails and falls back to DB on Redis transport errors ──
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	t.Setenv("PF_REDIS_URL", "redis://"+closedAddr+"/0?dial_timeout=30ms&read_timeout=30ms&write_timeout=30ms&max_retries=0")
+	fallbackStore := newStore(db)
+	if fallbackStore.rdb == nil {
+		t.Fatal("expected s.rdb to remain initialized when redis.ParseURL succeeds despite startup Ping failure")
+	}
+	fallbackStore.putStateMeta("st-fallback-1", stateMeta{Provider: "discord", ReturnTo: "/dashboard"})
+	gotMeta, ok := fallbackStore.takeStateMeta("st-fallback-1")
+	if !ok || gotMeta.Provider != "discord" || gotMeta.ReturnTo != "/dashboard" {
+		t.Fatalf("expected DB fallback to preserve stateMeta when Redis is unreachable, got ok=%v meta=%+v", ok, gotMeta)
+	}
+	fallbackStore.putCode("code-fallback-1", map[string]any{"accessToken": "tok-db-fallback"})
+	gotTok := fallbackStore.takeCode("code-fallback-1")
+	if gotTok == nil || gotTok["accessToken"] != "tok-db-fallback" {
+		t.Fatalf("expected DB fallback to preserve exchange code when Redis is unreachable, got %v", gotTok)
+	}
+}
+
+func TestMigration003HealsExistingBuiltinXAuthStyle(t *testing.T) {
+	db, err := pform.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an existing v1/v2 database prior to 003_x_auth_style.sql where builtin X was seeded as 'post'
+	for _, stmt := range []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		`INSERT INTO schema_migrations (version, name) VALUES (1, '001_oauth.sql'), (2, '002_redirect_clients.sql')`,
+	} {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw001, _ := migrationsFS.ReadFile("migrations/001_oauth.sql")
+	raw002, _ := migrationsFS.ReadFile("migrations/002_redirect_clients.sql")
+	adapt := func(b []byte) string {
+		s := strings.ReplaceAll(string(b), "TIMESTAMPTZ", "TIMESTAMP")
+		return strings.ReplaceAll(s, "NOW()", "CURRENT_TIMESTAMP")
+	}
+	if err := db.Exec(adapt(raw001)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(adapt(raw002)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&OAuthProviderRow{ID: "x", Driver: "x", DisplayName: "X (Twitter)", AuthStyle: "post"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&OAuthProviderRow{ID: "x-custom", Driver: "x", DisplayName: "Custom X", AuthURL: "https://custom.x.test/auth", AuthStyle: "post"}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := initOAuthDB(db); err != nil {
+		t.Fatalf("initOAuthDB upgrade failed: %v", err)
+	}
+	var healed, custom OAuthProviderRow
+	_ = db.Where("id = ?", "x").First(&healed).Error
+	_ = db.Where("id = ?", "x-custom").First(&custom).Error
+	if healed.AuthStyle != "basic" {
+		t.Fatalf("expected 003_x_auth_style.sql to heal builtin x to 'basic', got %q", healed.AuthStyle)
+	}
+	if custom.AuthStyle != "post" {
+		t.Fatalf("expected custom x provider with explicit auth_url to keep 'post', got %q", custom.AuthStyle)
 	}
 }

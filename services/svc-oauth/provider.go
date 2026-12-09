@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -216,4 +217,34 @@ func envOrEmpty(name string) string { return os.Getenv(name) }
 
 func misconfig(id string) error {
 	return fmt.Errorf("%s: %w", id, ErrNotConfigured)
+}
+
+var sensitiveQueryParamRE = regexp.MustCompile(`(?i)\b(client_secret|secret|access_token)=[^&\s"']+`)
+
+// sanitizeOutboundErr strips raw URLs (and query parameters such as secret= or access_token=)
+// from *url.Error transport failures so upstream credentials and internal URLs never leak.
+func sanitizeOutboundErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		inner := sanitizeOutboundErr(uerr.Err)
+		op := strings.TrimSpace(uerr.Op)
+		if op != "" && inner != nil {
+			return fmt.Errorf("%s: %w", op, inner)
+		}
+		if inner != nil {
+			return inner
+		}
+		if op != "" {
+			return errors.New(op + ": transport error")
+		}
+		return errors.New("outbound request failed")
+	}
+	msg := err.Error()
+	if sensitiveQueryParamRE.MatchString(msg) {
+		return errors.New(sensitiveQueryParamRE.ReplaceAllString(msg, "$1=[REDACTED]"))
+	}
+	return err
 }

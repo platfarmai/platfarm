@@ -279,6 +279,33 @@ func TestRepo_CRUD_Paginate_AndTransaction(t *testing.T) {
 		t.Fatalf("want 13 FUND items, got %d", len(funds))
 	}
 
+	// Paginate DESC regression: stripping ORDER BY during COUNT(*) must NOT mutate Find's ORDER BY
+	page1Desc, err := prodRepo.Paginate(ctx, 1, 5, func(q *gorm.DB) *gorm.DB {
+		return q.Order("min_amount DESC")
+	})
+	if err != nil {
+		t.Fatalf("Paginate page 1 DESC: %v", err)
+	}
+	if len(page1Desc.Data) != 5 || page1Desc.Data[0].MinAmount != 5000 || page1Desc.Data[1].MinAmount != 2300 {
+		t.Fatalf("Paginate DESC order lost after countStripped: got %+v", page1Desc.Data)
+	}
+
+	// Multi-column Distinct Count & Exists short-circuit
+	distCnt, err := prodRepo.Count(ctx, func(q *gorm.DB) *gorm.DB {
+		return q.Distinct("category", "status").Order("category DESC")
+	})
+	if err != nil || distCnt != 2 {
+		t.Fatalf("expected multi-column Distinct Count=2, got %d err=%v", distCnt, err)
+	}
+	existsHit, err := prodRepo.Exists(ctx, "id = ?", "prod-target-99")
+	if err != nil || !existsHit {
+		t.Fatalf("expected Exists=true for prod-target-99, got %v err=%v", existsHit, err)
+	}
+	existsMiss, err := prodRepo.Exists(ctx, "id = ?", "non-existent")
+	if err != nil || existsMiss {
+		t.Fatalf("expected Exists=false for non-existent, got %v err=%v", existsMiss, err)
+	}
+
 	// Paginate (total 24 items, perPage 10 -> LastPage 3, page 3 has 4 items)
 	page3, err := prodRepo.Paginate(ctx, 3, 10, func(q *gorm.DB) *gorm.DB {
 		return q.Order("min_amount ASC")

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -116,7 +118,8 @@ func (s *server) provisionExternalUser(ctx context.Context, in externalIdentity)
 	}
 	username := in.Provider + "_" + in.ExternalId
 	if len(username) > 60 {
-		username = username[:60]
+		sum := sha256.Sum256([]byte(in.Provider + "\x00" + in.ExternalId))
+		username = username[:47] + "_" + hex.EncodeToString(sum[:6])
 	}
 	email := strings.ToLower(strings.TrimSpace(in.Email))
 	var userID int

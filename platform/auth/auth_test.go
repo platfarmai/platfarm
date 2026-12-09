@@ -1272,3 +1272,41 @@ func TestGetIdentitiesDirectAndOBO(t *testing.T) {
 		t.Fatalf("unexpected OBO response: %+v", outOBO)
 	}
 }
+
+func TestExternalUserLongUsernameDeterministicCollisionFree(t *testing.T) {
+	t.Parallel()
+	s, db, mux := newTestServer(t)
+	svcTok, err := s.signService("svc-oauth", nil)
+	if err != nil {
+		t.Fatalf("signService: %v", err)
+	}
+	hdr := map[string]string{"Authorization": "Bearer " + svcTok}
+
+	sharedPrefix := strings.Repeat("org-saml-subject-", 4) // 68 chars > 60
+	extA := sharedPrefix + "alice"
+	extB := sharedPrefix + "bob"
+
+	recA := doJSONReq(t, mux, http.MethodPost, "/internal/auth/external-login", map[string]string{
+		"Provider":   "oidc",
+		"ExternalId": extA,
+	}, hdr)
+	if recA.Code != http.StatusOK {
+		t.Fatalf("external-login A failed: %d %s", recA.Code, recA.Body.String())
+	}
+	recB := doJSONReq(t, mux, http.MethodPost, "/internal/auth/external-login", map[string]string{
+		"Provider":   "oidc",
+		"ExternalId": extB,
+	}, hdr)
+	if recB.Code != http.StatusOK {
+		t.Fatalf("external-login B failed: %d %s", recB.Code, recB.Body.String())
+	}
+
+	if len(db.users) != 2 {
+		t.Fatalf("expected 2 distinct provisioned users for >60-char colliding prefixes, got %d", len(db.users))
+	}
+	u1, u2 := db.users[1], db.users[2]
+	if len(u1.Username) != 60 || len(u2.Username) != 60 || u1.Username == u2.Username {
+		t.Fatalf("expected distinct 60-char deterministic usernames, got %q (%d) and %q (%d)",
+			u1.Username, len(u1.Username), u2.Username, len(u2.Username))
+	}
+}

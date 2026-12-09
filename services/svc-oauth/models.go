@@ -56,6 +56,7 @@ type presetSpec struct {
 	Icon        string
 	Scopes      string
 	UseProxy    string
+	AuthStyle   string
 	SortOrder   int
 	EnvID       string
 	EnvSecret   string
@@ -74,7 +75,7 @@ var builtinPresets = []presetSpec{
 	},
 	{
 		ID: "x", Driver: "x", DisplayName: "X (Twitter)", Icon: "x",
-		Scopes: "users.read tweet.read", UseProxy: "auto", SortOrder: 22,
+		Scopes: "users.read tweet.read", UseProxy: "auto", AuthStyle: "basic", SortOrder: 22,
 		EnvID: "X_CLIENT_ID", EnvSecret: "X_CLIENT_SECRET",
 	},
 	{
@@ -143,7 +144,7 @@ func seedBuiltinProviders(db *gorm.DB) error {
 			ClientSecretEnc: encSec,
 			Scopes:          p.Scopes,
 			UseProxy:        p.UseProxy,
-			AuthStyle:       "post",
+			AuthStyle:       firstNonEmpty(p.AuthStyle, "post"),
 			SortOrder:       p.SortOrder,
 		}
 		if err := db.Clauses(clause.OnConflict{

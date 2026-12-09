@@ -147,7 +147,7 @@ func buildDriverFromRow(row OAuthProviderRow, secret string) (Provider, error) {
 			idFields:       splitCSVOrDefault(row.IDField, "data.id", "id"),
 			nameFields:     splitCSVOrDefault(row.NameField, "data.name", "data.username", "name", "username"),
 			usernameFields: []string{"data.username", "username"},
-			emailFields:    splitCSVOrDefault(row.EmailField, "data.email", "email"),
+			emailFields:    splitCSVOrDefault(row.EmailField, "data.confirmed_email", "data.email", "confirmed_email", "email"),
 			avatarFields:   []string{"data.profile_image_url", "profile_image_url"},
 			useProxy:       firstNonEmpty(row.UseProxy, "auto"),
 			authStyle:      firstNonEmpty(row.AuthStyle, "basic"),
@@ -196,6 +196,9 @@ func buildDriverFromRow(row OAuthProviderRow, secret string) (Provider, error) {
 			avatarFields:   []string{"picture"},
 			useProxy:       firstNonEmpty(row.UseProxy, "auto"),
 			authStyle:      firstNonEmpty(row.AuthStyle, "post"),
+			extraAuth: map[string]string{
+				"claims": `{"userinfo":{"email":null,"email_verified":null,"preferred_username":null,"picture":null}}`,
+			},
 		}, nil
 	case "feishu":
 		return &feishuProvider{
@@ -289,7 +292,7 @@ func (p *standardOAuth2Provider) ensureEndpoints() error {
 	}
 	resp, err := oauthHTTPClient(discURL, p.useProxy).Get(discURL)
 	if err != nil {
-		return fmt.Errorf("%s oidc discovery: %w", p.id, err)
+		return fmt.Errorf("%s oidc discovery: %w", p.id, sanitizeOutboundErr(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
@@ -354,6 +357,9 @@ func (p *standardOAuth2Provider) CallbackWithPKCE(code, codeVerifier string) (*E
 	if p.clientID == "" || p.secret == "" {
 		return nil, misconfig(p.id)
 	}
+	if p.driver == "instagram" {
+		code = strings.TrimSuffix(strings.TrimSpace(code), "#_")
+	}
 	if err := p.ensureEndpoints(); err != nil {
 		return nil, err
 	}
@@ -373,7 +379,7 @@ func (p *standardOAuth2Provider) CallbackWithPKCE(code, codeVerifier string) (*E
 		bodyJSON, _ := json.Marshal(payload)
 		req, err = http.NewRequest(http.MethodPost, p.tokenURL, bytes.NewReader(bodyJSON))
 		if err != nil {
-			return nil, fmt.Errorf("%s token req: %w", p.id, err)
+			return nil, fmt.Errorf("%s token req: %w", p.id, sanitizeOutboundErr(err))
 		}
 		req.Header.Set("Content-Type", "application/json")
 	} else {
@@ -391,7 +397,7 @@ func (p *standardOAuth2Provider) CallbackWithPKCE(code, codeVerifier string) (*E
 		}
 		req, err = http.NewRequest(http.MethodPost, p.tokenURL, strings.NewReader(form.Encode()))
 		if err != nil {
-			return nil, fmt.Errorf("%s token req: %w", p.id, err)
+			return nil, fmt.Errorf("%s token req: %w", p.id, sanitizeOutboundErr(err))
 		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		if strings.EqualFold(p.authStyle, "basic") {
@@ -401,30 +407,19 @@ func (p *standardOAuth2Provider) CallbackWithPKCE(code, codeVerifier string) (*E
 	req.Header.Set("Accept", "application/json")
 	resp, err := oauthHTTPClient(p.tokenURL, p.useProxy).Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s token exchange: %w", p.id, err)
+		return nil, fmt.Errorf("%s token exchange: %w", p.id, sanitizeOutboundErr(err))
 	}
 	defer resp.Body.Close()
 	rawTok, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, fmt.Errorf("%s token read: %w", p.id, err)
 	}
-	var tok struct {
-		AccessToken string `json:"access_token"`
-		Error       string `json:"error"`
-		ErrorDesc   string `json:"error_description"`
-		Data        *struct {
-			AccessToken string `json:"access_token"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(rawTok, &tok); err != nil {
+	accessToken, tokErrMsg, err := parseOAuthTokenResponse(rawTok)
+	if err != nil {
 		return nil, fmt.Errorf("%s token decode (HTTP %d): %w", p.id, resp.StatusCode, err)
 	}
-	if tok.Error != "" {
-		return nil, fmt.Errorf("%s token error: %s (%s)", p.id, truncateOAuthErr(tok.Error), truncateOAuthErr(tok.ErrorDesc))
-	}
-	accessToken := strings.TrimSpace(tok.AccessToken)
-	if accessToken == "" && tok.Data != nil {
-		accessToken = strings.TrimSpace(tok.Data.AccessToken)
+	if tokErrMsg != "" {
+		return nil, fmt.Errorf("%s token error: %s", p.id, tokErrMsg)
 	}
 	if accessToken == "" {
 		return nil, fmt.Errorf("%s token: empty access_token (HTTP %d)", p.id, resp.StatusCode)
@@ -432,13 +427,13 @@ func (p *standardOAuth2Provider) CallbackWithPKCE(code, codeVerifier string) (*E
 
 	ureq, err := http.NewRequest(http.MethodGet, p.userInfoURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("%s userinfo req: %w", p.id, err)
+		return nil, fmt.Errorf("%s userinfo req: %w", p.id, sanitizeOutboundErr(err))
 	}
 	ureq.Header.Set("Authorization", "Bearer "+accessToken)
 	ureq.Header.Set("Accept", "application/json")
 	uresp, err := oauthHTTPClient(p.userInfoURL, p.useProxy).Do(ureq)
 	if err != nil {
-		return nil, fmt.Errorf("%s userinfo: %w", p.id, err)
+		return nil, fmt.Errorf("%s userinfo: %w", p.id, sanitizeOutboundErr(err))
 	}
 	defer uresp.Body.Close()
 	rawUser, err := io.ReadAll(io.LimitReader(uresp.Body, 1<<20))
@@ -449,7 +444,9 @@ func (p *standardOAuth2Provider) CallbackWithPKCE(code, codeVerifier string) (*E
 		return nil, fmt.Errorf("%s userinfo HTTP %d: %s", p.id, uresp.StatusCode, truncateOAuthErr(string(rawUser)))
 	}
 	var doc map[string]any
-	if err := json.Unmarshal(rawUser, &doc); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(rawUser))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
 		return nil, fmt.Errorf("%s userinfo decode: %w", p.id, err)
 	}
 
@@ -463,6 +460,9 @@ func (p *standardOAuth2Provider) CallbackWithPKCE(code, codeVerifier string) (*E
 	}
 	username := extractJSONPathFirst(doc, p.usernameFields...)
 	email := extractJSONPathFirst(doc, p.emailFields...)
+	if email != "" && !isProviderEmailVerified(p.driver, doc) {
+		email = ""
+	}
 	avatar := extractJSONPathFirst(doc, p.avatarFields...)
 
 	extra := map[string]any{}
@@ -545,12 +545,12 @@ func (p *feishuProvider) Callback(code string) (*ExternalProfile, error) {
 	})
 	req, err := http.NewRequest(http.MethodPost, p.tokenURL, bytes.NewReader(payload))
 	if err != nil {
-		return nil, err
+		return nil, sanitizeOutboundErr(err)
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	resp, err := oauthHTTPClient(p.tokenURL, p.useProxy).Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("feishu token: %w", err)
+		return nil, fmt.Errorf("feishu token: %w", sanitizeOutboundErr(err))
 	}
 	defer resp.Body.Close()
 	var tok struct {
@@ -566,11 +566,14 @@ func (p *feishuProvider) Callback(code string) (*ExternalProfile, error) {
 		return nil, fmt.Errorf("feishu token error code=%d msg=%s %s", tok.Code, truncateOAuthErr(tok.Msg), truncateOAuthErr(tok.ErrDesc))
 	}
 
-	ureq, _ := http.NewRequest(http.MethodGet, p.userURL, nil)
+	ureq, err := http.NewRequest(http.MethodGet, p.userURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("feishu userinfo req: %w", sanitizeOutboundErr(err))
+	}
 	ureq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
 	uresp, err := oauthHTTPClient(p.userURL, p.useProxy).Do(ureq)
 	if err != nil {
-		return nil, fmt.Errorf("feishu userinfo: %w", err)
+		return nil, fmt.Errorf("feishu userinfo: %w", sanitizeOutboundErr(err))
 	}
 	defer uresp.Body.Close()
 	var u struct {
@@ -657,7 +660,9 @@ func extractJSONPathFirst(doc map[string]any, paths ...string) string {
 			}
 			return fmt.Sprintf("%v", v)
 		case json.Number:
-			return v.String()
+			if s := strings.TrimSpace(v.String()); s != "" {
+				return s
+			}
 		default:
 			s := strings.TrimSpace(fmt.Sprint(v))
 			if s != "" && s != "<nil>" {
@@ -666,4 +671,124 @@ func extractJSONPathFirst(doc map[string]any, paths ...string) string {
 		}
 	}
 	return ""
+}
+
+func parseOAuthTokenResponse(rawTok []byte) (accessToken string, errMsg string, err error) {
+	var tok struct {
+		AccessToken  string          `json:"access_token"`
+		Data         json.RawMessage `json:"data"`
+		Error        json.RawMessage `json:"error"`
+		ErrorDesc    string          `json:"error_description"`
+		ErrorMessage string          `json:"error_message"`
+	}
+	if err := json.Unmarshal(rawTok, &tok); err != nil {
+		return "", "", err
+	}
+	rawErr := bytes.TrimSpace(tok.Error)
+	if len(rawErr) > 0 && string(rawErr) != "null" && string(rawErr) != `""` && string(rawErr) != "false" && string(rawErr) != "0" {
+		var errStr string
+		if json.Unmarshal(rawErr, &errStr) == nil {
+			errStr = strings.TrimSpace(errStr)
+			if errStr != "" {
+				if desc := firstNonEmpty(tok.ErrorDesc, tok.ErrorMessage); desc != "" {
+					return "", fmt.Sprintf("%s (%s)", truncateOAuthErr(errStr), truncateOAuthErr(desc)), nil
+				}
+				return "", truncateOAuthErr(errStr), nil
+			}
+		} else {
+			var errObj struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+			}
+			if json.Unmarshal(rawErr, &errObj) == nil {
+				msg := strings.TrimSpace(errObj.Message)
+				typ := strings.TrimSpace(errObj.Type)
+				switch {
+				case typ != "" && msg != "":
+					return "", truncateOAuthErr(typ + ": " + msg), nil
+				case msg != "":
+					return "", truncateOAuthErr(msg), nil
+				case typ != "":
+					return "", truncateOAuthErr(typ), nil
+				}
+			}
+			return "", truncateOAuthErr(firstNonEmpty(tok.ErrorDesc, tok.ErrorMessage, string(rawErr))), nil
+		}
+	}
+	if strings.TrimSpace(tok.ErrorMessage) != "" {
+		return "", truncateOAuthErr(tok.ErrorMessage), nil
+	}
+
+	accessToken = strings.TrimSpace(tok.AccessToken)
+	if accessToken == "" {
+		rawData := bytes.TrimSpace(tok.Data)
+		if len(rawData) > 0 && string(rawData) != "null" {
+			if rawData[0] == '{' {
+				var dObj struct {
+					AccessToken string `json:"access_token"`
+				}
+				if json.Unmarshal(rawData, &dObj) == nil {
+					accessToken = strings.TrimSpace(dObj.AccessToken)
+				}
+			} else if rawData[0] == '[' {
+				var dArr []struct {
+					AccessToken string `json:"access_token"`
+				}
+				if json.Unmarshal(rawData, &dArr) == nil && len(dArr) > 0 {
+					accessToken = strings.TrimSpace(dArr[0].AccessToken)
+				}
+			}
+		}
+	}
+	return accessToken, "", nil
+}
+
+func isExplicitTrue(v any) bool {
+	switch val := v.(type) {
+	case bool:
+		return val
+	case string:
+		return strings.EqualFold(strings.TrimSpace(val), "true")
+	default:
+		return false
+	}
+}
+
+func isExplicitFalse(v any) bool {
+	switch val := v.(type) {
+	case bool:
+		return !val
+	case string:
+		s := strings.TrimSpace(val)
+		return strings.EqualFold(s, "false") || s == "0"
+	case json.Number:
+		return val.String() == "0"
+	case float64:
+		return val == 0
+	default:
+		return false
+	}
+}
+
+func isProviderEmailVerified(driver string, doc map[string]any) bool {
+	switch strings.ToLower(strings.TrimSpace(driver)) {
+	case "discord":
+		return isExplicitTrue(doc["verified"])
+	case "google", "twitch":
+		return isExplicitTrue(doc["email_verified"])
+	default:
+		for _, key := range []string{"email_verified", "verified"} {
+			if v, ok := doc[key]; ok && v != nil && isExplicitFalse(v) {
+				return false
+			}
+		}
+		if nested, ok := doc["data"].(map[string]any); ok {
+			for _, key := range []string{"email_verified", "verified"} {
+				if v, ok := nested[key]; ok && v != nil && isExplicitFalse(v) {
+					return false
+				}
+			}
+		}
+		return true
+	}
 }

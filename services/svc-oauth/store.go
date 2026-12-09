@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
 	"sync"
 	"time"
 
@@ -28,9 +30,9 @@ type stateMeta struct {
 }
 
 // store 保存 CSRF state 与一次性兑换码：
-//   1. 配置了 PF_REDIS_URL 时优先走 Redis（原子 GETDEL）；
-//   2. 未配 Redis 时走数据库 oauth_tickets 表（多机多副本无状态安全）；
-//   3. 仅当 db 也为空（纯单测裸调）时回退进程内存。
+//  1. 配置了 PF_REDIS_URL 时优先走 Redis（原子 GETDEL），若 Redis 瞬断自动降级回退至数据库；
+//  2. 未配 Redis 或瞬断时走数据库 oauth_tickets 表（多机多副本无状态安全）；
+//  3. 仅当 db 也为空（纯单测裸调）时回退进程内存。
 type store struct {
 	rdb    *redis.Client
 	db     *gorm.DB
@@ -55,21 +57,22 @@ func newStore(db *gorm.DB) *store {
 		states: map[string]memState{},
 		codes:  map[string]codeEntry{},
 	}
-	url := envOrEmpty("PF_REDIS_URL")
-	if url == "" {
+	rawURL := envOrEmpty("PF_REDIS_URL")
+	if rawURL == "" {
 		return s
 	}
-	opt, err := redis.ParseURL(url)
+	opt, err := redis.ParseURL(rawURL)
 	if err != nil {
+		log.Printf("svc-oauth: invalid PF_REDIS_URL, using database ticket store: %v", err)
 		return s
 	}
 	c := redis.NewClient(opt)
+	s.rdb = c
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := c.Ping(ctx).Err(); err != nil {
-		return s
+		log.Printf("svc-oauth: redis startup ping failed (will retry and fall back to db while unavailable): %v", sanitizeOutboundErr(err))
 	}
-	s.rdb = c
 	return s
 }
 
@@ -84,9 +87,11 @@ func (s *store) putStateMeta(state string, meta stateMeta) {
 	raw, _ := json.Marshal(meta)
 	if s.rdb != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = s.rdb.Set(ctx, "pf:oauth:state:"+state, string(raw), stateTTL).Err()
-		return
+		err := s.rdb.Set(ctx, "pf:oauth:state:"+state, string(raw), stateTTL).Err()
+		cancel()
+		if err == nil {
+			return
+		}
 	}
 	if s.db != nil {
 		now := time.Now().Unix()
@@ -99,8 +104,14 @@ func (s *store) putStateMeta(state string, meta stateMeta) {
 		_ = s.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&row).Error
 		return
 	}
+	now := time.Now()
 	s.mu.Lock()
-	s.states[state] = memState{exp: time.Now().Add(stateTTL), meta: meta}
+	for k, v := range s.states {
+		if now.After(v.exp) {
+			delete(s.states, k)
+		}
+	}
+	s.states[state] = memState{exp: now.Add(stateTTL), meta: meta}
 	s.mu.Unlock()
 }
 
@@ -116,13 +127,20 @@ func (s *store) takeStateMeta(state string) (stateMeta, bool) {
 	}
 	if s.rdb != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
 		raw, err := s.rdb.GetDel(ctx, "pf:oauth:state:"+state).Result()
-		if err != nil || raw == "" {
+		cancel()
+		if err == nil {
+			if raw == "" {
+				return meta, false
+			}
+			if json.Unmarshal([]byte(raw), &meta) != nil {
+				return meta, false
+			}
+			return meta, true
+		}
+		if errors.Is(err, redis.Nil) {
 			return meta, false
 		}
-		_ = json.Unmarshal([]byte(raw), &meta)
-		return meta, true
 	}
 	if s.db != nil {
 		key := "state:" + state
@@ -146,11 +164,17 @@ func (s *store) takeStateMeta(state string) (stateMeta, bool) {
 		_ = json.Unmarshal([]byte(row.Payload), &meta)
 		return meta, true
 	}
+	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.states[state]
 	delete(s.states, state)
-	if !ok || time.Now().After(e.exp) {
+	for k, v := range s.states {
+		if now.After(v.exp) {
+			delete(s.states, k)
+		}
+	}
+	if !ok || now.After(e.exp) {
 		return meta, false
 	}
 	return e.meta, true
@@ -170,11 +194,14 @@ func (s *store) putCodeTTL(code string, tokens map[string]any, ttl time.Duration
 	raw, _ := json.Marshal(tokens)
 	if s.rdb != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = s.rdb.Set(ctx, "pf:oauth:code:"+code, raw, ttl).Err()
-		return
+		err := s.rdb.Set(ctx, "pf:oauth:code:"+code, raw, ttl).Err()
+		cancel()
+		if err == nil {
+			return
+		}
 	}
 	if s.db != nil {
+		_ = s.db.Where("expires_at < ?", time.Now().Unix()).Delete(&OAuthTicketRow{}).Error
 		row := OAuthTicketRow{
 			TicketKey: "code:" + code,
 			Payload:   string(raw),
@@ -183,8 +210,14 @@ func (s *store) putCodeTTL(code string, tokens map[string]any, ttl time.Duration
 		_ = s.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&row).Error
 		return
 	}
+	now := time.Now()
 	s.mu.Lock()
-	s.codes[code] = codeEntry{exp: time.Now().Add(ttl), tokens: tokens}
+	for k, v := range s.codes {
+		if now.After(v.exp) {
+			delete(s.codes, k)
+		}
+	}
+	s.codes[code] = codeEntry{exp: now.Add(ttl), tokens: tokens}
 	s.mu.Unlock()
 }
 
@@ -194,16 +227,21 @@ func (s *store) takeCode(code string) map[string]any {
 	}
 	if s.rdb != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
 		raw, err := s.rdb.GetDel(ctx, "pf:oauth:code:"+code).Result()
-		if err != nil || raw == "" {
+		cancel()
+		if err == nil {
+			if raw == "" {
+				return nil
+			}
+			var tokens map[string]any
+			if json.Unmarshal([]byte(raw), &tokens) != nil {
+				return nil
+			}
+			return tokens
+		}
+		if errors.Is(err, redis.Nil) {
 			return nil
 		}
-		var tokens map[string]any
-		if json.Unmarshal([]byte(raw), &tokens) != nil {
-			return nil
-		}
-		return tokens
 	}
 	if s.db != nil {
 		key := "code:" + code
@@ -230,11 +268,17 @@ func (s *store) takeCode(code string) map[string]any {
 		}
 		return tokens
 	}
+	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.codes[code]
 	delete(s.codes, code)
-	if !ok || time.Now().After(e.exp) {
+	for k, v := range s.codes {
+		if now.After(v.exp) {
+			delete(s.codes, k)
+		}
+	}
+	if !ok || now.After(e.exp) {
 		return nil
 	}
 	return e.tokens

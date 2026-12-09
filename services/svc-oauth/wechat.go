@@ -9,8 +9,10 @@ import (
 	"os"
 )
 
-// wechatGet 可被测试替换，避免真实出网。
-var wechatGet = http.Get
+// wechatGet 默认复用 15s 超时与 SSRF 防护直连客户端；可被测试替换，避免真实出网。
+var wechatGet = func(u string) (*http.Response, error) {
+	return directClient.Get(u)
+}
 
 type wechatProvider struct {
 	appID  string
@@ -58,7 +60,7 @@ func (p *wechatProvider) Callback(code string) (*ExternalProfile, error) {
 
 	resp, err := wechatGet(tokURL)
 	if err != nil {
-		return nil, fmt.Errorf("wechat token: %w", err)
+		return nil, fmt.Errorf("wechat token: %w", sanitizeOutboundErr(err))
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -89,7 +91,7 @@ func (p *wechatProvider) Callback(code string) (*ExternalProfile, error) {
 	}.Encode()
 	uresp, err := wechatGet(infoURL)
 	if err != nil {
-		return nil, fmt.Errorf("wechat userinfo: %w", err)
+		return nil, fmt.Errorf("wechat userinfo: %w", sanitizeOutboundErr(err))
 	}
 	defer uresp.Body.Close()
 	ubody, err := io.ReadAll(io.LimitReader(uresp.Body, 1<<20))

@@ -72,13 +72,13 @@ func (p *githubProvider) Callback(code string) (*ExternalProfile, error) {
 	}
 	req, err := http.NewRequest(http.MethodPost, tokEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return nil, fmt.Errorf("github token: %w", err)
+		return nil, fmt.Errorf("github token: %w", sanitizeOutboundErr(err))
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 	resp, err := p.httpClient(tokEndpoint).Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("github token: %w", err)
+		return nil, fmt.Errorf("github token: %w", sanitizeOutboundErr(err))
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -103,27 +103,38 @@ func (p *githubProvider) Callback(code string) (*ExternalProfile, error) {
 	userEndpoint := "https://api.github.com/user"
 	ureq, err := http.NewRequest(http.MethodGet, userEndpoint, nil)
 	if err != nil {
-		return nil, fmt.Errorf("github user: %w", err)
+		return nil, fmt.Errorf("github user: %w", sanitizeOutboundErr(err))
 	}
 	ureq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
 	ureq.Header.Set("Accept", "application/json")
 	uresp, err := p.httpClient(userEndpoint).Do(ureq)
 	if err != nil {
-		return nil, fmt.Errorf("github user: %w", err)
+		return nil, fmt.Errorf("github user: %w", sanitizeOutboundErr(err))
 	}
 	defer uresp.Body.Close()
-	var u struct {
-		ID        int64  `json:"id"`
-		Login     string `json:"login"`
-		Name      string `json:"name"`
-		Email     string `json:"email"`
-		AvatarURL string `json:"avatar_url"`
+	if uresp.StatusCode >= 300 {
+		rawErr, _ := io.ReadAll(io.LimitReader(uresp.Body, 1<<20))
+		return nil, fmt.Errorf("github user HTTP %d: %s", uresp.StatusCode, truncateOAuthErr(string(rawErr)))
 	}
-	if err := json.NewDecoder(uresp.Body).Decode(&u); err != nil {
+	var u struct {
+		ID        json.Number `json:"id"`
+		Login     string      `json:"login"`
+		Name      string      `json:"name"`
+		Email     string      `json:"email"`
+		AvatarURL string      `json:"avatar_url"`
+	}
+	dec := json.NewDecoder(io.LimitReader(uresp.Body, 1<<20))
+	dec.UseNumber()
+	if err := dec.Decode(&u); err != nil {
 		return nil, fmt.Errorf("github user decode: %w", err)
 	}
-	if u.ID == 0 {
+	sub := strings.TrimSpace(u.ID.String())
+	if sub == "" || sub == "0" {
 		return nil, fmt.Errorf("github user: missing id")
+	}
+	email := strings.TrimSpace(u.Email)
+	if email == "" && strings.Contains(p.scopes, "email") {
+		email = p.fetchVerifiedPrimaryEmail(tok.AccessToken)
 	}
 	display := u.Login
 	if display == "" {
@@ -131,10 +142,47 @@ func (p *githubProvider) Callback(code string) (*ExternalProfile, error) {
 	}
 	return &ExternalProfile{
 		Provider:    p.ID(),
-		Subject:     fmt.Sprintf("%d", u.ID),
+		Subject:     sub,
 		DisplayName: display,
 		Username:    u.Login,
-		Email:       u.Email,
+		Email:       email,
 		Avatar:      u.AvatarURL,
 	}, nil
+}
+
+func (p *githubProvider) fetchVerifiedPrimaryEmail(accessToken string) string {
+	emailsEndpoint := "https://api.github.com/user/emails"
+	req, err := http.NewRequest(http.MethodGet, emailsEndpoint, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Accept", "application/json")
+	resp, err := p.httpClient(emailsEndpoint).Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var items []struct {
+		Email    string `json:"email"`
+		Primary  bool   `json:"primary"`
+		Verified bool   `json:"verified"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&items); err != nil {
+		return ""
+	}
+	for _, it := range items {
+		if it.Verified && it.Primary && strings.TrimSpace(it.Email) != "" {
+			return strings.TrimSpace(it.Email)
+		}
+	}
+	for _, it := range items {
+		if it.Verified && strings.TrimSpace(it.Email) != "" {
+			return strings.TrimSpace(it.Email)
+		}
+	}
+	return ""
 }
