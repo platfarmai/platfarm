@@ -58,7 +58,8 @@
 - **`svc-relay`** (`E:\work\demos\incubating\svc-relay`, `/api/relay`): Omnichannel message relay unifying **WeChat KF** (`sync_msg` cursor + `send_msg`), **Feishu Bot**, **Discord Bot**, embeddable **Web LiveChat** (`widget.js` + HMAC visitor sessions + `svc-realtime`), and webhooks via `svc-connect`, `svc-realtime`, `svc-file`, and `svc-config`, with configurable downstream forward rules.
 - **`svc-desk`** (`E:\work\demos\incubating\svc-desk`, `/api/desk`): Omnichannel support agent & SLA fulfillment workbench — agent presence/skills/least-loaded auto-routing/claim pool, unified inbox replying through `svc-relay`, AI Copilot reply drafts via `svc-rag` + `svc-ai`, SLA fulfillment tickets with mandatory `svc-file` proof gate, guest capability-token tracking, and `svc-pay` proportional refund (`approval_required: true` in `mcp_tools`).
 - **`svc-cms`** (`E:\work\platfarm-cms`, `/api/cms`): Editorial CMS with `admin / editor / author` roles & publish workflow.
-- **`svc-gitpulse`** (`/api/gitpulse`), **`svc-vision`** (`/api/vision`), **`svc-ads`** (`/api/ads`): Available via `pctl market search` or [https://platfarmai.github.io/market-index/](https://platfarmai.github.io/market-index/).
+- **`svc-ads`** (`E:\work\platfarm-ads`, `/api/ads`): Multi-site first-party telemetry, funnel/purchase attribution & paid-search command center — session aggregation + interactive animated replay (auto-classifying AdBlock / Cloudflare Zaraz blocks as non-errors), live Google Ads spend/search-terms/bidding/keyword/negative controls with hard `daily_budget_cap` guardrails, automatic & 1-click Google Ads `IP_BLOCK` click-fraud shield (14d paid-IP tracking + whitelist), AGY `agent-worker` ROAS/CRO diagnosis, server TTL cache, and `pfads_` read-only API keys.
+- **`svc-gitpulse`** (`/api/gitpulse`), **`svc-vision`** (`/api/vision`): Available via `pctl market search` or [https://platfarmai.github.io/market-index/](https://platfarmai.github.io/market-index/).
 
 ---
 
