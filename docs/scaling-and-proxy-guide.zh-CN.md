@@ -99,3 +99,36 @@ docker compose --profile proxy up -d
 2. **层级二：非自营/受限环境零 VPN 应用层连接器（官方插件 `svc-edge`，`/api/edge`）**
    - **定位**：接入校园网实验室 GPU、家庭宽带、合作门店等**无公网 IP、封锁 UDP、不便开启 `NET_ADMIN` 特权或严禁暴露局域网**的边缘节点。
    - **安全机制**：采用 Kubernetes Konnectivity 架构，边缘端通过单一标准 `HTTPS/WSS 443` 长连接主动连回自有网关，**不建虚拟网卡、零打洞扫描、仅允许调用边缘显式绑定的本机单服务端口（如 `--expose ollama=http://127.0.0.1:11434`）**，杜绝局域网横向渗透风险。
+
+---
+
+## 五、生产服务零停机蓝绿发布与秒级回滚（`deploy/deploy-blue-green.sh`）
+
+在单机或多机 Docker Compose + Kong 网关架构下，**严禁**直接覆盖 `:latest` 或直接执行 `docker compose up -d --force-recreate`（会导致 2–5 秒 Kong `502` 闪断，且一旦新版本模板或启动崩溃就会直接暴露给线上用户）。
+
+请统一通过仓库内置的通用零停机蓝绿脚本 [`deploy/deploy-blue-green.sh`](../deploy/deploy-blue-green.sh) 执行发布：
+
+```bash
+# 1. 在干净的 detached git worktree 中执行测试与交叉编译（严禁从脏工作区编生产包）
+#    Windows PowerShell 务必显式校验 $LASTEXITCODE -eq 0！
+CGO_ENABLED=0 go test -count=1 ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/server .
+sha256sum /tmp/server
+
+# 2. 上传二进制后在生产机执行蓝绿切换（自动从运行中的 BLUE 容器读取 project / compose 目录 / 网络 / 环境变量）
+bash deploy/deploy-blue-green.sh <service> /tmp/server <expected_sha256> "[smoke_specs_csv]"
+
+# 示例：纯 API 服务（仅校验 /healthz 与 /readyz）
+bash deploy/deploy-blue-green.sh svc-billing /tmp/server <sha256> "/readyz"
+
+# 示例：多域名 Storefront（支持 host:/path 语法同时校验多站点首页与关键路由）
+bash deploy/deploy-blue-green.sh svc-storefront /tmp/server <sha256> "app.example.com:/,app.example.com:/guides"
+```
+
+### 六步零 502 状态机与回滚保障
+1. **SHA-256 校验**：核对上传二进制摘要，不匹配立即中止。
+2. **候选镜像构建**：构建 `<image>:candidate-<ts>`，**不覆盖**当前 `:latest`。
+3. **隔离绿容器启动**：复制蓝容器的网络与环境变量，以独立名称启动绿容器（**不挂载**服务 DNS 别名，不承接任何生产流量）。
+4. **严格冒烟验收**：直连绿容器 IP 校验 `/healthz` 及所有 `smoke_specs_csv` 路由（须全量返回 `200` 且不含错误兜底页）；任何一项失败立即删除绿容器与候选镜像，线上蓝容器零影响。
+5. **零 502 DNS 切流与蓝容器重建**：备份旧 `:latest` 为 `:prev-<ts>` → 提升候选镜像为 `:latest` → 给绿容器挂载 `--alias <service>` 并等待 6 秒（大于 Kong 5 秒 DNS TTL）让绿容器接管流量 → 重建 Compose 蓝容器并等待新蓝容器通过 `/healthz` + 6 秒 DNS 切回。
+6. **优雅下线绿容器与秒级回滚**：优雅停止绿容器（`docker stop -t 10`）；若发布后业务异常，直接用保留的 `:prev-<ts>` 镜像标签执行一次回滚即可恢复。
