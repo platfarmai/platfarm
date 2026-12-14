@@ -134,7 +134,7 @@ ENV_FILE="$BUILD_DIR/blue.env"
 docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$BLUE_CONTAINER" > "$ENV_FILE"
 
 MOUNT_ARGS=()
-while IFS=$'	' read -r mtype msrc mdst mrw; do
+while IFS='|' read -r mtype msrc mdst mrw; do
   [ -z "$msrc" ] || [ -z "$mdst" ] && continue
   if [ "$mtype" = "bind" ] || [ "$mtype" = "volume" ]; then
     if [ "$mrw" = "false" ]; then
@@ -143,16 +143,10 @@ while IFS=$'	' read -r mtype msrc mdst mrw; do
       MOUNT_ARGS+=(-v "${msrc}:${mdst}")
     fi
   fi
-done < <(docker inspect -f '{{range .Mounts}}{{.Type}}{{"	"}}{{.Source}}{{"	"}}{{.Destination}}{{"	"}}{{.RW}}{{"
-"}}{{end}}' "$BLUE_CONTAINER")
+done < <(docker inspect -f '{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}|{{.RW}}{{println}}{{end}}' "$BLUE_CONTAINER")
 
 docker rm -f "$GREEN_CONTAINER" >/dev/null 2>&1 || true
 docker run -d   --name "$GREEN_CONTAINER"   --network "$NET_NAME"   --env-file "$ENV_FILE"   --add-host "host.docker.internal:host-gateway"   "${MOUNT_ARGS[@]}"   "$CANDIDATE_TAG" >/dev/null
-
-for n in $ALL_NETS; do
-  [ "$n" = "$NET_NAME" ] && continue
-  docker network connect "$n" "$GREEN_CONTAINER" >/dev/null 2>&1 || true
-done
 
 GREEN_IP="$(docker inspect -f "{{with index .NetworkSettings.Networks \"$NET_NAME\"}}{{.IPAddress}}{{end}}" "$GREEN_CONTAINER")"
 echo "[3/6] Started isolated GREEN container $GREEN_CONTAINER ($GREEN_IP on $NET_NAME, mounts=${#MOUNT_ARGS[@]})"
