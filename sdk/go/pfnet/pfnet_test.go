@@ -183,6 +183,11 @@ func TestNewSafeExternalClient_DNSRebindingAndRedirects(t *testing.T) {
 	t.Setenv("PFNET_ALLOW_LOCAL_TEST", "")
 	t.Setenv("PF_ALLOW_LOCAL_WEBHOOKS", "")
 	t.Setenv("CHAIN_ALLOW_LOCAL_RPC", "")
+	t.Setenv("PF_OUTBOUND_PROXY", "")
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("https_proxy", "")
 
 	var hitLocal atomic.Int32
 	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -258,5 +263,60 @@ func TestNewSafeExternalClient_DNSRebindingAndRedirects(t *testing.T) {
 
 	if _, err := safeCli.Get(loopSrv.URL + "/loop"); err == nil || !strings.Contains(err.Error(), "stopped after 5 redirects") {
 		t.Fatalf("expected 5-redirect cap error, got %v", err)
+	}
+}
+
+func TestSafeClientWithConfiguredOutboundProxyAndHelpers(t *testing.T) {
+	t.Setenv("PFNET_ALLOW_LOCAL_TEST", "")
+	t.Setenv("PF_ALLOW_LOCAL_WEBHOOKS", "")
+	t.Setenv("CHAIN_ALLOW_LOCAL_RPC", "")
+
+	// Local loopback proxy simulates PF_OUTBOUND_PROXY=http://mihomo:7890 (private/loopback proxy).
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("proxied-ok"))
+	}))
+	defer proxySrv.Close()
+
+	t.Setenv("PF_OUTBOUND_PROXY", proxySrv.URL)
+	cli := NewSafeExternalClient(3 * time.Second)
+
+	// 1. Valid external destination MUST succeed through the local/private PF_OUTBOUND_PROXY!
+	resp, err := cli.Get("http://example.com/ok")
+	if err != nil {
+		t.Fatalf("expected valid external URL to succeed via PF_OUTBOUND_PROXY, got %v", err)
+	}
+	resp.Body.Close()
+	if proxyHits.Load() != 1 {
+		t.Fatalf("expected proxyHits=1, got %d", proxyHits.Load())
+	}
+
+	// 2. Internal core-net / loopback destination MUST STILL be blocked before reaching the proxy!
+	if _, err := cli.Get("http://svc-config:8080/api/config/items"); err == nil {
+		t.Fatalf("expected internal core-net URL blocked even with PF_OUTBOUND_PROXY set")
+	}
+	if _, err := cli.Get("http://127.0.0.1:8080/admin"); err == nil {
+		t.Fatalf("expected loopback URL blocked even with PF_OUTBOUND_PROXY set")
+	}
+	if proxyHits.Load() != 1 {
+		t.Fatalf("blocked internal URLs must never reach proxy, got hits=%d", proxyHits.Load())
+	}
+
+	// 3. IsTrustedIngressPeer checks local/private TCP peer only.
+	if !IsTrustedIngressPeer("127.0.0.1:44321") || !IsTrustedIngressPeer("172.18.0.2:8080") || !IsTrustedIngressPeer("10.0.0.5:9000") {
+		t.Fatalf("expected loopback/private peers trusted")
+	}
+	if IsTrustedIngressPeer("203.0.113.5:44321") || IsTrustedIngressPeer("8.8.8.8:443") || IsTrustedIngressPeer("") {
+		t.Fatalf("expected public/empty peers rejected")
+	}
+
+	// 4. ClipUTF8 truncates cleanly on multi-byte rune boundaries without corrupting UTF-8.
+	if got := ClipUTF8("你好世界ABC", 7); got != "你好" {
+		t.Fatalf("ClipUTF8('你好世界ABC', 7) = %q, want '你好'", got)
+	}
+	if got := ClipUTF8("abc\xffdef", 10); got != "abcdef" {
+		t.Fatalf("ClipUTF8 invalid bytes = %q, want 'abcdef'", got)
 	}
 }

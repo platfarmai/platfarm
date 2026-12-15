@@ -132,6 +132,31 @@ fi
 
 ENV_FILE="$BUILD_DIR/blue.env"
 docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$BLUE_CONTAINER" > "$ENV_FILE"
+# Merge any newly added environment variables declared in Compose (e.g. new secret keys added to .env)
+# that are not yet present on the running BLUE container, so GREEN smoke tests see the target config.
+if command -v python3 >/dev/null 2>&1; then
+  (cd "$COMPOSE_DIR" && docker compose -p "$PROJECT" $COMPOSE_FILES config --format json 2>/dev/null) | python3 - "$SERVICE" "$ENV_FILE" <<'PY' || true
+import json, sys
+svc, env_path = sys.argv[1], sys.argv[2]
+try:
+    cfg = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+env_map = (cfg.get("services") or {}).get(svc, {}).get("environment") or {}
+existing = set()
+with open(env_path, "r", encoding="utf-8") as f:
+    for line in f:
+        if "=" in line:
+            existing.add(line.split("=", 1)[0])
+added = []
+for k, v in env_map.items():
+    if k not in existing and v is not None and str(v) != "":
+        added.append(f"{k}={v}\n")
+if added:
+    with open(env_path, "a", encoding="utf-8") as f:
+        f.writelines(added)
+PY
+fi
 
 MOUNT_ARGS=()
 while IFS='|' read -r mtype msrc mdst mrw; do

@@ -13,7 +13,12 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+type ctxKeyType int
+
+const ctxKeySelectedProxyAddr ctxKeyType = 1
 
 var (
 	blockedPrefixes = []netip.Prefix{
@@ -208,7 +213,32 @@ func isValidDNSLabel(s string) bool {
 }
 
 type safeRoundTripper struct {
-	base http.RoundTripper
+	base    http.RoundTripper
+	proxyFn func(*http.Request) (*url.URL, error)
+}
+
+func resolveSafeProxy(req *http.Request) (*url.URL, error) {
+	if err := ValidateExternalURL(req.URL.String()); err != nil {
+		return nil, err
+	}
+	if rawProxy := strings.TrimSpace(os.Getenv("PF_OUTBOUND_PROXY")); rawProxy != "" {
+		if !strings.Contains(rawProxy, "://") {
+			rawProxy = "http://" + rawProxy
+		}
+		pu, err := url.Parse(rawProxy)
+		if err != nil {
+			return nil, fmt.Errorf("pfnet: invalid PF_OUTBOUND_PROXY: %w", err)
+		}
+		return pu, nil
+	}
+	return http.ProxyFromEnvironment(req)
+}
+
+func proxyHostPort(u *url.URL) string {
+	if u == nil || u.Hostname() == "" {
+		return ""
+	}
+	return net.JoinHostPort(strings.ToLower(u.Hostname()), effectivePort(u))
 }
 
 func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -218,7 +248,51 @@ func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	if err := ValidateExternalURL(req.URL.String()); err != nil {
 		return nil, err
 	}
+	if rt.proxyFn != nil {
+		pu, err := rt.proxyFn(req)
+		if err != nil {
+			return nil, err
+		}
+		if hp := proxyHostPort(pu); hp != "" {
+			req = req.Clone(context.WithValue(req.Context(), ctxKeySelectedProxyAddr, hp))
+		}
+	}
 	return rt.base.RoundTrip(req)
+}
+
+// IsTrustedIngressPeer reports whether remoteAddr belongs to a local/private reverse proxy
+// (loopback, RFC1918/ULA private network, or link-local unicast) so services behind Kong/Caddy
+// only trust forwarded headers (CF-Connecting-IP, X-Forwarded-For, X-Real-IP) from local proxies.
+func IsTrustedIngressPeer(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(remoteAddr)
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	a := addr.Unmap()
+	return a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast()
+}
+
+// ClipUTF8 trims whitespace, removes invalid UTF-8 byte sequences, and truncates s
+// to at most maxBytes bytes on UTF-8 rune boundaries so multi-byte text (e.g. CJK)
+// is never split mid-character before PostgreSQL UTF8 writes.
+func ClipUTF8(s string, maxBytes int) string {
+	s = strings.TrimSpace(strings.ToValidUTF8(s, ""))
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	for idx, r := range s {
+		if idx+utf8.RuneLen(r) > maxBytes {
+			return s[:idx]
+		}
+	}
+	return s
 }
 
 // NewSafeExternalClient constructs an *http.Client hardened against SSRF, DNS Rebinding,
@@ -250,22 +324,21 @@ func newSafeExternalClientWithResolver(timeout time.Duration, resolver ipLookupR
 	}
 
 	transport := &http.Transport{
-		Proxy: func(req *http.Request) (*url.URL, error) {
-			if err := ValidateExternalURL(req.URL.String()); err != nil {
-				return nil, err
-			}
-			if rawProxy := strings.TrimSpace(os.Getenv("PF_OUTBOUND_PROXY")); rawProxy != "" {
-				pu, err := url.Parse(rawProxy)
-				if err != nil {
-					return nil, fmt.Errorf("pfnet: invalid PF_OUTBOUND_PROXY: %w", err)
-				}
-				return pu, nil
-			}
-			return http.ProxyFromEnvironment(req)
-		},
+		Proxy: resolveSafeProxy,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if allowLocalTest() {
 				return dialer.DialContext(ctx, network, addr)
+			}
+
+			// Allow dialing ONLY the exact operator-configured proxy selected for this request
+			// (e.g. http://mihomo:7890 or http://127.0.0.1:7890), while direct/NO_PROXY requests
+			// still go through strict DNS pinning and IsBlockedIP checks below.
+			if selectedProxy, ok := ctx.Value(ctxKeySelectedProxyAddr).(string); ok && selectedProxy != "" {
+				if h, p, splitErr := net.SplitHostPort(addr); splitErr == nil {
+					if net.JoinHostPort(strings.ToLower(h), p) == selectedProxy {
+						return dialer.DialContext(ctx, network, addr)
+					}
+				}
 			}
 
 			host, port, err := net.SplitHostPort(addr)
@@ -323,7 +396,7 @@ func newSafeExternalClientWithResolver(timeout time.Duration, resolver ipLookupR
 
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: &safeRoundTripper{base: transport},
+		Transport: &safeRoundTripper{base: transport, proxyFn: resolveSafeProxy},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("pfnet: stopped after 5 redirects")
