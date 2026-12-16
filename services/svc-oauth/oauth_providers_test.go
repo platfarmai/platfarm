@@ -1120,3 +1120,36 @@ func TestMigration003HealsExistingBuiltinXAuthStyle(t *testing.T) {
 		t.Fatalf("expected custom x provider with explicit auth_url to keep 'post', got %q", custom.AuthStyle)
 	}
 }
+
+func TestExternalAssertionEmailVerifiedPreserved(t *testing.T) {
+	secret := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	cl := OAuthClientRow{
+		ClientID:       "clearfell",
+		EncryptPayload: true,
+	}
+	now := time.Now().Unix()
+	want := ExternalAssertion{
+		ClientID:      "clearfell",
+		Provider:      "google",
+		Subject:       "sub-email-verified",
+		DisplayName:   "Exile",
+		Email:         "exile@clearfell.gg",
+		EmailVerified: true,
+		State:         "st-123",
+		IssuedAt:      now,
+		ExpiresAt:     now + 300,
+	}
+	rawURL, err := buildSignedPayloadRedirectURL("https://www.clearfell.gg/api/auth/platfarm/callback", cl, secret, want)
+	if err != nil {
+		t.Fatalf("buildSignedPayloadRedirectURL failed: %v", err)
+	}
+	u, _ := url.Parse(rawURL)
+	q := u.Query()
+	got, err := verifyAndDecodeAssertion(secret, q.Get("pf_client"), q.Get("pf_ts"), q.Get("pf_nonce"), q.Get("pf_enc"), q.Get("pf_payload"), q.Get("pf_sig"), 300)
+	if err != nil {
+		t.Fatalf("verifyAndDecodeAssertion failed: %v", err)
+	}
+	if !got.EmailVerified || got.Email != want.Email || got.State != want.State {
+		t.Fatalf("unexpected decoded assertion: %+v", got)
+	}
+}

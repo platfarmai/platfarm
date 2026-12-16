@@ -460,8 +460,13 @@ func (p *standardOAuth2Provider) CallbackWithPKCE(code, codeVerifier string) (*E
 	}
 	username := extractJSONPathFirst(doc, p.usernameFields...)
 	email := extractJSONPathFirst(doc, p.emailFields...)
-	if email != "" && !isProviderEmailVerified(p.driver, doc) {
-		email = ""
+	emailVerified := false
+	if email != "" {
+		if isProviderEmailVerified(p.driver, doc) {
+			emailVerified = true
+		} else {
+			email = ""
+		}
 	}
 	avatar := extractJSONPathFirst(doc, p.avatarFields...)
 
@@ -485,13 +490,14 @@ func (p *standardOAuth2Provider) CallbackWithPKCE(code, codeVerifier string) (*E
 	}
 
 	return &ExternalProfile{
-		Provider:    p.id,
-		Subject:     sub,
-		DisplayName: name,
-		Username:    username,
-		Email:       email,
-		Avatar:      avatar,
-		Extra:       extra,
+		Provider:      p.id,
+		Subject:       sub,
+		DisplayName:   name,
+		Username:      username,
+		Email:         email,
+		EmailVerified: emailVerified,
+		Avatar:        avatar,
+		Extra:         extra,
 	}, nil
 }
 

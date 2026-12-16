@@ -132,21 +132,30 @@ func (p *githubProvider) Callback(code string) (*ExternalProfile, error) {
 	if sub == "" || sub == "0" {
 		return nil, fmt.Errorf("github user: missing id")
 	}
-	email := strings.TrimSpace(u.Email)
-	if email == "" && strings.Contains(p.scopes, "email") {
-		email = p.fetchVerifiedPrimaryEmail(tok.AccessToken)
+	email := ""
+	emailVerified := false
+	if strings.Contains(p.scopes, "email") {
+		if verifiedEmail := p.fetchVerifiedPrimaryEmail(tok.AccessToken); verifiedEmail != "" {
+			email = verifiedEmail
+			emailVerified = true
+		}
+	}
+	if email == "" {
+		// /user email without verified /user/emails confirmation is not marked emailVerified.
+		email = strings.TrimSpace(u.Email)
 	}
 	display := u.Login
 	if display == "" {
 		display = u.Name
 	}
 	return &ExternalProfile{
-		Provider:    p.ID(),
-		Subject:     sub,
-		DisplayName: display,
-		Username:    u.Login,
-		Email:       email,
-		Avatar:      u.AvatarURL,
+		Provider:      p.ID(),
+		Subject:       sub,
+		DisplayName:   display,
+		Username:      u.Login,
+		Email:         email,
+		EmailVerified: emailVerified,
+		Avatar:        u.AvatarURL,
 	}, nil
 }
 

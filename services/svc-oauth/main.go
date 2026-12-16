@@ -934,33 +934,35 @@ func newRouter(db *gorm.DB) *gin.Engine {
 
 			now := time.Now().Unix()
 			assertion := ExternalAssertion{
-				ClientID:     cl.ClientID,
-				Provider:     profile.Provider,
-				Subject:      profile.Subject,
-				DisplayName:  profile.DisplayName,
-				Username:     profile.Username,
-				Email:        profile.Email,
-				Avatar:       profile.Avatar,
-				Extra:        profile.Extra,
-				State:        meta.ExtState,
-				ExchangeCode: exchangeCode,
-				IssuedAt:     now,
-				ExpiresAt:    now + 300,
+				ClientID:      cl.ClientID,
+				Provider:      profile.Provider,
+				Subject:       profile.Subject,
+				DisplayName:   profile.DisplayName,
+				Username:      profile.Username,
+				Email:         profile.Email,
+				EmailVerified: profile.EmailVerified,
+				Avatar:        profile.Avatar,
+				Extra:         profile.Extra,
+				State:         meta.ExtState,
+				ExchangeCode:  exchangeCode,
+				IssuedAt:      now,
+				ExpiresAt:     now + 300,
 			}
 
 			delivery := firstNonEmpty(meta.Delivery, cl.DeliveryMode, "payload")
 			if delivery == "ticket" {
 				ticket := newState()
 				ticketData := map[string]any{
-					"clientId":     assertion.ClientID,
-					"provider":     assertion.Provider,
-					"subject":      assertion.Subject,
-					"displayName":  assertion.DisplayName,
-					"email":        assertion.Email,
-					"state":        assertion.State,
-					"exchangeCode": assertion.ExchangeCode,
-					"iat":          assertion.IssuedAt,
-					"exp":          assertion.ExpiresAt,
+					"clientId":      assertion.ClientID,
+					"provider":      assertion.Provider,
+					"subject":       assertion.Subject,
+					"displayName":   assertion.DisplayName,
+					"email":         assertion.Email,
+					"emailVerified": assertion.EmailVerified,
+					"state":         assertion.State,
+					"exchangeCode":  assertion.ExchangeCode,
+					"iat":           assertion.IssuedAt,
+					"exp":           assertion.ExpiresAt,
 				}
 				if assertion.Username != "" {
 					ticketData["username"] = assertion.Username
