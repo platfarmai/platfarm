@@ -1,0 +1,46 @@
+[package]
+name = "pf-gateway"
+version = "0.1.0"
+edition = "2021"
+description = "PlatFarm high-performance drop-in API gateway powered by Cloudflare Pingora"
+
+[features]
+default = []
+tls = ["pingora-core/rustls", "pingora-proxy/rustls"]
+
+[dependencies]
+# Cloudflare Pingora data plane (zero-C default HTTP engine; optional rustls via `tls` feature)
+pingora-core = "0.9.1"
+pingora-proxy = "0.9.1"
+pingora-http = "0.9.1"
+
+async-trait = "0.1"
+arc-swap = "1.7"
+bytes = "1"
+http = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
+
+# Config & routing
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+serde_json = "1"
+regex = "1"
+
+# Pure-Rust RS256 JWT verification & HKDF-SHA256 + AES-256-GCM response encryption
+rsa = { version = "0.9", features = ["sha2"] }
+sha2 = "0.10"
+hkdf = "0.12"
+aes-gcm = "0.10"
+rand = "0.8"
+base64 = "0.22"
+
+# Rate limiting & Redis revocation
+dashmap = "6"
+redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
+
+# Logging
+log = "0.4"
+env_logger = "0.11"
+
+[dev-dependencies]
+tempfile = "3"

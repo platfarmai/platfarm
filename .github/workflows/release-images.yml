@@ -118,6 +118,9 @@ jobs:
           - name: ai-cli-worker
             context: platform/ai-cli-worker
             file: platform/ai-cli-worker/Dockerfile
+          - name: gateway
+            context: platform/gateway
+            file: platform/gateway/Dockerfile
     steps:
       - uses: actions/checkout@v4
         with:

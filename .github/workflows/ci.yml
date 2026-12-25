@@ -29,6 +29,12 @@ jobs:
         with:
           node-version: "22"
 
+      - uses: dtolnay/rust-toolchain@1.94.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: platform/gateway -> target
+
       - name: pctl 编译、单测与服务清单校验
         run: |
           go -C tools/pctl vet ./...
@@ -42,13 +48,17 @@ jobs:
           ./tools/pctl/pctl sync
           git diff --exit-code docker-compose.services.yml docs/index.json
 
-      - name: auth 底座、CLI 执行器与多语言共享 SDK 单测
+      - name: auth 底座、CLI 执行器、Pingora 网关与多语言共享 SDK 单测
         run: |
           go -C platform/auth vet ./...
           CGO_ENABLED=0 go -C platform/auth build -o /dev/null .
           go -C platform/ai-cli-worker vet ./...
           CGO_ENABLED=0 go -C platform/ai-cli-worker build -o /dev/null .
           go -C platform/ai-cli-worker test ./...
+          if [ -f platform/gateway/Cargo.toml ]; then
+            echo "=== Gateway (Cloudflare Pingora) ==="
+            cargo test --manifest-path platform/gateway/Cargo.toml --locked
+          fi
           for mod in sdk/go/*/; do
             echo "=== SDK: ${mod} ==="
             go -C "$mod" vet ./...
@@ -111,6 +121,10 @@ jobs:
           fi
           if echo "$changed" | grep -qE '^platform/ai-cli-worker/'; then
             target_map[ai-cli-worker]=1
+          fi
+          if echo "$changed" | grep -qE '^platform/gateway/'; then
+            echo "验证构建 Cloudflare Pingora 网关镜像..."
+            docker build --build-arg CN_MIRROR=0 -t pf-gateway:ci ./platform/gateway
           fi
           if echo "$changed" | grep -qE '^tools/pctl/'; then
             target_map[console]=1
