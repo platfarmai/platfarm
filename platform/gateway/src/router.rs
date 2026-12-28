@@ -10,7 +10,7 @@ pub struct RouteMatch {
 
 /// Kong 3.x traditional/expressions route matching semantics on a normalized origin-form path:
 /// 1. Filter by HTTP method (if route specifies methods) and header conditions (if route specifies headers).
-/// 2. Match paths (prefix with boundary semantics, or start-anchored regex `m.start() == 0`).
+/// 2. Match paths (prefix with strict segment boundary semantics, or start-anchored regex `m.start() == 0`).
 /// 3. Rank candidates:
 ///    - More header conditions win (e.g. `accept: ~*text/html` browser_pages beats generic `/docs`)
 ///    - High-priority regex routes (e.g. `admin_routes` with `regex_priority: 100`) beat generic prefix routes
@@ -38,14 +38,18 @@ pub fn match_route(
                 continue;
             };
 
+            let match_weight = (!route.methods.is_empty() as u8)
+                + (!route.headers.is_empty() as u8)
+                + (!route.paths.is_empty() as u8);
+
+            // Exact Kong 3.9 `traditional_compat` priority order (`kong/router/transform.lua:549-635`):
+            // match_weight -> headers_count -> is_regex -> regex_priority -> prefix_len -> definition order
             let score = Score {
+                match_weight,
                 header_count: route.headers.len(),
-                is_regex_with_positive_prio: is_regex && route.regex_priority > 0,
-                regex_priority: if is_regex { route.regex_priority } else { 0 },
-                matched_len,
-                has_methods: !route.methods.is_empty(),
                 is_regex,
-                spec_len,
+                regex_priority: if is_regex { route.regex_priority } else { 0 },
+                uri_length: if is_regex { 0 } else { spec_len },
                 neg_idx: -(idx as isize),
             };
 
@@ -71,13 +75,11 @@ pub fn match_route(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Score {
+    match_weight: u8,
     header_count: usize,
-    is_regex_with_positive_prio: bool,
-    regex_priority: i32,
-    matched_len: usize,
-    has_methods: bool,
     is_regex: bool,
-    spec_len: usize,
+    regex_priority: i32,
+    uri_length: usize,
     neg_idx: isize,
 }
 
@@ -100,24 +102,15 @@ fn match_headers(route: &CompiledRoute, headers: &HashMap<String, String>) -> bo
 fn match_path(pm: &PathMatcher, path: &str) -> Option<(bool, usize, usize)> {
     match pm {
         PathMatcher::Prefix(prefix) => {
-            if prefix == "/" {
-                return Some((false, 1, 1));
-            }
-            let norm = prefix.trim_end_matches('/');
-            if path == norm {
-                return Some((false, norm.len(), prefix.len()));
-            }
-            if path.starts_with(norm) {
-                let rest = &path[norm.len()..];
-                if rest.starts_with('/') {
-                    return Some((false, norm.len(), prefix.len()));
-                }
+            // Matches Kong 3.9 `traditional_compat` (`http.path ^= prefix`):
+            // plain prefix routes match by exact byte prefix without an implicit `/` boundary.
+            if path.starts_with(prefix.as_str()) {
+                return Some((false, prefix.len(), prefix.len()));
             }
             None
         }
         PathMatcher::Regex { raw, regex } => {
             let m = regex.find(path)?;
-            // Defense in depth: regexes are compiled start-anchored (`^(?:...)`), enforce m.start() == 0
             if m.start() != 0 {
                 return None;
             }
@@ -127,6 +120,7 @@ fn match_path(pm: &PathMatcher, path: &str) -> Option<(bool, usize, usize)> {
 }
 
 /// Apply Kong `strip_path` + upstream `base_path` rewriting on the normalized path, preserving query string.
+/// Handles both prefix and partial-regex `strip_path` cleanly (ensuring leading `/` when non-empty remainder lacks one).
 pub fn rewrite_upstream_uri(
     normalized_path: &str,
     raw_query: Option<&str>,
@@ -134,25 +128,26 @@ pub fn rewrite_upstream_uri(
     strip_path: bool,
     upstream_base_path: &str,
 ) -> String {
-    let stripped = if strip_path && matched_prefix_len > 0 && matched_prefix_len <= normalized_path.len() {
-        let rest = &normalized_path[matched_prefix_len..];
-        if rest.is_empty() {
-            "/"
-        } else if rest.starts_with('/') {
-            rest
+    let stripped: String =
+        if strip_path && matched_prefix_len > 0 && matched_prefix_len <= normalized_path.len() {
+            let rest = &normalized_path[matched_prefix_len..];
+            if rest.is_empty() {
+                "/".to_string()
+            } else if rest.starts_with('/') {
+                rest.to_string()
+            } else {
+                format!("/{rest}")
+            }
         } else {
-            normalized_path
-        }
-    } else {
-        normalized_path
-    };
+            normalized_path.to_string()
+        };
 
     let mut out = if upstream_base_path.is_empty() {
-        stripped.to_string()
+        stripped
     } else if stripped == "/" {
         upstream_base_path.to_string()
     } else {
-        format!("{}{}", upstream_base_path, stripped)
+        format!("{upstream_base_path}{stripped}")
     };
 
     if out.is_empty() {

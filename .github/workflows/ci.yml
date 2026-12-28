@@ -123,8 +123,9 @@ jobs:
             target_map[ai-cli-worker]=1
           fi
           if echo "$changed" | grep -qE '^platform/gateway/'; then
-            echo "验证构建 Cloudflare Pingora 网关镜像..."
+            echo "验证构建 Cloudflare Pingora 网关镜像并运行容器级 Kong 3.9 差分集成测试..."
             docker build --build-arg CN_MIRROR=0 -t pf-gateway:ci ./platform/gateway
+            python3 ./platform/gateway/scripts/diff_test.py
           fi
           if echo "$changed" | grep -qE '^tools/pctl/'; then
             target_map[console]=1

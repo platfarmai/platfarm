@@ -1,5 +1,7 @@
-use crate::config::CompiledConfig;
+use crate::config::{non_empty_env, CompiledConfig};
 use arc_swap::ArcSwap;
+use sha2::{Digest, Sha256};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -10,13 +12,55 @@ const MAX_BODY: usize = 16 * 1024 * 1024;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_ADMIN_CONNS: usize = 16;
 
+/// Guard against accidentally exposing the unauthenticated Admin API on a non-loopback address.
+pub fn validate_admin_bind(bind_addr: &str, admin_token: Option<&str>) -> Result<(), String> {
+    let has_token = admin_token.map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let is_loopback = if let Ok(parsed) = bind_addr.parse::<SocketAddr>() {
+        parsed.ip().is_loopback()
+    } else {
+        let mut addrs = bind_addr
+            .to_socket_addrs()
+            .map_err(|e| format!("invalid admin listen address '{bind_addr}': {e}"))?;
+        let mut any = false;
+        let mut all_loopback = true;
+        for sa in addrs.by_ref() {
+            any = true;
+            if !sa.ip().is_loopback() {
+                all_loopback = false;
+            }
+        }
+        if !any {
+            return Err(format!("admin listen address '{bind_addr}' resolved to no addresses"));
+        }
+        all_loopback
+    };
+    if !is_loopback && !has_token {
+        return Err(format!(
+            "refusing to bind unauthenticated admin API on non-loopback address '{bind_addr}'; set PF_GATEWAY_ADMIN_TOKEN or bind to 127.0.0.1"
+        ));
+    }
+    Ok(())
+}
+
+/// Fixed-length SHA-256 constant-time comparison (does not early-return on length mismatch).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
+    let mut diff = 0u8;
+    for (x, y) in da.iter().zip(db.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0 && a.len() == b.len()
+}
+
 /// Minimal Kong-compatible Admin API on `127.0.0.1:8001`:
 /// - `GET /status` -> 200 JSON with live route count & engine info
-/// - `POST /config` -> accepts multipart `config=@/kong/kong.yml` OR raw YAML body,
-///   validates & compiles into `CompiledConfig`, and atomically swaps via `ArcSwap` (zero dropped requests).
+/// - `POST /config` -> validates & atomically swaps via `ArcSwap` (retaining last valid config on error)
+/// - `POST /config?check_only=true` -> validates candidate YAML without mutating live config
 pub async fn run_admin_server(
     bind_addr: String,
     config_state: Arc<ArcSwap<CompiledConfig>>,
+    admin_token: Option<String>,
 ) {
     let listener = match TcpListener::bind(&bind_addr).await {
         Ok(l) => {
@@ -30,6 +74,7 @@ pub async fn run_admin_server(
     };
 
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_ADMIN_CONNS));
+    let token_arc = Arc::new(admin_token);
 
     loop {
         match listener.accept().await {
@@ -39,9 +84,10 @@ pub async fn run_admin_server(
                     continue;
                 };
                 let cfg = Arc::clone(&config_state);
+                let tok = Arc::clone(&token_arc);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = handle_admin_conn(stream, cfg).await {
+                    if let Err(e) = handle_admin_conn(stream, cfg, tok.as_deref()).await {
                         log::warn!("admin connection error: {e}");
                     }
                 });
@@ -54,12 +100,21 @@ pub async fn run_admin_server(
     }
 }
 
+struct AdminRequest {
+    method: String,
+    path: String,
+    query: String,
+    content_type: String,
+    authorization: Option<String>,
+    body: Vec<u8>,
+}
+
 async fn handle_admin_conn(
     mut stream: TcpStream,
     config_state: Arc<ArcSwap<CompiledConfig>>,
+    admin_token: Option<&str>,
 ) -> Result<(), String> {
-    let parsed = match tokio::time::timeout(REQUEST_DEADLINE, read_http1_request(&mut stream)).await
-    {
+    let req = match tokio::time::timeout(REQUEST_DEADLINE, read_http1_request(&mut stream)).await {
         Ok(Ok(req)) => req,
         Ok(Err(msg)) => {
             let payload = serde_json::json!({ "error": msg }).to_string();
@@ -73,9 +128,31 @@ async fn handle_admin_conn(
         }
     };
 
-    let (method, path, content_type, body) = parsed;
+    if let Some(expected) = admin_token {
+        let provided = req
+            .authorization
+            .as_deref()
+            .and_then(|h| {
+                let t = h.trim();
+                if t.len() >= 7 && t[..7].eq_ignore_ascii_case("bearer ") {
+                    Some(t[7..].trim())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or("");
+        if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+            let payload = serde_json::json!({ "error": "admin unauthorized" }).to_string();
+            return write_http1_response(&mut stream, 401, "Unauthorized", &payload).await;
+        }
+    }
 
-    match (method.as_str(), path.as_str()) {
+    let check_only = req
+        .query
+        .split('&')
+        .any(|kv| kv == "check_only=true" || kv == "check_only=1" || kv == "validate=1");
+
+    match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/status") | ("GET", "/") => {
             let snap = config_state.load();
             let payload = serde_json::json!({
@@ -89,7 +166,7 @@ async fn handle_admin_conn(
             write_http1_response(&mut stream, 200, "OK", &payload).await
         }
         ("POST", "/config") => {
-            let yaml_str = match extract_config_yaml(&content_type, &body) {
+            let yaml_str = match extract_config_yaml(&req.content_type, &req.body) {
                 Ok(y) => y,
                 Err(err) => {
                     let payload = serde_json::json!({ "error": err }).to_string();
@@ -100,6 +177,16 @@ async fn handle_admin_conn(
                 Ok(new_cfg) => {
                     let route_count = new_cfg.routes.len();
                     let key_count = new_cfg.jwt_keys.len();
+                    if check_only {
+                        let payload = serde_json::json!({
+                            "status": "valid",
+                            "engine": "cloudflare-pingora",
+                            "routes": route_count,
+                            "jwt_keys": key_count,
+                        })
+                        .to_string();
+                        return write_http1_response(&mut stream, 200, "OK", &payload).await;
+                    }
                     config_state.store(Arc::new(new_cfg));
                     log::info!(
                         "admin POST /config: hot-reloaded {route_count} routes, {key_count} JWT keys"
@@ -114,7 +201,7 @@ async fn handle_admin_conn(
                     write_http1_response(&mut stream, 201, "Created", &payload).await
                 }
                 Err(err) => {
-                    log::warn!("admin POST /config rejected: {err}");
+                    log::warn!("admin POST /config rejected (previous config retained): {err}");
                     let payload = serde_json::json!({ "error": err }).to_string();
                     write_http1_response(&mut stream, 400, "Bad Request", &payload).await
                 }
@@ -127,9 +214,7 @@ async fn handle_admin_conn(
     }
 }
 
-async fn read_http1_request(
-    stream: &mut TcpStream,
-) -> Result<(String, String, String, Vec<u8>), String> {
+async fn read_http1_request(stream: &mut TcpStream) -> Result<AdminRequest, String> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
 
@@ -156,11 +241,15 @@ async fn read_http1_request(
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
     let raw_target = parts.next().unwrap_or("/");
-    let path = raw_target.split('?').next().unwrap_or("/").to_string();
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_target.to_string(), String::new()),
+    };
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     let mut content_type = String::new();
+    let mut authorization: Option<String> = None;
     let mut expect_continue = false;
 
     for line in lines {
@@ -186,6 +275,9 @@ async fn read_http1_request(
                 }
                 "content-type" => {
                     content_type = val.to_string();
+                }
+                "authorization" => {
+                    authorization = Some(val.to_string());
                 }
                 "expect" if val.eq_ignore_ascii_case("100-continue") => {
                     expect_continue = true;
@@ -231,7 +323,14 @@ async fn read_http1_request(
         body
     };
 
-    Ok((method, path, content_type, body))
+    Ok(AdminRequest {
+        method,
+        path,
+        query,
+        content_type,
+        authorization,
+        body,
+    })
 }
 
 /// O(N) incremental chunked decoder with overflow checks (`checked_add`).
@@ -246,7 +345,6 @@ async fn read_chunked_incremental(
     let mut tmp = [0u8; 4096];
 
     loop {
-        // Ensure we have the chunk-size line (`<hex>\r\n`)
         let rel_end = loop {
             if let Some(idx) = find_subslice(&raw[pos..], b"\r\n") {
                 break idx;
@@ -312,7 +410,6 @@ async fn read_chunked_incremental(
         out.extend_from_slice(&raw[pos..pos + size]);
         pos = needed;
 
-        // Compact already-consumed prefix periodically to bound memory
         if pos > 65_536 {
             raw.drain(..pos);
             pos = 0;
@@ -385,34 +482,66 @@ async fn write_http1_response(
     Ok(())
 }
 
-/// Used by `pf-gateway health` CLI subcommand for Docker healthcheck.
-pub async fn check_health(admin_addr: &str) -> Result<(), String> {
-    let mut stream = tokio::time::timeout(
-        Duration::from_secs(2),
-        TcpStream::connect(admin_addr),
-    )
-    .await
-    .map_err(|_| "health connect timeout".to_string())?
-    .map_err(|e| format!("health connect failed: {e}"))?;
+fn to_loopback_probe_addr(listen_addr: &str) -> String {
+    if let Ok(sa) = listen_addr.parse::<SocketAddr>() {
+        if sa.ip().is_unspecified() {
+            return match sa {
+                SocketAddr::V4(_) => format!("127.0.0.1:{}", sa.port()),
+                SocketAddr::V6(_) => format!("[::1]:{}", sa.port()),
+            };
+        }
+        return sa.to_string();
+    }
+    listen_addr.to_string()
+}
 
-    let req = format!(
-        "GET /status HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"
-    );
+async fn http1_probe_ok(addr: &str, path: &str, bearer: Option<&str>) -> Result<String, String> {
+    let mut stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("probe {addr}{path} connect timeout"))?
+        .map_err(|e| format!("probe {addr}{path} connect failed: {e}"))?;
+
+    let auth_line = match bearer {
+        Some(t) if !t.is_empty() => format!("Authorization: Bearer {t}\r\n"),
+        _ => String::new(),
+    };
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_line}Connection: close\r\n\r\n");
     stream
         .write_all(req.as_bytes())
         .await
-        .map_err(|e| format!("health write failed: {e}"))?;
+        .map_err(|e| format!("probe {addr}{path} write failed: {e}"))?;
 
     let mut resp = Vec::new();
     tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp))
         .await
-        .map_err(|_| "health read timeout".to_string())?
-        .map_err(|e| format!("health read failed: {e}"))?;
+        .map_err(|_| format!("probe {addr}{path} read timeout"))?
+        .map_err(|e| format!("probe {addr}{path} read failed: {e}"))?;
 
-    let text = String::from_utf8_lossy(&resp);
+    let text = String::from_utf8_lossy(&resp).into_owned();
     if text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200") {
-        Ok(())
+        Ok(text)
     } else {
-        Err(format!("unhealthy response: {}", text.lines().next().unwrap_or("")))
+        Err(format!(
+            "probe {addr}{path} unhealthy: {}",
+            text.lines().next().unwrap_or("")
+        ))
     }
+}
+
+/// Used by `pf-gateway health` CLI subcommand for Docker healthcheck.
+/// Probes BOTH the Admin API (`/status`) AND the Pingora data plane (`/__pf_ready`).
+pub async fn check_health(admin_addr: &str, proxy_listen: &str) -> Result<(), String> {
+    let admin_probe = to_loopback_probe_addr(admin_addr);
+    let admin_token = non_empty_env(&["PF_GATEWAY_ADMIN_TOKEN"]);
+    let admin_resp = http1_probe_ok(&admin_probe, "/status", admin_token.as_deref()).await?;
+    if !admin_resp.contains("\"routes\":") {
+        return Err("admin /status response missing routes field".to_string());
+    }
+
+    let proxy_probe = to_loopback_probe_addr(proxy_listen);
+    let proxy_resp = http1_probe_ok(&proxy_probe, "/__pf_ready", None).await?;
+    if !proxy_resp.contains("\"ready\"") {
+        return Err("data plane /__pf_ready did not return ready".to_string());
+    }
+    Ok(())
 }

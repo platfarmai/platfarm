@@ -101,9 +101,30 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
 
-  # 平台底座组件（auth/console）：随 v* tag 或手动触发同步发布。
+  verify-gateway:
+    name: Verify Pingora gateway (unit + Kong 3.9 differential test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@1.94.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: platform/gateway -> target
+
+      - name: Run Rust unit tests & container differential tests
+        run: |
+          cargo test --manifest-path platform/gateway/Cargo.toml --locked
+          docker build --build-arg CN_MIRROR=0 -t pf-gateway:ci ./platform/gateway
+          python3 ./platform/gateway/scripts/diff_test.py
+
+  # 平台底座组件（auth/console/gateway）：随 v* tag 或手动触发同步发布，gateway 受 verify-gateway 硬门禁保护。
   platform:
     name: Build and push ${{ matrix.name }}
+    needs: verify-gateway
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

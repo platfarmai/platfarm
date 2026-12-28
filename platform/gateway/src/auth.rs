@@ -97,7 +97,6 @@ pub fn normalize_and_validate_path(raw_path: &str) -> Result<String, GateRejecti
         return Err(GateRejection::new(400, "invalid path"));
     }
 
-    // Decode safe ASCII percent-encoded bytes (RFC 3986 unreserved + sub-delims except control/slash/backslash/dot)
     let bytes = raw_path.as_bytes();
     let mut decoded = String::with_capacity(bytes.len());
     let mut i = 0;
@@ -116,7 +115,6 @@ pub fn normalize_and_validate_path(raw_path: &str) -> Result<String, GateRejecti
             if val.is_ascii_alphanumeric() || matches!(val, b'-' | b'_' | b'~' | b':' | b'@') {
                 decoded.push(val as char);
             } else {
-                // Keep non-unreserved encodings uppercase-canonicalized (e.g. `%20`)
                 decoded.push('%');
                 decoded.push_str(&hex_str.to_ascii_uppercase());
             }
@@ -128,7 +126,6 @@ pub fn normalize_and_validate_path(raw_path: &str) -> Result<String, GateRejecti
         }
     }
 
-    // Collapse repeated slashes (`//` -> `/`) and drop `.` path segments; reject any `..`
     let trailing_slash = decoded.len() > 1 && decoded.ends_with('/');
     let mut segments: Vec<&str> = Vec::new();
     for seg in decoded.split('/') {
@@ -164,14 +161,17 @@ pub fn normalize_and_validate_path(raw_path: &str) -> Result<String, GateRejecti
     Ok(normalized)
 }
 
-/// Global ingress check matching `globalIngressLua()` in `tools/pctl/sync.go`:
+/// Global ingress check matching `globalIngressLua()` in `tools/pctl/sync.go` + strict CSRF hardening:
 /// 1. Validate & normalize path (returns normalized path).
-/// 2. Convert `Cookie: pf_access=...` -> `Authorization: Bearer ...` with CSRF guard on write methods -> 403.
+/// 2. Convert `Cookie: pf_access=...` -> `Authorization: Bearer ...`.
+/// 3. For cookie-authenticated unsafe methods (`POST/PUT/PATCH/DELETE`), enforce strict same-origin
+///    validation (scheme + host + port via `Origin` and/or `Sec-Fetch-Site: same-origin`), rejecting
+///    requests missing both headers so legacy/cross-site CSRF cannot bypass the check.
 pub fn check_global_ingress(
     raw_path: &str,
     method: &str,
     headers: &HashMap<String, String>,
-    trust_xfh: bool,
+    trust_forwarded: bool,
 ) -> Result<(String, Option<String>), GateRejection> {
     let normalized_path = normalize_and_validate_path(raw_path)?;
 
@@ -187,33 +187,65 @@ pub fn check_global_ingress(
     };
 
     if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
-        if let Some(sfs) = headers.get("sec-fetch-site") {
-            if sfs.eq_ignore_ascii_case("cross-site") {
-                return Err(GateRejection::new(403, "cross-site cookie request forbidden"));
+        let sfs = headers
+            .get("sec-fetch-site")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let origin = headers
+            .get("origin")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+
+        if let Some(ref sfs_val) = sfs {
+            if sfs_val != "same-origin" {
+                return Err(GateRejection::new(
+                    403,
+                    "cross-site cookie request forbidden",
+                ));
             }
         }
-        if let Some(origin) = headers.get("origin") {
-            if !origin.is_empty() {
-                let origin_host = extract_origin_host(origin).unwrap_or_default();
-                let req_host = headers
-                    .get("host")
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                let xf_host = if trust_xfh {
-                    headers
-                        .get("x-forwarded-host")
-                        .and_then(|s| s.split(',').next())
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                if origin_host.is_empty()
-                    || (origin_host != req_host && (xf_host.is_empty() || origin_host != xf_host))
-                {
-                    return Err(GateRejection::new(403, "origin mismatch"));
-                }
+
+        if let Some(origin_val) = origin {
+            let Some((orig_scheme, orig_host)) = parse_origin(origin_val) else {
+                return Err(GateRejection::new(403, "invalid origin header"));
+            };
+            let expected_scheme = if trust_forwarded {
+                headers
+                    .get("x-forwarded-proto")
+                    .and_then(|s| s.rsplit(',').next())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| s == "http" || s == "https")
+                    .unwrap_or_else(|| "http".to_string())
+            } else {
+                "http".to_string()
+            };
+            let req_host = headers
+                .get("host")
+                .map(|s| normalize_host_port(s, &expected_scheme))
+                .unwrap_or_default();
+            let xf_host = if trust_forwarded {
+                headers
+                    .get("x-forwarded-host")
+                    .and_then(|s| s.rsplit(',').next())
+                    .map(|s| normalize_host_port(s, &expected_scheme))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+
+            let norm_orig_host = normalize_host_port(&orig_host, &orig_scheme);
+            let scheme_ok = orig_scheme == expected_scheme;
+            let host_ok = !norm_orig_host.is_empty()
+                && (norm_orig_host == req_host
+                    || (!xf_host.is_empty() && norm_orig_host == xf_host));
+            if !scheme_ok || !host_ok {
+                return Err(GateRejection::new(403, "origin mismatch"));
             }
+        } else if sfs.is_none() {
+            return Err(GateRejection::new(
+                403,
+                "cookie mutation requires Origin or Sec-Fetch-Site",
+            ));
         }
     }
 
@@ -235,42 +267,54 @@ fn extract_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-fn extract_origin_host(origin: &str) -> Option<String> {
-    let rest = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))?;
-    let host = rest.split('/').next()?;
-    if host.is_empty() {
-        None
+fn parse_origin(origin: &str) -> Option<(String, String)> {
+    let (scheme, rest) = if let Some(r) = origin.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = origin.strip_prefix("http://") {
+        ("http", r)
     } else {
-        Some(host.to_ascii_lowercase())
+        return None;
+    };
+    // Origin MUST NOT include path/query/fragment beyond host[:port]
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.is_empty() {
+        return None;
+    }
+    Some((scheme.to_string(), rest.to_ascii_lowercase()))
+}
+
+fn normalize_host_port(host: &str, scheme: &str) -> String {
+    let h = host.trim().to_ascii_lowercase();
+    if scheme == "https" {
+        h.strip_suffix(":443").unwrap_or(&h).to_string()
+    } else if scheme == "http" {
+        h.strip_suffix(":80").unwrap_or(&h).to_string()
+    } else {
+        h
     }
 }
 
-/// Decode JWT claims without signature verification (used for OBO `X-PF-User-Token` revocation lookup).
-pub fn decode_unverified_claims(raw_header: &str) -> Option<JwtClaims> {
-    let token = strip_bearer(raw_header)?;
-    let mut parts = token.split('.');
-    let _h = parts.next()?;
-    let payload_b64 = parts.next()?;
-    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
-    serde_json::from_slice::<JwtClaims>(&payload_bytes).ok()
-}
-
-fn strip_bearer(raw: &str) -> Option<&str> {
+/// Case-insensitive `Bearer <token>` extractor matching Go `pfauth` & RFC 6750.
+pub fn strip_bearer(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("Bearer ") {
-        Some(rest.trim())
-    } else if let Some(rest) = trimmed.strip_prefix("bearer ") {
-        Some(rest.trim())
-    } else if !trimmed.is_empty() && !trimmed.contains(' ') {
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        let rest = trimmed[7..].trim();
+        if !rest.is_empty() && !rest.contains(char::is_whitespace) {
+            return Some(rest);
+        }
+        return None;
+    }
+    if !trimmed.contains(char::is_whitespace) {
         Some(trimmed)
     } else {
         None
     }
 }
 
-/// Verify RS256 JWT signature + `exp` against `consumers[].jwt_secrets[]` keys.
+/// Verify RS256 JWT signature, issuer (`iss`), and `exp` against `consumers[].jwt_secrets[]` keys.
+/// Enforces `iss == policy.expected_issuer` in BOTH `iss` and `kid` rotation modes (RFC 8725 §3.12).
 pub fn verify_rs256_jwt(
     auth_header: &str,
     policy: &JwtPolicy,
@@ -298,7 +342,11 @@ pub fn verify_rs256_jwt(
     let claims: JwtClaims = serde_json::from_slice(&payload_bytes)
         .map_err(|_| GateRejection::new(401, "invalid token claims"))?;
 
-    // Honor `key_claim_name` (`kid` during rotation window, otherwise `iss`)
+    // Always validate issuer regardless of whether key lookup uses `iss` or `kid`
+    if claims.iss.as_deref() != Some(policy.expected_issuer.as_str()) {
+        return Err(GateRejection::new(401, "invalid token issuer"));
+    }
+
     let lookup_key = if policy.key_claim_name == "kid" {
         header
             .kid
@@ -313,7 +361,7 @@ pub fn verify_rs256_jwt(
 
     let pub_key = jwt_keys
         .get(lookup_key)
-        .ok_or_else(|| GateRejection::new(401, "unknown token issuer"))?;
+        .ok_or_else(|| GateRejection::new(401, "unknown token signing key"))?;
 
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(parts[2])
@@ -343,20 +391,43 @@ pub fn verify_rs256_jwt(
     Ok(claims)
 }
 
+/// Cryptographically verify an OBO delegated `X-PF-User-Token` header:
+/// must be a valid RS256-signed, unexpired `access` token issued by `expected_issuer`.
+pub fn verify_obo_user_token(
+    raw_header: &str,
+    policy: &JwtPolicy,
+    jwt_keys: &HashMap<String, Arc<RsaPublicKey>>,
+) -> Result<JwtClaims, GateRejection> {
+    let claims = verify_rs256_jwt(raw_header, policy, jwt_keys)
+        .map_err(|_| GateRejection::new(401, "invalid delegated user token"))?;
+    if claims.token_type.as_deref() != Some("access") {
+        return Err(GateRejection::new(
+            401,
+            "delegated user token must be access token",
+        ));
+    }
+    Ok(claims)
+}
+
 #[derive(Debug, Default)]
 pub struct AuthOutcome {
     pub claims: Option<JwtClaims>,
+    pub obo_claims: Option<JwtClaims>,
     pub trusted_app_key: Option<String>,
 }
 
 /// Enforce route-level PlatFarm policies after JWT verification:
-/// - `open_scope`: dual-track `app` (scope check + inject `X-PF-App-Key`) / `access` / `service`
+/// - Strict tokenType allowlist:
+///   - `open_scope` routes: `app` (must carry required scope) | `access` | `service`
+///   - ordinary protected & admin routes: `access` | `service` ONLY (`refresh` & `app` rejected!)
 /// - `service_call_gate`: `service` token must hold `<svc>` or `<svc>:*` scope
-/// - `admin_role_required`: forbid `app`, require `role == "admin"` for `access`, allow authorized `service`
+/// - `admin_role_required`: require `role == "admin"` for `access`, allow authorized `service`
+/// - OBO `X-PF-User-Token` on `service` calls: cryptographically verified as an `access` token
 pub fn enforce_route_gates(
     route: &CompiledRoute,
     method: &str,
     auth_header: Option<&str>,
+    obo_header: Option<&str>,
     jwt_keys: &HashMap<String, Arc<RsaPublicKey>>,
 ) -> Result<AuthOutcome, GateRejection> {
     let Some(jwt_policy) = &route.jwt else {
@@ -372,23 +443,37 @@ pub fn enforce_route_gates(
     let token_type = claims.token_type.as_deref().unwrap_or("");
     let mut trusted_app_key: Option<String> = None;
 
-    // 1. Open route dual-track gate
+    // 1. Token type allowlist + open route dual-track gate
     if let Some(open) = &route.open_scope {
-        if token_type == "app" {
-            let qualified = format!("{}:{}", open.service_id, open.scope);
-            let allowed = claims
-                .scopes
-                .iter()
-                .any(|s| s == &open.scope || s == &qualified);
-            if !allowed {
+        match token_type {
+            "app" => {
+                let qualified = format!("{}:{}", open.service_id, open.scope);
+                let allowed = claims
+                    .scopes
+                    .iter()
+                    .any(|s| s == &open.scope || s == &qualified);
+                if !allowed {
+                    return Err(GateRejection::new(
+                        403,
+                        format!("missing scope {}", open.scope),
+                    ));
+                }
+                trusted_app_key = Some(claims.app_key.clone().unwrap_or_default());
+            }
+            "access" | "service" => {}
+            _ => return Err(GateRejection::new(403, "unsupported token type")),
+        }
+    } else {
+        // Non-open protected/admin routes MUST NOT accept `refresh` or `app` tokens
+        match token_type {
+            "access" | "service" => {}
+            "app" => {
                 return Err(GateRejection::new(
                     403,
-                    format!("missing scope {}", open.scope),
+                    "app token not allowed on this route",
                 ));
             }
-            trusted_app_key = Some(claims.app_key.clone().unwrap_or_default());
-        } else if token_type != "access" && token_type != "service" {
-            return Err(GateRejection::new(403, "unsupported token type"));
+            _ => return Err(GateRejection::new(403, "unsupported token type")),
         }
     }
 
@@ -403,7 +488,9 @@ pub fn enforce_route_gates(
             if !allowed {
                 return Err(GateRejection::new(
                     403,
-                    format!("service token lacks a {target_svc} scope (declare it in permissions.calls)"),
+                    format!(
+                        "service token lacks a {target_svc} scope (declare it in permissions.calls)"
+                    ),
                 ));
             }
         }
@@ -412,12 +499,6 @@ pub fn enforce_route_gates(
     // 3. Admin route L2 gate
     if route.admin_role_required {
         match token_type {
-            "app" => {
-                return Err(GateRejection::new(
-                    403,
-                    "app token forbidden on admin route",
-                ));
-            }
             "access" => {
                 if claims.role.as_deref() != Some("admin") {
                     return Err(GateRejection::new(403, "admin role required"));
@@ -433,8 +514,20 @@ pub fn enforce_route_gates(
         }
     }
 
+    // 4. Cryptographically verify OBO delegated user token if present on a service call
+    let obo_claims = if token_type == "service" {
+        if let Some(raw_obo) = obo_header.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(verify_obo_user_token(raw_obo, jwt_policy, jwt_keys)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(AuthOutcome {
         claims: Some(claims),
+        obo_claims,
         trusted_app_key,
     })
 }

@@ -1,5 +1,5 @@
-use crate::auth::{decode_unverified_claims, GateRejection, JwtClaims};
-use crate::config::{LimitBy, RateLimitRule, RedisConfig};
+use crate::auth::{GateRejection, JwtClaims};
+use crate::config::{non_empty_env, LimitBy, RateLimitRule, RedisConfig};
 use dashmap::DashMap;
 use redis::aio::MultiplexedConnection;
 use redis::AsyncCommands;
@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
 const REDIS_OP_TIMEOUT: Duration = Duration::from_millis(200);
-const REDIS_FAIL_BACKOFF_MS: u64 = 2_000;
+const RL_FAIL_BACKOFF_MS: u64 = 2_000;
 
 /// Atomic fixed-window counter script: guarantees TTL is always set even on crash/timeout.
 const RATE_LIMIT_LUA: &str = r#"
@@ -22,19 +22,30 @@ return c
 
 #[derive(Clone)]
 pub struct RedisStore {
-    /// Cached connection per config key (lock-free read path; network dial runs outside write lock)
-    conn: Arc<RwLock<Option<(String, MultiplexedConnection)>>>,
-    /// Circuit-breaker epoch (ms) until which reconnect attempts are skipped after a failure
-    backoff_until_ms: Arc<AtomicU64>,
+    /// Dedicated connection for revocation checks (never shares rate-limit backoff window)
+    revoke_conn: Arc<RwLock<Option<(String, MultiplexedConnection)>>>,
+    /// Dedicated connection + backoff for rate limiting (falls back to local counters on blip)
+    rl_conn: Arc<RwLock<Option<(String, MultiplexedConnection)>>>,
+    rl_backoff_until_ms: Arc<AtomicU64>,
     local_limits: Arc<DashMap<(String, u64), u64>>,
+    revoke_fail_closed: bool,
 }
 
 impl RedisStore {
     pub fn new() -> Self {
+        let revoke_fail_closed = non_empty_env(&["PF_REVOKE_FAIL_CLOSED"])
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        Self::with_policy(revoke_fail_closed)
+    }
+
+    pub fn with_policy(revoke_fail_closed: bool) -> Self {
         Self {
-            conn: Arc::new(RwLock::new(None)),
-            backoff_until_ms: Arc::new(AtomicU64::new(0)),
+            revoke_conn: Arc::new(RwLock::new(None)),
+            rl_conn: Arc::new(RwLock::new(None)),
+            rl_backoff_until_ms: Arc::new(AtomicU64::new(0)),
             local_limits: Arc::new(DashMap::new()),
+            revoke_fail_closed,
         }
     }
 
@@ -45,75 +56,95 @@ impl RedisStore {
             .as_millis() as u64
     }
 
-    async fn get_connection(&self, cfg: &RedisConfig) -> Option<MultiplexedConnection> {
-        let key = cfg.cache_key();
+    async fn dial_connection(cfg: &RedisConfig) -> Option<MultiplexedConnection> {
+        let conn_info = cfg.to_connection_info().ok()?;
+        let client = redis::Client::open(conn_info).ok()?;
+        tokio::time::timeout(REDIS_OP_TIMEOUT, client.get_multiplexed_async_connection())
+            .await
+            .ok()?
+            .ok()
+    }
 
-        // Fast path: read lock only (no serialization across concurrent Pingora workers)
+    async fn get_revoke_connection(&self, cfg: &RedisConfig) -> Option<MultiplexedConnection> {
+        let key = cfg.cache_key();
         {
-            let guard = self.conn.read().await;
+            let guard = self.revoke_conn.read().await;
             if let Some((cached_key, c)) = guard.as_ref() {
                 if cached_key == &key {
                     return Some(c.clone());
                 }
             }
         }
-
-        // Circuit-breaker backoff: avoid stampeding 200ms connect timeouts when Redis is down
-        let now = Self::now_ms();
-        if now < self.backoff_until_ms.load(Ordering::Relaxed) {
-            return None;
-        }
-
-        // Dial outside any lock so workers are never serialized during connect timeout
-        let conn_info = cfg.to_connection_info().ok()?;
-        let client = redis::Client::open(conn_info).ok()?;
-        let dialed = match tokio::time::timeout(
-            REDIS_OP_TIMEOUT,
-            client.get_multiplexed_async_connection(),
-        )
-        .await
-        {
-            Ok(Ok(c)) => c,
-            _ => {
-                self.backoff_until_ms
-                    .store(Self::now_ms() + REDIS_FAIL_BACKOFF_MS, Ordering::Relaxed);
-                return None;
-            }
-        };
-
-        let mut guard = self.conn.write().await;
+        // Revocation never skips checks for a multi-second backoff window; always attempt live dial
+        let dialed = Self::dial_connection(cfg).await?;
+        let mut guard = self.revoke_conn.write().await;
         *guard = Some((key, dialed.clone()));
         Some(dialed)
     }
 
-    async fn trip_failure(&self) {
-        self.backoff_until_ms
-            .store(Self::now_ms() + REDIS_FAIL_BACKOFF_MS, Ordering::Relaxed);
-        let mut guard = self.conn.write().await;
+    async fn reset_revoke_connection(&self) {
+        let mut guard = self.revoke_conn.write().await;
         *guard = None;
     }
 
+    async fn get_rl_connection(&self, cfg: &RedisConfig) -> Option<MultiplexedConnection> {
+        let key = cfg.cache_key();
+        {
+            let guard = self.rl_conn.read().await;
+            if let Some((cached_key, c)) = guard.as_ref() {
+                if cached_key == &key {
+                    return Some(c.clone());
+                }
+            }
+        }
+        let now = Self::now_ms();
+        if now < self.rl_backoff_until_ms.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Some(dialed) = Self::dial_connection(cfg).await else {
+            self.rl_backoff_until_ms
+                .store(Self::now_ms() + RL_FAIL_BACKOFF_MS, Ordering::Relaxed);
+            return None;
+        };
+        let mut guard = self.rl_conn.write().await;
+        *guard = Some((key, dialed.clone()));
+        Some(dialed)
+    }
+
+    async fn trip_rl_failure(&self) {
+        self.rl_backoff_until_ms
+            .store(Self::now_ms() + RL_FAIL_BACKOFF_MS, Ordering::Relaxed);
+        let mut guard = self.rl_conn.write().await;
+        *guard = None;
+    }
+
+    fn on_revoke_redis_error(&self, reason: &str) -> Result<(), GateRejection> {
+        log::warn!("revocation redis check failed ({reason}); fail_closed={}", self.revoke_fail_closed);
+        if self.revoke_fail_closed {
+            Err(GateRejection::new(
+                503,
+                "revocation store temporarily unavailable",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Check `pf:revoke:<tokenId|jti>` and `pf:userkill:<userId>` against Redis.
-    /// Matches Kong `revocationGateLua()`: covers both direct `access` tokens and `service` OBO `X-PF-User-Token`,
-    /// failing open if Redis is temporarily unreachable within 200ms.
+    /// Uses cryptographically verified `claims` (and verified `obo_claims` when delegated via `X-PF-User-Token`).
+    /// Completely isolated from rate-limit Redis failures and backoff timers.
     pub async fn check_revocation(
         &self,
         redis_cfg: Option<&RedisConfig>,
         claims: &JwtClaims,
-        obo_user_token: Option<&str>,
+        obo_claims: Option<&JwtClaims>,
     ) -> Result<(), GateRejection> {
-        let Some(cfg) = redis_cfg else {
-            return Ok(());
-        };
-
-        let mut targets: Vec<JwtClaims> = Vec::new();
+        let mut targets: Vec<&JwtClaims> = Vec::new();
         match claims.token_type.as_deref() {
-            Some("access") => targets.push(claims.clone()),
+            Some("access") => targets.push(claims),
             Some("service") => {
-                if let Some(raw) = obo_user_token {
-                    if let Some(uclaims) = decode_unverified_claims(raw) {
-                        targets.push(uclaims);
-                    }
+                if let Some(uc) = obo_claims {
+                    targets.push(uc);
                 }
             }
             _ => {}
@@ -123,8 +154,12 @@ impl RedisStore {
             return Ok(());
         }
 
-        let Some(mut conn) = self.get_connection(cfg).await else {
-            return Ok(());
+        let Some(cfg) = redis_cfg else {
+            return self.on_revoke_redis_error("redis config missing");
+        };
+
+        let Some(mut conn) = self.get_revoke_connection(cfg).await else {
+            return self.on_revoke_redis_error("connect timeout/error");
         };
 
         for tc in &targets {
@@ -134,8 +169,8 @@ impl RedisStore {
                     Ok(Ok(true)) => return Err(GateRejection::new(401, "token revoked")),
                     Ok(Ok(false)) => {}
                     _ => {
-                        self.trip_failure().await;
-                        return Ok(());
+                        self.reset_revoke_connection().await;
+                        return self.on_revoke_redis_error("EXISTS timeout/error");
                     }
                 }
             }
@@ -154,8 +189,8 @@ impl RedisStore {
                     }
                     Ok(Ok(None)) => {}
                     _ => {
-                        self.trip_failure().await;
-                        return Ok(());
+                        self.reset_revoke_connection().await;
+                        return self.on_revoke_redis_error("GET userkill timeout/error");
                     }
                 }
             }
@@ -189,7 +224,7 @@ impl RedisStore {
 
         if rule.use_redis {
             if let Some(cfg) = &rule.redis {
-                if let Some(mut conn) = self.get_connection(cfg).await {
+                if let Some(mut conn) = self.get_rl_connection(cfg).await {
                     let key = format!("pf:rl:{route_name}:{subject}:{minute_bucket}");
                     let res = tokio::time::timeout(
                         REDIS_OP_TIMEOUT,
@@ -208,18 +243,16 @@ impl RedisStore {
                             return (count <= rule.minute, rule.minute, remaining);
                         }
                         Ok(Err(e)) if !e.is_io_error() && !e.is_connection_dropped() => {
-                            // Command-level error (e.g. NOPERM on EVAL): fall back to local limit without tripping shared revocation breaker
                             log::warn!("redis rate-limit command error (falling back to local): {e}");
                         }
                         _ => {
-                            self.trip_failure().await;
+                            self.trip_rl_failure().await;
                         }
                     }
                 }
             }
         }
 
-        // Local in-memory fallback (with periodic eviction of stale minute buckets)
         if self.local_limits.len() > 10_000 {
             self.local_limits.retain(|(_, b), _| *b >= minute_bucket);
         }

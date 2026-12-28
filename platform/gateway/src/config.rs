@@ -6,12 +6,29 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+/// Explicit allowlist of Kong plugins supported by `pf-gateway`.
+/// Any unrecognized plugin on a route or at global scope fails config compilation closed,
+/// preventing silent loss of security/auth enforcement during reload.
+const SUPPORTED_ROUTE_PLUGINS: &[&str] = &["jwt", "rate-limiting", "pre-function"];
+const SUPPORTED_GLOBAL_PLUGINS: &[&str] = &["pre-function", "file-log", "correlation-id"];
+
+pub fn non_empty_env(keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RawKongConfig {
     #[serde(default)]
     pub services: Vec<RawService>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub plugins: Vec<RawPlugin>,
     #[serde(default)]
     pub consumers: Vec<RawConsumer>,
@@ -25,6 +42,8 @@ pub struct RawService {
     pub url: String,
     #[serde(default = "default_retries")]
     pub retries: u32,
+    #[serde(default)]
+    pub plugins: Vec<RawPlugin>,
     #[serde(default)]
     pub routes: Vec<RawRoute>,
 }
@@ -43,7 +62,11 @@ pub struct RawRoute {
     #[serde(default)]
     pub headers: HashMap<String, Vec<String>>,
     #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
     pub strip_path: bool,
+    #[serde(default)]
+    pub preserve_host: bool,
     #[serde(default)]
     pub regex_priority: i32,
     #[serde(default)]
@@ -76,7 +99,30 @@ pub struct RawJwtSecret {
 pub struct RawUpstream {
     pub name: String,
     #[serde(default)]
+    pub healthchecks: Option<RawHealthchecks>,
+    #[serde(default)]
     pub targets: Vec<RawTarget>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RawHealthchecks {
+    #[serde(default)]
+    pub passive: Option<RawPassiveHealthchecks>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RawPassiveHealthchecks {
+    #[serde(default)]
+    pub unhealthy: Option<RawPassiveUnhealthy>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RawPassiveUnhealthy {
+    pub tcp_failures: Option<u32>,
+    pub http_failures: Option<u32>,
+    pub timeouts: Option<u32>,
+    #[serde(default)]
+    pub http_statuses: Vec<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,6 +196,7 @@ pub struct RateLimitRule {
 #[derive(Debug, Clone)]
 pub struct JwtPolicy {
     pub key_claim_name: String,
+    pub expected_issuer: String,
     pub verify_exp: bool,
     pub run_on_preflight: bool,
 }
@@ -185,6 +232,25 @@ pub enum HeaderPattern {
 }
 
 #[derive(Debug, Clone)]
+pub struct PassiveHealthPolicy {
+    pub tcp_failures: u32,
+    pub http_failures: u32,
+    pub timeouts: u32,
+    pub http_statuses: Vec<u16>,
+}
+
+impl Default for PassiveHealthPolicy {
+    fn default() -> Self {
+        Self {
+            tcp_failures: 2,
+            http_failures: 3,
+            timeouts: 3,
+            http_statuses: vec![502, 503, 504],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct CompiledRoute {
     pub name: String,
     pub service_name: String,
@@ -197,6 +263,7 @@ pub struct CompiledRoute {
     pub methods: Vec<String>,
     pub headers: Vec<HeaderMatcher>,
     pub strip_path: bool,
+    pub preserve_host: bool,
     pub regex_priority: i32,
     pub jwt: Option<JwtPolicy>,
     pub rate_limit: Option<RateLimitRule>,
@@ -211,6 +278,7 @@ pub struct CompiledRoute {
 pub struct CompiledUpstream {
     pub name: String,
     pub targets: Vec<UpstreamTarget>,
+    pub passive: PassiveHealthPolicy,
 }
 
 #[derive(Debug, Clone)]
@@ -228,10 +296,33 @@ pub struct CompiledConfig {
     pub redis: Option<RedisConfig>,
 }
 
+#[derive(Default)]
+struct StructuredRoutePolicy {
+    has_v1: bool,
+    requires_jwt: bool,
+    open_scope: Option<OpenScopePolicy>,
+    admin_role_required: bool,
+    service_call_gate: Option<String>,
+    check_revocation: bool,
+    encrypt_response: bool,
+    encrypt_exempt: Vec<String>,
+    expected_issuer: Option<String>,
+}
+
 impl CompiledConfig {
     pub fn from_yaml(yaml: &str) -> Result<Self, String> {
         let raw: RawKongConfig =
             serde_yaml::from_str(yaml).map_err(|e| format!("parse kong.yml: {e}"))?;
+
+        // Fail closed on unsupported global plugins
+        for pl in &raw.plugins {
+            if !SUPPORTED_GLOBAL_PLUGINS.contains(&pl.name.as_str()) {
+                return Err(format!(
+                    "unsupported global plugin '{}' in kong.yml (refusing fail-open load)",
+                    pl.name
+                ));
+            }
+        }
 
         let mut jwt_keys: HashMap<String, Arc<RsaPublicKey>> = HashMap::new();
         for c in &raw.consumers {
@@ -251,12 +342,42 @@ impl CompiledConfig {
         for u in &raw.upstreams {
             let mut targets = Vec::new();
             for t in &u.targets {
+                // Kong semantics: weight == 0 disables the target completely.
+                if t.weight == 0 {
+                    continue;
+                }
                 let (h, p) = split_host_port(&t.target, 8080);
                 targets.push(UpstreamTarget {
                     host: h,
                     port: p,
-                    weight: t.weight.max(1),
+                    weight: t.weight,
                 });
+            }
+            if targets.is_empty() && !u.targets.is_empty() {
+                return Err(format!(
+                    "upstream '{}' has no active targets (all targets have weight=0)",
+                    u.name
+                ));
+            }
+            let mut passive = PassiveHealthPolicy::default();
+            if let Some(unhealthy) = u
+                .healthchecks
+                .as_ref()
+                .and_then(|h| h.passive.as_ref())
+                .and_then(|p| p.unhealthy.as_ref())
+            {
+                if let Some(v) = unhealthy.tcp_failures {
+                    passive.tcp_failures = v.max(1);
+                }
+                if let Some(v) = unhealthy.http_failures {
+                    passive.http_failures = v.max(1);
+                }
+                if let Some(v) = unhealthy.timeouts {
+                    passive.timeouts = v.max(1);
+                }
+                if !unhealthy.http_statuses.is_empty() {
+                    passive.http_statuses = unhealthy.http_statuses.clone();
+                }
             }
             if !targets.is_empty() {
                 upstreams.insert(
@@ -264,28 +385,40 @@ impl CompiledConfig {
                     Arc::new(CompiledUpstream {
                         name: u.name.clone(),
                         targets,
+                        passive,
                     }),
                 );
             }
         }
 
-        // Priority for Redis revocation config:
-        // 1. Explicit Lua revocation `red:connect(...)` / `red:auth(...)` / `red:select(...)`
-        // 2. Explicit `PF_REDIS_URL` env var
-        // 3. Explicit rate-limiting `redis: { ... }` config
-        let env_redis = match std::env::var("PF_REDIS_URL") {
-            Ok(raw_url) if !raw_url.trim().is_empty() && raw_url.trim() != "0" && !raw_url.trim().eq_ignore_ascii_case("false") => {
+        let env_redis = match non_empty_env(&["PF_REDIS_URL"]) {
+            Some(raw_url)
+                if raw_url != "0" && !raw_url.eq_ignore_ascii_case("false") =>
+            {
                 let parsed = parse_redis_url(&raw_url)?;
-                parsed.to_connection_info()?; // validate TLS support up front
+                parsed.to_connection_info()?;
                 Some(parsed)
             }
             _ => None,
         };
+        let runtime_data_secret = non_empty_env(&["PF_DATA_SECRET"]);
+        let allow_missing_data_secret = non_empty_env(&["PF_ALLOW_MISSING_DATA_SECRET"])
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+
         let mut lua_redis: Option<RedisConfig> = None;
         let mut rl_redis: Option<RedisConfig> = None;
         let mut routes: Vec<Arc<CompiledRoute>> = Vec::new();
 
         for svc in &raw.services {
+            // Fail closed on service-level plugins (PlatFarm emits plugins per route; never silently drop service plugins)
+            if !svc.plugins.is_empty() {
+                let names: Vec<&str> = svc.plugins.iter().map(|p| p.name.as_str()).collect();
+                return Err(format!(
+                    "service '{}' declares unsupported service-level plugins {:?} (refusing fail-open load)",
+                    svc.name, names
+                ));
+            }
             let (scheme, host, port, base_path) = parse_service_url(&svc.url)?;
             #[cfg(not(feature = "tls"))]
             if scheme == "https" {
@@ -299,7 +432,6 @@ impl CompiledConfig {
                 for p in &r.paths {
                     if let Some(pat) = p.strip_prefix('~') {
                         // Kong 3.x auto-anchors `~` path regexes at the beginning of the path.
-                        // Anchor unconditionally with `^(?:...)` so suffix-spoofed paths cannot bypass JWT!
                         let anchored = if pat.starts_with('^') {
                             pat.to_string()
                         } else {
@@ -340,15 +472,26 @@ impl CompiledConfig {
                     });
                 }
 
+                // Parse structured `pf-v1` route tags first (authoritative, immune to Lua copy drift)
+                let structured = parse_structured_tags(&r.tags, &svc.name)?;
+
                 let mut jwt: Option<JwtPolicy> = None;
                 let mut rate_limit: Option<RateLimitRule> = None;
-                let mut open_scope: Option<OpenScopePolicy> = None;
-                let mut admin_role_required = false;
-                let mut service_call_gate: Option<String> = None;
-                let mut check_revocation = false;
-                let mut response_crypto: Option<ResponseCryptoPolicy> = None;
+                let mut open_scope: Option<OpenScopePolicy> = structured.open_scope;
+                let mut admin_role_required = structured.admin_role_required;
+                let mut service_call_gate: Option<String> = structured.service_call_gate;
+                let mut check_revocation = structured.check_revocation;
+                let mut want_encrypt = structured.encrypt_response;
+                let mut encrypt_exempt = structured.encrypt_exempt;
+                let mut inline_crypto_secret: Option<String> = None;
 
                 for pl in &r.plugins {
+                    if !SUPPORTED_ROUTE_PLUGINS.contains(&pl.name.as_str()) {
+                        return Err(format!(
+                            "route '{}' uses unsupported plugin '{}' (refusing fail-open load)",
+                            r.name, pl.name
+                        ));
+                    }
                     match pl.name.as_str() {
                         "jwt" => {
                             let key_claim = pl
@@ -370,6 +513,10 @@ impl CompiledConfig {
                                 .unwrap_or(false);
                             jwt = Some(JwtPolicy {
                                 key_claim_name: key_claim,
+                                expected_issuer: structured
+                                    .expected_issuer
+                                    .clone()
+                                    .unwrap_or_else(|| "pf-auth".to_string()),
                                 verify_exp,
                                 run_on_preflight,
                             });
@@ -387,45 +534,110 @@ impl CompiledConfig {
                             let header_src = join_lua_phase(&pl.config, "header_filter");
                             let body_src = join_lua_phase(&pl.config, "body_filter");
 
-                            if let Some(os) = extract_open_scope(&access_src, &svc.name) {
-                                open_scope = Some(os);
-                            }
-                            if access_src.contains("admin role required")
-                                || access_src.contains("app token forbidden on admin route")
-                            {
-                                admin_role_required = true;
-                            }
-                            if let Some(call_svc) = extract_service_call_gate(&access_src) {
-                                service_call_gate = Some(call_svc);
-                            }
-                            if access_src.contains("pf:revoke:") {
-                                check_revocation = true;
-                                if lua_redis.is_none() {
-                                    lua_redis = extract_redis_from_lua(&access_src);
+                            // Reject unknown pre-function phases that we don't emulate
+                            if let Some(map) = pl.config.as_mapping() {
+                                for (k, _) in map {
+                                    if let Some(ks) = k.as_str() {
+                                        if !matches!(ks, "access" | "header_filter" | "body_filter") {
+                                            return Err(format!(
+                                                "route '{}' pre-function uses unsupported phase '{ks}'",
+                                                r.name
+                                            ));
+                                        }
+                                    }
                                 }
                             }
+
+                            if access_src.contains("pf:revoke:") && lua_redis.is_none() {
+                                lua_redis = extract_redis_from_lua(&access_src);
+                            }
                             if !body_src.is_empty() && body_src.contains("aes-256-gcm") {
-                                let secret = std::env::var("PF_DATA_SECRET")
-                                    .ok()
-                                    .map(|s| s.trim().to_string())
-                                    .filter(|s| !s.is_empty())
-                                    .or_else(|| extract_crypto_secret(&body_src))
-                                    .ok_or_else(|| {
-                                        format!(
-                                            "route '{}' declares aes-256-gcm response encryption but no secret could be extracted (set PF_DATA_SECRET)",
-                                            r.name
-                                        )
-                                    })?;
-                                let exempt = extract_crypto_exempt(&header_src);
-                                response_crypto = Some(ResponseCryptoPolicy {
-                                    secret,
-                                    exempt_paths: exempt,
-                                });
+                                if inline_crypto_secret.is_none() {
+                                    inline_crypto_secret = extract_crypto_secret(&body_src);
+                                }
+                                if !structured.has_v1 {
+                                    want_encrypt = true;
+                                    if encrypt_exempt.is_empty() {
+                                        encrypt_exempt = extract_crypto_exempt(&header_src);
+                                    }
+                                }
+                            }
+
+                            // Legacy fallback ONLY when `pf-v1` structured tags are absent
+                            if !structured.has_v1 {
+                                let mut recognized_any = false;
+                                if access_src.contains("pf_access")
+                                    || access_src.contains("X-PF-App-Key")
+                                {
+                                    recognized_any = true;
+                                }
+                                if let Some(os) = extract_open_scope(&access_src, &svc.name) {
+                                    open_scope = Some(os);
+                                    recognized_any = true;
+                                }
+                                if access_src.contains("admin role required")
+                                    || access_src.contains("app token forbidden on admin route")
+                                {
+                                    admin_role_required = true;
+                                    recognized_any = true;
+                                }
+                                if let Some(call_svc) = extract_service_call_gate(&access_src) {
+                                    service_call_gate = Some(call_svc);
+                                    recognized_any = true;
+                                }
+                                if access_src.contains("pf:revoke:") {
+                                    check_revocation = true;
+                                    recognized_any = true;
+                                }
+                                if !body_src.is_empty() && body_src.contains("aes-256-gcm") {
+                                    recognized_any = true;
+                                }
+                                if !recognized_any
+                                    && (!access_src.trim().is_empty()
+                                        || !header_src.trim().is_empty()
+                                        || !body_src.trim().is_empty())
+                                {
+                                    return Err(format!(
+                                        "route '{}' has unrecognized pre-function Lua policy without pf-v1 structured tags (refusing fail-open load)",
+                                        r.name
+                                    ));
+                                }
                             }
                         }
-                        _ => {}
+                        _ => unreachable!("checked against SUPPORTED_ROUTE_PLUGINS"),
                     }
                 }
+
+                if structured.requires_jwt && jwt.is_none() {
+                    return Err(format!(
+                        "route '{}' declares pf-auth:jwt structured tag without a jwt plugin (refusing fail-open load)",
+                        r.name
+                    ));
+                }
+
+                let response_crypto = if want_encrypt {
+                    match runtime_data_secret.clone().or(inline_crypto_secret) {
+                        Some(secret) => Some(ResponseCryptoPolicy {
+                            secret,
+                            exempt_paths: encrypt_exempt,
+                        }),
+                        None if allow_missing_data_secret => {
+                            log::warn!(
+                                "route '{}' declares response encryption, but PF_DATA_SECRET is unset (allowed via PF_ALLOW_MISSING_DATA_SECRET=true)",
+                                r.name
+                            );
+                            None
+                        }
+                        None => {
+                            return Err(format!(
+                                "route '{}' requires response encryption (pf-encrypt:v1 / aes-256-gcm), but PF_DATA_SECRET is unset (refusing plaintext downgrade)",
+                                r.name
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
 
                 routes.push(Arc::new(CompiledRoute {
                     name: r.name.clone(),
@@ -439,6 +651,7 @@ impl CompiledConfig {
                     methods: r.methods.iter().map(|m| m.to_ascii_uppercase()).collect(),
                     headers,
                     strip_path: r.strip_path,
+                    preserve_host: r.preserve_host,
                     regex_priority: r.regex_priority,
                     jwt,
                     rate_limit,
@@ -455,9 +668,10 @@ impl CompiledConfig {
             return Err("kong.yml contains 0 routes; refusing to load empty routing table".to_string());
         }
 
-        let global_redis = lua_redis.or(env_redis).or(rl_redis);
+        // Runtime PF_REDIS_URL takes precedence over stale Lua-embedded Redis config
+        let global_redis = env_redis.or(lua_redis).or(rl_redis);
         if let Some(ref r) = global_redis {
-            r.to_connection_info()?; // fail fast if ssl: true is requested without TLS support
+            r.to_connection_info()?;
         }
 
         Ok(CompiledConfig {
@@ -467,6 +681,67 @@ impl CompiledConfig {
             redis: global_redis,
         })
     }
+}
+
+fn parse_structured_tags(tags: &[String], default_svc: &str) -> Result<StructuredRoutePolicy, String> {
+    let mut pol = StructuredRoutePolicy::default();
+    if !tags.iter().any(|t| t == "pf-v1") {
+        return Ok(pol);
+    }
+    pol.has_v1 = true;
+
+    let mut svc_id = default_svc.to_string();
+    for t in tags {
+        if let Some(v) = t.strip_prefix("pf-svc:") {
+            if !v.is_empty() {
+                svc_id = v.to_string();
+            }
+        }
+    }
+
+    for t in tags {
+        if t == "pf-v1" || t.starts_with("pf-svc:") || t == "pf-auth:public" {
+            continue;
+        }
+        if t == "pf-auth:jwt" {
+            pol.requires_jwt = true;
+            continue;
+        }
+        if let Some(scope) = t.strip_prefix("pf-open-scope:") {
+            if scope.is_empty() {
+                return Err("empty pf-open-scope tag".to_string());
+            }
+            pol.open_scope = Some(OpenScopePolicy {
+                service_id: svc_id.clone(),
+                scope: scope.to_string(),
+            });
+        } else if let Some(target_svc) = t.strip_prefix("pf-call-gate:") {
+            if !target_svc.is_empty() {
+                pol.service_call_gate = Some(target_svc.to_string());
+            }
+        } else if t == "pf-admin-role:1" {
+            pol.admin_role_required = true;
+        } else if t == "pf-revoke:1" {
+            pol.check_revocation = true;
+        } else if t == "pf-encrypt:v1" {
+            pol.encrypt_response = true;
+        } else if let Some(ex) = t.strip_prefix("pf-encrypt-exempt:") {
+            let decoded = percent_decode_str(ex);
+            if !decoded.is_empty() {
+                pol.encrypt_exempt.push(decoded);
+            }
+        } else if let Some(iss) = t.strip_prefix("pf-jwt-iss:") {
+            if !iss.is_empty() {
+                pol.expected_issuer = Some(iss.to_string());
+            }
+        } else if t.starts_with("pf-") {
+            return Err(format!(
+                "unsupported structured policy tag '{t}' (refusing fail-open load)"
+            ));
+        }
+    }
+
+    Ok(pol)
 }
 
 fn parse_service_url(raw: &str) -> Result<(String, String, u16, String), String> {
@@ -586,7 +861,7 @@ fn parse_rate_limit(cfg: &serde_yaml::Value) -> Result<Option<RateLimitRule>, St
                 ssl,
             }
         };
-        rc.to_connection_info()?; // fail fast if ssl: true without TLS build
+        rc.to_connection_info()?;
         Some(rc)
     } else {
         None
@@ -662,7 +937,9 @@ fn extract_redis_from_lua(lua: &str) -> Option<RedisConfig> {
         .and_then(|c| c.get(1)?.as_str().parse::<i64>().ok())
         .unwrap_or(0);
 
-    let auth2_re = AUTH2_RE.get_or_init(|| Regex::new(r#"red:auth\("((?:\\.|[^"\\])*)",\s*"((?:\\.|[^"\\])*)"\)"#).unwrap());
+    let auth2_re = AUTH2_RE.get_or_init(|| {
+        Regex::new(r#"red:auth\("((?:\\.|[^"\\])*)",\s*"((?:\\.|[^"\\])*)"\)"#).unwrap()
+    });
     let auth1_re = AUTH1_RE.get_or_init(|| Regex::new(r#"red:auth\("((?:\\.|[^"\\])*)"\)"#).unwrap());
     let (username, password) = if let Some(c) = auth2_re.captures(lua) {
         (
