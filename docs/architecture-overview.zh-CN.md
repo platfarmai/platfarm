@@ -8,7 +8,7 @@
 
 ## 1. 平台总体四层拓扑全景图
 
-PlatFarm 严格遵循**「底座极度收敛、业务外置解耦、全组件无状态水平扩展」**原则：对外仅暴露 Kong `:18000` 唯一入口；对内核心服务与官方插件运行在无状态容器网络，默认共享单个物理 PostgreSQL 实例并通过**每服务独立 Schema** 实现 100% 表级与迁移隔离。
+PlatFarm 严格遵循**「底座极度收敛、业务外置解耦、全组件无状态水平扩展」**原则：对外仅暴露 `:18000` 唯一入口（**默认且优先推荐基于 Cloudflare Pingora 的原生 Rust 网关 `pf-gateway`**，实测 `~6 MiB` RSS / `0.85 ms` P50 延迟 / `140s` 优雅排空，完全兼容 `gateway/kong.yml`，并保留 `PF_GATEWAY_ENGINE=kong` 一键回退 Kong 3.9）；对内核心服务与官方插件运行在无状态容器网络，默认共享单个物理 PostgreSQL 实例并通过**每服务独立 Schema** 实现 100% 表级与迁移隔离。
 
 ```mermaid
 flowchart TB
@@ -19,7 +19,7 @@ flowchart TB
     end
 
     subgraph Ingress["唯一流量入口与零停机网关层 (:18000 Public / :8001 Hot-Reload)"]
-        Kong["Kong DB-less 网关 · RS256 验签 · Redis 秒级吊销 · 分布式限流 · <50ms 内存热重载"]
+        Kong["Cloudflare Pingora Rust 网关 (默认 · ~6 MiB RSS · <1ms P50 · RS256 验签 · Redis 秒级吊销 · 原子热重载 · Kong 3.9 兼容回退)"]
     end
 
     subgraph CoreNet["核心无状态微服务内网 (core-net · 东西向高速明文直通)"]

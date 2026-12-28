@@ -52,6 +52,7 @@ services:
             config: { minute: 300, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: ip }
       - name: svc-ai-protected
         paths: ["/api/ai"]
+        tags: ["pf-v1", "pf-svc:svc-ai", "pf-auth:jwt", "pf-call-gate:svc-ai", "pf-revoke:1"]
         strip_path: false
         plugins:
           - name: jwt
@@ -182,6 +183,7 @@ services:
     routes:
       - name: svc-audit-protected
         paths: ["/api/audit"]
+        tags: ["pf-v1", "pf-svc:svc-audit", "pf-auth:jwt", "pf-call-gate:svc-audit", "pf-revoke:1"]
         strip_path: false
         plugins:
           - name: jwt
@@ -312,6 +314,7 @@ services:
     routes:
       - name: svc-billing-protected
         paths: ["/api/billing"]
+        tags: ["pf-v1", "pf-svc:svc-billing", "pf-auth:jwt", "pf-call-gate:svc-billing", "pf-revoke:1"]
         strip_path: false
         plugins:
           - name: jwt
@@ -442,6 +445,7 @@ services:
     routes:
       - name: svc-config-protected
         paths: ["/api/config"]
+        tags: ["pf-v1", "pf-svc:svc-config", "pf-auth:jwt", "pf-call-gate:svc-config", "pf-revoke:1"]
         strip_path: false
         plugins:
           - name: jwt
@@ -587,6 +591,7 @@ services:
       - name: svc-data-open-0
         paths: ["/api/data/records"]
         methods: ["GET"]
+        tags: ["pf-v1", "pf-svc:svc-data", "pf-auth:jwt", "pf-open-scope:data.records.read", "pf-call-gate:svc-data", "pf-revoke:1"]
         strip_path: false
         plugins:
           - name: jwt
@@ -741,6 +746,7 @@ services:
             config: { minute: 60, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: header, header_name: X-PF-App-Key }
       - name: svc-data-protected
         paths: ["/api/data"]
+        tags: ["pf-v1", "pf-svc:svc-data", "pf-auth:jwt", "pf-call-gate:svc-data", "pf-revoke:1"]
         strip_path: false
         plugins:
           - name: jwt
@@ -879,6 +885,7 @@ services:
       - name: svc-demo-open-0
         paths: ["/api/demo/data"]
         methods: ["GET"]
+        tags: ["pf-v1", "pf-svc:svc-demo", "pf-auth:jwt", "pf-open-scope:data.orders.read", "pf-call-gate:svc-demo", "pf-revoke:1"]
         strip_path: false
         plugins:
           - name: jwt
@@ -1033,6 +1040,7 @@ services:
             config: { minute: 60, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: header, header_name: X-PF-App-Key }
       - name: svc-demo-protected
         paths: ["/api/demo"]
+        tags: ["pf-v1", "pf-svc:svc-demo", "pf-auth:jwt", "pf-call-gate:svc-demo", "pf-revoke:1"]
         strip_path: false
         plugins:
           - name: jwt
@@ -1163,6 +1171,7 @@ services:
     routes:
       - name: svc-file-protected
         paths: ["/api/file"]
+        tags: ["pf-v1", "pf-svc:svc-file", "pf-auth:jwt", "pf-call-gate:svc-file", "pf-revoke:1", "pf-encrypt:v1", "pf-encrypt-exempt:%2Fhealthz", "pf-encrypt-exempt:%2Freadyz", "pf-encrypt-exempt:%2Fmetrics", "pf-encrypt-exempt:%2Fme"]
         strip_path: false
         plugins:
           - name: jwt
@@ -1293,6 +1302,7 @@ services:
     routes:
       - name: svc-grants-protected
         paths: ["/api/grants"]
+        tags: ["pf-v1", "pf-svc:svc-grants", "pf-auth:jwt", "pf-call-gate:svc-grants", "pf-revoke:1"]
         strip_path: false
         plugins:
           - name: jwt
@@ -1423,6 +1433,7 @@ services:
     routes:
       - name: svc-jobs-protected
         paths: ["/api/jobs"]
+        tags: ["pf-v1", "pf-svc:svc-jobs", "pf-auth:jwt", "pf-call-gate:svc-jobs", "pf-revoke:1"]
         strip_path: false
         plugins:
           - name: jwt
@@ -1553,6 +1564,7 @@ services:
     routes:
       - name: svc-notify-protected
         paths: ["/api/notify"]
+        tags: ["pf-v1", "pf-svc:svc-notify", "pf-auth:jwt", "pf-call-gate:svc-notify", "pf-revoke:1"]
         strip_path: false
         plugins:
           - name: jwt
@@ -1683,6 +1695,7 @@ services:
     routes:
       - name: svc-oauth-protected
         paths: ["/api/oauth"]
+        tags: ["pf-v1", "pf-svc:svc-oauth", "pf-auth:public"]
         strip_path: false
         plugins:
           - name: rate-limiting
@@ -1694,6 +1707,7 @@ services:
     routes:
       - name: svc-openapi-protected
         paths: ["/api/openapi"]
+        tags: ["pf-v1", "pf-svc:svc-openapi", "pf-auth:jwt", "pf-call-gate:svc-openapi", "pf-revoke:1"]
         strip_path: false
         plugins:
           - name: jwt
@@ -1845,6 +1859,7 @@ services:
             config: { minute: 120, policy: redis, redis: { host: redis, port: 6379, timeout: 2000, database: 0 }, limit_by: ip }
       - name: svc-users-protected
         paths: ["/api/users"]
+        tags: ["pf-v1", "pf-svc:svc-users", "pf-auth:jwt", "pf-call-gate:svc-users", "pf-revoke:1"]
         strip_path: false
         plugins:
           - name: jwt

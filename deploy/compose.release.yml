@@ -8,24 +8,33 @@
 # Attach plugins with a second file: docker compose -f compose.yml -f compose.<svc>.yml …
 # See docs/adding-a-service-on-path-b.md
 #
-# Images: ghcr.io/platfarmai/auth, console  (tag = git tag, e.g. v0.1.0)
-# Gateway remains public kong:3.9; Redis/Postgres are official images.
+# Images: ghcr.io/platfarmai/gateway, auth, console  (tag = git tag, e.g. v0.1.0)
+# Default gateway is Cloudflare Pingora (pf-gateway, ~6 MiB RSS, <1ms P50); Redis/Postgres are official images.
+# Note: This static release Compose file pins Pingora directly (it does not read PF_GATEWAY_ENGINE);
+# to fall back to Kong 3.9 on Path B, replace the `gateway:` service definition with `kong:3.9` (including Kong's healthcheck & Lua sandbox env),
+# or in the source/pctl-sync layout set `PF_GATEWAY_ENGINE=kong` in `.env` and re-run `pctl sync`.
 
 name: platfarm
 
 services:
   gateway:
-    image: kong:3.9
+    image: ghcr.io/platfarmai/gateway:${PF_IMAGE_TAG:-latest}
+    stop_grace_period: 140s
     environment:
-      KONG_DATABASE: "off"
-      KONG_DECLARATIVE_CONFIG: /kong/kong.yml
-      KONG_PROXY_ACCESS_LOG: /dev/stdout
-      KONG_PROXY_ERROR_LOG: /dev/stderr
-      KONG_ADMIN_LISTEN: "127.0.0.1:8001"
-      KONG_DNS_ORDER: A,CNAME
-      KONG_DNS_VALID_TTL: "5"
-      KONG_NGINX_WORKER_PROCESSES: ${KONG_NGINX_WORKER_PROCESSES:-1}
-      KONG_UNTRUSTED_LUA_SANDBOX_REQUIRES: cjson,resty.redis,resty.openssl.kdf,resty.openssl.cipher,resty.random
+      PF_GATEWAY_CONFIG: /kong/kong.yml
+      PF_GATEWAY_LISTEN: "0.0.0.0:8000"
+      PF_GATEWAY_ADMIN_LISTEN: "127.0.0.1:8001"
+      PF_GATEWAY_ADMIN_TOKEN: ${PF_GATEWAY_ADMIN_TOKEN:-}
+      PF_GATEWAY_THREADS: ${PF_GATEWAY_THREADS:-2}
+      PF_GATEWAY_GRACE_PERIOD_SECS: ${PF_GATEWAY_GRACE_PERIOD_SECS:-120}
+      PF_GATEWAY_SHUTDOWN_TIMEOUT_SECS: ${PF_GATEWAY_SHUTDOWN_TIMEOUT_SECS:-15}
+      PF_REDIS_URL: ${PF_REDIS_URL:-redis://redis:6379/0}
+      PF_REVOKE_FAIL_CLOSED: ${PF_REVOKE_FAIL_CLOSED:-false}
+      PF_DATA_SECRET: ${PF_DATA_SECRET:-}
+      PF_ALLOW_MISSING_DATA_SECRET: ${PF_ALLOW_MISSING_DATA_SECRET:-false}
+      PF_TRUSTED_PROXIES: ${PF_TRUSTED_PROXIES:-}
+      PF_REAL_IP_HEADER: ${PF_REAL_IP_HEADER:-}
+      RUST_LOG: ${PF_GATEWAY_LOG:-info}
     ports:
       - "18000:8000"
     volumes:
@@ -36,7 +45,7 @@ services:
       redis:
         condition: service_started
     healthcheck:
-      test: ["CMD", "kong", "health"]
+      test: ["CMD", "/usr/local/bin/pf-gateway", "health"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -48,6 +57,8 @@ services:
       DATABASE_URL: ${DATABASE_URL}
       JWT_PRIVATE_KEY_FILE: /keys/pf-auth.pem
       PF_REDIS_URL: ${PF_REDIS_URL:-redis://redis:6379/0}
+      PF_COOKIE_SECURE: ${PF_COOKIE_SECURE:-false}
+      PF_DATA_SECRET: ${PF_DATA_SECRET:-}
     volumes:
       - ${PF_KEYS_DIR:-./.keys}:/keys:ro
     extra_hosts:

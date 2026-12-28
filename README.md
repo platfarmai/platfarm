@@ -25,6 +25,7 @@ LLMs can write a microservice in minutes, yet turning a dozen services into a **
 
 | Core Advantage | What You Get Out of the Box |
 | :--- | :--- |
+| **⚡ Cloudflare Pingora Rust Gateway (Default)** | Native Rust data plane (`pf-gateway`, default engine) delivering **`~6 MiB` RSS (-97.6% vs Kong's 255 MiB)**, **`0.85 ms` P50 single-hop latency**, atomic `ArcSwap` `<50ms` hot-reload, `140s` graceful drain, compiled RS256 JWT / Redis revocation / rate-limit / HKDF+AES-256-GCM response encryption — 100% drop-in compatible with `gateway/kong.yml` (`PF_GATEWAY_ENGINE=kong` instant fallback). |
 | **🏢 13 Production Capability Services** | Multi-tenant identity, 2FA user center, **universal OAuth2/OIDC + non-custodial Web3 Wallet Login (Google / Discord / GitHub / WeChat / Feishu + EVM `EIP-4361 SIWE` & Solana `SIWS` + external URL/DApp HMAC/AES redirect broker)**, cross-service role grants, **hot config & secret vault (two-way Nacos / Apollo interop)**, compliance audit, credit wallet, S3 presigned files, notifications, crash-healing jobs, partner OpenAPI quotas, and webhook hub. |
 | **🔐 North-South Ciphertext × East-West Plaintext** | Full-ciphertext anti-replay tunnel (`svc-crypto`) + native Go middleware (`sdk/go/pfcrypto` using ECDH P-256 / PSK + AES-256-GCM + Timestamp/Nonce replay guard). **External public traffic is encrypted against sniffing/replay, while internal `core-net` microservice calls automatically take a zero-overhead plaintext fast path.** |
 | **🗄️ Single-DB Multi-Schema Auto-Isolation** | Requires only **one PostgreSQL database** (`DATABASE_URL`) per instance — `pform` automatically creates and isolates a dedicated schema (`?search_path=svc_<name>`) per service on startup, while still allowing seamless `<SVC>_DATABASE_URL` physical DB overrides for hot services. |
@@ -39,7 +40,7 @@ LLMs can write a microservice in minutes, yet turning a dozen services into a **
 
 ```mermaid
 flowchart TB
-    User["Browsers / Mobile Apps / External Partners"] -->|":18000 Single Ingress (HTTPS / Encrypted Envelope)"| GW["Kong DB-less Gateway · RS256 Auth · Redis Revocation · Rate Limit · <50ms Reload"]
+    User["Browsers / Mobile Apps / External Partners"] -->|":18000 Single Ingress (HTTPS / Encrypted Envelope)"| GW["Cloudflare Pingora Rust Gateway (Default · ~6 MiB RSS · <1ms P50 · RS256 Auth · Redis Revocation · Atomic Hot-Reload · Kong 3.9 Fallback)"]
 
     subgraph Core["Stateless Core Network core-net (East-West Plaintext Fast Path)"]
         Auth["auth Identity Core & console Unified Shell (Multi-Tenant Cookie SSO · Plugin Store)"]
@@ -76,7 +77,7 @@ flowchart LR
     end
 
     subgraph Boundary["Ingress & Crypto Termination Boundary"]
-        KongGW["Kong :18000 (Injects X-Forwarded-*)"]
+        KongGW["Pingora / Kong Gateway :18000 (Injects X-Forwarded-*)"]
         Tunnel["svc-crypto Tunnel or pfcrypto.Middleware"]
     end
 

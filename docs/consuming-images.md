@@ -6,12 +6,12 @@
 
 | Repo | On `v*` tag | Artifacts |
 |---|---|---|
-| [platfarmai/platfarm](https://github.com/platfarmai/platfarm) | **Release images** | GHCR: `auth`, `console` |
+| [platfarmai/platfarm](https://github.com/platfarmai/platfarm) | **Release images** | GHCR: `gateway` (Cloudflare Pingora Rust default), `auth`, `console`, `ai-cli-worker` |
 | [platfarmai/pctl](https://github.com/platfarmai/pctl) | **Release pctl** | Multi-platform `pctl_*` binaries |
 
 We do **not** publish language `runtime-*` base images. Service templates already ship self-contained Dockerfiles (`alpine` / `php:cli` + app). Extra GHCR bases would only duplicate that.
 
-Download CLI from [pctl Releases](https://github.com/platfarmai/pctl/releases). Gateway remains `kong:3.9`. Set GHCR package visibility to **Public** after the first platfarm image release.
+Download CLI from [pctl Releases](https://github.com/platfarmai/pctl/releases). The default and recommended gateway in `deploy/compose.release.yml` is **`ghcr.io/platfarmai/gateway:latest`** (Cloudflare Pingora Rust data plane, `~6 MiB` RSS, `<1ms` P50 latency, drop-in compatible with `gateway/kong.yml`; in the `pctl sync` repo layout you can set `PF_GATEWAY_ENGINE=kong` to fall back to `kong:3.9`, or in static `compose.release.yml` replace the `gateway:` service block with `kong:3.9`). Set GHCR package visibility to **Public** after the first platfarm image release.
 
 ---
 

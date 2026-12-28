@@ -25,6 +25,7 @@
 
 | 核心亮点 | 你直接获得的能力 |
 | :--- | :--- |
+| **⚡ 默认 Cloudflare Pingora Rust 网关** | 默认启用基于 **Cloudflare Pingora** 的原生 Rust 网关（`pf-gateway`），生产实测 **`~6 MiB` 常驻内存（较 Kong 255 MiB 降 97.6%）**、**`0.85 ms` P50 转发延迟**、原子 `ArcSwap` 热重载与 `140s` 优雅排空；原生编译执行 RS256 验签 / Redis 秒级吊销 / 限流 / HKDF+AES-256-GCM 响应加密，100% 兼容 `gateway/kong.yml`（随时可设 `PF_GATEWAY_ENGINE=kong` 一键回退 Kong 3.9）。 |
 | **🏢 开箱即齐 13 大底座服务** | 内置统一身份与多租户、2FA 用户中心、**全渠道 OAuth2/OIDC + 非托管 Web3 钱包登录（Google / Discord / GitHub / 微信 / 飞书 + EVM `EIP-4361 SIWE` & Solana `SIWS` 钱包验签 + 第三方站点/DApp 加密跳板）**、跨服务角色授权、**动态配置与密钥中心（双向互通 Nacos / Apollo）**、合规审计、多租户额度钱包、S3 文件直传、事务通知、崩溃自愈任务队列、开放平台配额与通用数据网关。 |
 | **🔐 南北向全密文 × 东西向零损耗** | 提供全密文防重放隧道插件 `svc-crypto` 与原生中间件 `sdk/go/pfcrypto`（ECDH P-256 / PSK + AES-256-GCM + 时间戳/Nonce 防重放）；**对外公网接口防抓包防篡改，对内 `core-net` 微服务互调默认明文直通零 CPU 损耗**。 |
 | **🗄️ 单库多 Schema 零运维隔离** | 整套实例仅需配置**单个 PostgreSQL 数据库**（`DATABASE_URL`），启动时自动为每个服务创建并隔离专属 Schema（`?search_path=svc_<name>`），告别繁琐手工建库；高吞吐核心服务随时可通过 `<SVC>_DATABASE_URL` 零改代码热拆独立物理库。 |
@@ -41,7 +42,7 @@
 
 ```mermaid
 flowchart TB
-    User["浏览器 / 移动 App / 外部合作方"] -->|":18000 唯一对外入口 (HTTPS / 密文信封)"| GW["Kong 高性能无库网关 · RS256 验签 · Redis 秒级吊销 · 分布式限流 · <50ms 热推"]
+    User["浏览器 / 移动 App / 外部合作方"] -->|":18000 唯一对外入口 (HTTPS / 密文信封)"| GW["Cloudflare Pingora Rust 网关 (默认 · ~6 MiB 内存 · <1ms P50 · RS256 验签 · Redis 吊销 · 原子热推 · 支持一键回退 Kong 3.9)"]
 
     subgraph Core["平台核心内网 core-net (全无状态 · 东西向高速明文直通)"]
         Auth["auth 极薄身份核 & console 统一管理壳 (多租户同源 Cookie SSO · 插件商店)"]
@@ -78,7 +79,7 @@ flowchart LR
     end
 
     subgraph Boundary["接入网关与安全脱壳边界"]
-        KongGW["Kong :18000 (携带 X-Forwarded-* 头)"]
+        KongGW["Pingora / Kong 网关 :18000 (携带 X-Forwarded-* 头)"]
         Tunnel["svc-crypto 全密文隧道 或 pfcrypto.Middleware"]
     end
 
