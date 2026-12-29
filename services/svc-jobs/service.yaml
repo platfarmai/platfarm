@@ -1,8 +1,9 @@
-# svc-jobs — 异步任务队列 + cron 调度能力服务。
-# enqueue 走 jobs 表异步投递（DB 队列 + 指数退避重试）；schedules 表定时派生任务。
+# svc-jobs — 分布式多频道异步任务队列 + 增强 Cron 调度能力服务（v0.2）。
+# 支持多频道隔离与并发限流、优先级与协作式抢占、防重入/分布式互斥锁、
+# 指数/线性/固定退避重试、长任务异步回调心跳、时区/Misfire/Overlap 调度与执行轨迹审计。
 manifest: v1
 id: svc-jobs
-version: 0.1.0
+version: 0.2.0
 lang: go
 
 mount:
@@ -15,7 +16,7 @@ auth:
     - "*"
 
 limits:
-  rate_per_minute: 120
+  rate_per_minute: 300
 
 admin_ui:
   path: /console
@@ -24,11 +25,11 @@ admin_ui:
 
 exposes:
   scopes:
-    - { name: enqueue, desc: 提交异步任务 }
+    - { name: enqueue, desc: 提交异步任务、查询轨迹与长任务心跳回执 }
 
 mcp_tools:
   - name: jobs.enqueue
-    desc: 提交异步 Webhook 任务（可指定延迟执行时间，高危外部回调操作需人工审批）
+    desc: 提交异步 Webhook 任务（支持多频道、优先级、延迟执行、防重入键与互斥锁，高危外部回调需人工审批）
     route: POST /api/jobs
     scope: enqueue
     approval_required: true
@@ -37,10 +38,17 @@ mcp_tools:
       required: [type, webhook]
       properties:
         type: { type: string }
+        channel: { type: string }
+        priority: { type: integer }
         payload: { type: string }
         webhook: { type: string }
         delaySeconds: { type: integer }
         runAt: { type: string }
+        dedupeKey: { type: string }
+        concurrencyKey: { type: string }
+        timeoutSec: { type: integer }
+        preemptible: { type: boolean }
+        callbackMode: { type: boolean }
 
 runtime:
   port: 8080
@@ -49,6 +57,10 @@ runtime:
     - JOBS_DATABASE_URL
     - JOBS_CLIENT_ID
     - JOBS_CLIENT_SECRET
+    - JOBS_WORKER_ID
+    - JOBS_CHANNELS
+    - JOBS_WORKER_CONCURRENCY
+    - JOBS_POLL_INTERVAL_MS
 
 data:
   database: pf_svc_jobs

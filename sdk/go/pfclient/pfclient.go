@@ -636,12 +636,23 @@ func (c *Client) NotifySend(ctx context.Context, req NotifyRequest) error {
 }
 
 type JobEnqueueRequest struct {
-	Type         string `json:"type"`
-	Payload      string `json:"payload"`
-	Webhook      string `json:"webhook"`
-	DelaySeconds int    `json:"delaySeconds,omitempty"`
-	RunAt        string `json:"runAt,omitempty"`
-	MaxAttempts  int    `json:"maxAttempts,omitempty"`
+	Type            string            `json:"type"`
+	Channel         string            `json:"channel,omitempty"`
+	Priority        *int              `json:"priority,omitempty"`
+	Payload         string            `json:"payload"`
+	Webhook         string            `json:"webhook"`
+	DelaySeconds    int               `json:"delaySeconds,omitempty"`
+	RunAt           string            `json:"runAt,omitempty"`
+	MaxAttempts     int               `json:"maxAttempts,omitempty"`
+	TimeoutSec      int               `json:"timeoutSec,omitempty"`
+	BackoffStrategy string            `json:"backoffStrategy,omitempty"`
+	BaseBackoffSec  int               `json:"baseBackoffSec,omitempty"`
+	DedupeKey       string            `json:"dedupeKey,omitempty"`
+	ConcurrencyKey  string            `json:"concurrencyKey,omitempty"`
+	Preemptible     bool              `json:"preemptible,omitempty"`
+	CallbackMode    bool              `json:"callbackMode,omitempty"`
+	Headers         map[string]string `json:"headers,omitempty"`
+	TenantID        *int              `json:"tenantId,omitempty"`
 }
 
 // EnqueueJobRequest aliases JobEnqueueRequest for backward compatibility.
@@ -655,6 +666,49 @@ func (c *Client) JobsEnqueue(ctx context.Context, req JobEnqueueRequest) (int64,
 		ID int64 `json:"id"`
 	}
 	err := c.DoJSON(ctx, http.MethodPost, "/api/jobs/enqueue", req, &out)
+	return out.ID, err
+}
+
+// JobHeartbeatResult is returned by POST /api/jobs/:id/heartbeat for long-running callback-mode jobs.
+type JobHeartbeatResult struct {
+	OK               bool   `json:"ok"`
+	JobID            int64  `json:"jobId"`
+	LeaseUntil       string `json:"leaseUntil"`
+	PreemptRequested bool   `json:"preemptRequested"`
+}
+
+func (c *Client) JobsHeartbeat(ctx context.Context, jobID int64, leaseToken string, extendSeconds int) (*JobHeartbeatResult, error) {
+	var out JobHeartbeatResult
+	err := c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/api/jobs/%d/heartbeat", jobID), map[string]any{
+		"leaseToken":    leaseToken,
+		"extendSeconds": extendSeconds,
+	}, &out)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) JobsComplete(ctx context.Context, jobID int64, leaseToken, result string) error {
+	return c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/api/jobs/%d/complete", jobID), map[string]any{
+		"leaseToken": leaseToken,
+		"result":     result,
+	}, nil)
+}
+
+func (c *Client) JobsFail(ctx context.Context, jobID int64, leaseToken, errMsg string, preempted bool) error {
+	return c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/api/jobs/%d/fail", jobID), map[string]any{
+		"leaseToken": leaseToken,
+		"error":      errMsg,
+		"preempted":  preempted,
+	}, nil)
+}
+
+func (c *Client) JobsTriggerSchedule(ctx context.Context, scheduleID int64) (int64, error) {
+	var out struct {
+		ID int64 `json:"id"`
+	}
+	err := c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/api/jobs/schedules/%d/trigger", scheduleID), map[string]any{}, &out)
 	return out.ID, err
 }
 
