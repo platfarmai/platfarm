@@ -36,37 +36,24 @@ type route struct {
 	Model        string `gorm:"column:model"` // 转发给上游的模型名
 }
 
-// resolveRoute：model 命中 enabled 别名 → 别名路由；否则透传原 model 至首个 enabled provider。
+// resolveRoute：支持角色别名（role-fast / role-reasoning / role-audit）与 enabled 别名路由；否则透传原 model 至首个 enabled provider。
 func resolveRoute(ctx context.Context, db *gorm.DB, model string) (*route, error) {
-	aliasTable := (ModelAlias{}).TableName()
-	provTable := (Provider{}).TableName()
-
-	var r route
-	err := db.WithContext(ctx).
-		Table(aliasTable + " a").
-		Select("a.alias AS alias, p.name AS provider_name, p.kind AS kind, p.base_url AS base_url, p.api_key AS api_key, p.proxy_mode AS proxy_mode, p.proxy_url AS proxy_url, a.model AS model").
-		Joins("JOIN " + provTable + " p ON p.id = a.provider_id").
-		Where("a.alias = ? AND a.enabled = ? AND p.enabled = ?", model, true, true).
-		Take(&r).Error
-	if err == nil {
-		return &r, nil
-	}
-
-	provRepo := pform.NewRepo[Provider](db)
-	var p Provider
-	if err := provRepo.Query(ctx).Where("enabled = ?", true).Order("id ASC").First(&p).Error; err != nil {
+	chain, err := resolveRouteChain(ctx, db, model)
+	if err != nil {
 		return nil, err
 	}
-	return &route{
-		Alias:        "",
-		ProviderName: p.Name,
-		Kind:         p.Kind,
-		BaseURL:      p.BaseURL,
-		APIKey:       p.APIKey,
-		ProxyMode:    p.ProxyMode,
-		ProxyURL:     p.ProxyURL,
-		Model:        model,
-	}, nil
+	if len(chain) == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return chain[0], nil
+}
+
+func clonePayloadMap(src map[string]any) map[string]any {
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }
 
 func proxyMessages(db *gorm.DB) gin.HandlerFunc {
@@ -110,141 +97,168 @@ func proxyModel(db *gorm.DB, client string) gin.HandlerFunc {
 			return
 		}
 
-		// 3. 路由
-		rt, err := resolveRoute(ctx, db, model)
-		if err != nil {
+		// 3. 路由链（支持角色池 + 自动降级链）
+		chain, err := resolveRouteChain(ctx, db, model)
+		if err != nil || len(chain) == 0 {
 			c.JSON(http.StatusBadGateway, gin.H{"error": "无可用 provider（请在 AI 中心配置）"})
 			return
 		}
-		// 4. 按客户端协议和 provider 协议构造上游请求
-		var upURL string
-		var upBody []byte
-		switch {
-		case client == "images":
-			upURL, upBody, err = imageRequest(payload, rt)
-		case client == "anthropic" && rt.Kind == "openai":
-			upURL = strings.TrimRight(rt.BaseURL, "/") + "/chat/completions"
-			upBody, err = toOpenAIRequest(payload, rt.Model)
-		case client == "openai" && rt.Kind == "anthropic":
-			upURL = strings.TrimRight(rt.BaseURL, "/") + "/v1/messages"
-			upBody, err = toAnthropicRequest(payload, rt.Model)
-		case rt.Kind == "openai":
-			upURL = strings.TrimRight(rt.BaseURL, "/") + "/chat/completions"
-			payload["model"] = rt.Model
-			upBody, err = json.Marshal(payload)
-		default:
-			upURL = strings.TrimRight(rt.BaseURL, "/") + "/v1/messages"
-			payload["model"] = rt.Model
-			upBody, err = json.Marshal(payload)
-		}
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "request build: " + err.Error()})
-			return
+
+		// 非流式请求若主路由返回 429 / 5xx 或传输错误且存在备选路由，自动降级重试一次。
+		maxAttempts := 1
+		if !stream && len(chain) > 1 {
+			maxAttempts = 2
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, upURL, bytes.NewReader(upBody))
-		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if rt.Kind == "openai" {
-			req.Header.Set("Authorization", "Bearer "+rt.APIKey)
-			if stream {
-				var decoded map[string]any
-				if err := json.Unmarshal(upBody, &decoded); err != nil {
-					c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-					return
-				}
-				decoded["stream"] = true
-				decoded["stream_options"] = map[string]any{"include_usage": true}
-				upBody, _ = json.Marshal(decoded)
-				req.Body = io.NopCloser(bytes.NewReader(upBody))
-				req.ContentLength = int64(len(upBody))
-			}
-		} else {
-			req.Header.Set("x-api-key", rt.APIKey)
-			ver := c.GetHeader("anthropic-version")
-			if ver == "" {
-				ver = "2023-06-01"
-			}
-			req.Header.Set("anthropic-version", ver)
-			if stream && client == "anthropic" {
-				var decoded map[string]any
-				if err := json.Unmarshal(upBody, &decoded); err != nil {
-					c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-					return
-				}
-				decoded["stream"] = true
-				upBody, _ = json.Marshal(decoded)
-				req.Body = io.NopCloser(bytes.NewReader(upBody))
-				req.ContentLength = int64(len(upBody))
-			}
-		}
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			rt := chain[attempt]
+			attemptPayload := clonePayloadMap(payload)
 
-		start := time.Now()
-		upClient, _ := selectProviderHTTPClient(rt.ProxyMode, rt.ProxyURL, rt.BaseURL)
-		resp, err := upClient.Do(req)
-		if err != nil {
-			recordUsage(db, keyName, rt, 0, 0, http.StatusBadGateway, time.Since(start))
-			c.JSON(http.StatusBadGateway, gin.H{"error": "upstream: " + err.Error()})
-			return
-		}
-		defer resp.Body.Close()
-		if stream && resp.StatusCode == http.StatusOK && client != rt.Kind {
-			if client == "anthropic" {
-				proxyOpenAIStream(c, db, keyName, rt, model, resp.Body, start)
+			// 4. 按客户端协议和 provider 协议构造上游请求
+			var upURL string
+			var upBody []byte
+			switch {
+			case client == "images":
+				upURL, upBody, err = imageRequest(attemptPayload, rt)
+			case client == "anthropic" && rt.Kind == "openai":
+				upURL = strings.TrimRight(rt.BaseURL, "/") + "/chat/completions"
+				upBody, err = toOpenAIRequest(attemptPayload, rt.Model)
+			case client == "openai" && rt.Kind == "anthropic":
+				upURL = strings.TrimRight(rt.BaseURL, "/") + "/v1/messages"
+				upBody, err = toAnthropicRequest(attemptPayload, rt.Model)
+			case rt.Kind == "openai":
+				upURL = strings.TrimRight(rt.BaseURL, "/") + "/chat/completions"
+				attemptPayload["model"] = rt.Model
+				upBody, err = json.Marshal(attemptPayload)
+			default:
+				upURL = strings.TrimRight(rt.BaseURL, "/") + "/v1/messages"
+				attemptPayload["model"] = rt.Model
+				upBody, err = json.Marshal(attemptPayload)
+			}
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "request build: " + err.Error()})
+				return
+			}
+
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, upURL, bytes.NewReader(upBody))
+			if reqErr != nil {
+				c.JSON(http.StatusBadGateway, gin.H{"error": reqErr.Error()})
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			if rt.Kind == "openai" {
+				req.Header.Set("Authorization", "Bearer "+rt.APIKey)
+				if stream {
+					var decoded map[string]any
+					if err := json.Unmarshal(upBody, &decoded); err != nil {
+						c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+						return
+					}
+					decoded["stream"] = true
+					decoded["stream_options"] = map[string]any{"include_usage": true}
+					upBody, _ = json.Marshal(decoded)
+					req.Body = io.NopCloser(bytes.NewReader(upBody))
+					req.ContentLength = int64(len(upBody))
+				}
 			} else {
-				proxyAnthropicStream(c, db, keyName, rt, model, resp.Body, start)
+				req.Header.Set("x-api-key", rt.APIKey)
+				ver := c.GetHeader("anthropic-version")
+				if ver == "" {
+					ver = "2023-06-01"
+				}
+				req.Header.Set("anthropic-version", ver)
+				if stream && client == "anthropic" {
+					var decoded map[string]any
+					if err := json.Unmarshal(upBody, &decoded); err != nil {
+						c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+						return
+					}
+					decoded["stream"] = true
+					upBody, _ = json.Marshal(decoded)
+					req.Body = io.NopCloser(bytes.NewReader(upBody))
+					req.ContentLength = int64(len(upBody))
+				}
 			}
+
+			start := time.Now()
+			upClient, _ := selectProviderHTTPClient(rt.ProxyMode, rt.ProxyURL, rt.BaseURL)
+			resp, doErr := upClient.Do(req)
+			if doErr != nil {
+				recordUsage(db, keyName, rt, 0, 0, http.StatusBadGateway, time.Since(start))
+				if !stream && attempt+1 < maxAttempts {
+					continue
+				}
+				c.JSON(http.StatusBadGateway, gin.H{"error": "upstream: " + doErr.Error()})
+				return
+			}
+			if stream && resp.StatusCode == http.StatusOK && client != rt.Kind {
+				if client == "anthropic" {
+					proxyOpenAIStream(c, db, keyName, rt, model, resp.Body, start)
+				} else {
+					proxyAnthropicStream(c, db, keyName, rt, model, resp.Body, start)
+				}
+				_ = resp.Body.Close()
+				return
+			}
+			respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, (32<<20)+1))
+			_ = resp.Body.Close()
+			if readErr != nil || len(respBody) > 32<<20 {
+				recordUsage(db, keyName, rt, 0, 0, http.StatusBadGateway, time.Since(start))
+				if !stream && attempt+1 < maxAttempts {
+					continue
+				}
+				c.JSON(http.StatusBadGateway, gin.H{"error": "upstream response unreadable or exceeds 32 MB"})
+				return
+			}
+			if !stream && isRetryableUpstreamStatus(resp.StatusCode) && attempt+1 < maxAttempts {
+				recordUsage(db, keyName, rt, 0, 0, resp.StatusCode, time.Since(start))
+				continue
+			}
+
+			// 5. 响应翻译 + 计量（成功解析 usage，失败记 0 token + 状态码）
+			in, out := 0, 0
+			if resp.StatusCode == http.StatusOK && client != rt.Kind && client != "images" {
+				if client == "anthropic" {
+					converted, pin, pout, cerr := fromOpenAIResponse(respBody, model)
+					if cerr != nil {
+						recordUsage(db, keyName, rt, 0, 0, http.StatusBadGateway, time.Since(start))
+						c.JSON(http.StatusBadGateway, gin.H{"error": cerr.Error()})
+						return
+					}
+					respBody, in, out = converted, pin, pout
+				} else {
+					converted, pin, pout, cerr := fromAnthropicResponse(respBody, model)
+					if cerr != nil {
+						recordUsage(db, keyName, rt, 0, 0, http.StatusBadGateway, time.Since(start))
+						c.JSON(http.StatusBadGateway, gin.H{"error": cerr.Error()})
+						return
+					}
+					respBody, in, out = converted, pin, pout
+				}
+			} else if resp.StatusCode == http.StatusOK {
+				var u struct {
+					Usage struct {
+						InputTokens      int `json:"input_tokens"`
+						OutputTokens     int `json:"output_tokens"`
+						PromptTokens     int `json:"prompt_tokens"`
+						CompletionTokens int `json:"completion_tokens"`
+					} `json:"usage"`
+				}
+				if json.Unmarshal(respBody, &u) == nil {
+					in, out = u.Usage.InputTokens, u.Usage.OutputTokens
+					if in == 0 && out == 0 {
+						in, out = u.Usage.PromptTokens, u.Usage.CompletionTokens
+					}
+				}
+			}
+			recordUsage(db, keyName, rt, in, out, resp.StatusCode, time.Since(start))
+			if attempt > 0 {
+				c.Header("X-PF-AI-Fallback", rt.ProviderName)
+			}
+
+			c.Data(resp.StatusCode, "application/json", respBody)
 			return
 		}
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, (32<<20)+1))
-		if readErr != nil || len(respBody) > 32<<20 {
-			recordUsage(db, keyName, rt, 0, 0, http.StatusBadGateway, time.Since(start))
-			c.JSON(http.StatusBadGateway, gin.H{"error": "upstream response unreadable or exceeds 32 MB"})
-			return
-		}
-
-		// 5. 响应翻译 + 计量（成功解析 usage，失败记 0 token + 状态码）
-		in, out := 0, 0
-		if resp.StatusCode == http.StatusOK && client != rt.Kind && client != "images" {
-			if client == "anthropic" {
-				converted, pin, pout, cerr := fromOpenAIResponse(respBody, model)
-				if cerr != nil {
-					recordUsage(db, keyName, rt, 0, 0, http.StatusBadGateway, time.Since(start))
-					c.JSON(http.StatusBadGateway, gin.H{"error": cerr.Error()})
-					return
-				}
-				respBody, in, out = converted, pin, pout
-			} else {
-				converted, pin, pout, cerr := fromAnthropicResponse(respBody, model)
-				if cerr != nil {
-					recordUsage(db, keyName, rt, 0, 0, http.StatusBadGateway, time.Since(start))
-					c.JSON(http.StatusBadGateway, gin.H{"error": cerr.Error()})
-					return
-				}
-				respBody, in, out = converted, pin, pout
-			}
-		} else if resp.StatusCode == http.StatusOK {
-			var u struct {
-				Usage struct {
-					InputTokens      int `json:"input_tokens"`
-					OutputTokens     int `json:"output_tokens"`
-					PromptTokens     int `json:"prompt_tokens"`
-					CompletionTokens int `json:"completion_tokens"`
-				} `json:"usage"`
-			}
-			if json.Unmarshal(respBody, &u) == nil {
-				in, out = u.Usage.InputTokens, u.Usage.OutputTokens
-				if in == 0 && out == 0 {
-					in, out = u.Usage.PromptTokens, u.Usage.CompletionTokens
-				}
-			}
-		}
-		recordUsage(db, keyName, rt, in, out, resp.StatusCode, time.Since(start))
-
-		c.Data(resp.StatusCode, "application/json", respBody)
 	}
 }
 

@@ -170,6 +170,7 @@ func newRouter(ormDB *gorm.DB) (*gin.Engine, *pfinertia.Engine) {
 	})
 
 	// 网关路径：同时支持虚拟 key 与平台身份 JWT（service / access token）
+	r.GET(mount+"/v1/roles", handleGetRoles(ormDB))
 	r.POST(mount+"/v1/messages", proxyMessages(ormDB))
 	r.POST(mount+"/v1/chat/completions", proxyChatCompletions(ormDB))
 	r.POST(mount+"/v1/images/generations", proxyModel(ormDB, "images"))
